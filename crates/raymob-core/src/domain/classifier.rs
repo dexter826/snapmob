@@ -6,7 +6,10 @@ pub fn classify_snapshot(snapshot: &ClipboardSnapshot) -> Option<ClassifiedClip>
         let paths: Vec<_> = snapshot
             .hdrop_paths
             .iter()
-            .filter(|path| !path.as_os_str().is_empty())
+            .filter(|path| {
+                let bytes = path.as_os_str().as_encoded_bytes();
+                !bytes.is_empty() && !bytes.contains(&0)
+            })
             .cloned()
             .collect();
         if !paths.is_empty() {
@@ -18,11 +21,8 @@ pub fn classify_snapshot(snapshot: &ClipboardSnapshot) -> Option<ClassifiedClip>
         .unicode_text
         .as_deref()
         .filter(|_| snapshot.has_unicode_text);
-    if snapshot.has_office_or_rich_text_formats {
-        if let Some(text) = text {
-            // An actual blank Office selection is ignored, including its bitmap preview.
-            return classify_text(text);
-        }
+    if snapshot.has_unicode_text && snapshot.has_office_or_rich_text_formats {
+        return text.and_then(classify_text);
     }
     for (advertised, image) in [
         (snapshot.has_png, &snapshot.png),
@@ -85,6 +85,10 @@ mod tests {
             ("hsl(120, 100%, 50%)", [0, 255, 0, 255]),
             ("  HSLA(0.5turn 100% 50% / 25%) \t", [0, 255, 255, 64]),
             ("rgb(100% 50% 0% / 1)", [255, 128, 0, 255]),
+            (" \tRGB(none\t50% 255 / NoNe) ", [0, 128, 255, 0]),
+            ("hsl(none 100% 50% / none)", [255, 0, 0, 0]),
+            ("hsla(120 none 50%)", [128, 128, 128, 255]),
+            ("hsl(120 100% none)", [0, 0, 0, 255]),
         ] {
             let Some(ClassifiedClip::Color(color)) = classify_snapshot(&text_snapshot(input))
             else {
@@ -102,11 +106,32 @@ mod tests {
             "rgb(10%, 20, 30%)",
             "hsl(0 100% 110%)",
             "rgb(0 0 0 0.5)",
+            "rgb(none, 0, 0)",
+            "rgba(0, 0, 0, none)",
+            "hsl(0, none, 50%)",
+            "rgb(none% 0 0)",
         ] {
             assert_eq!(
                 classify_snapshot(&text_snapshot(input)).map(|clip| clip.content_type()),
                 Some(ContentType::Text),
                 "{input}",
+            );
+        }
+    }
+
+    #[test]
+    fn color_functions_reject_non_css_delimiters_and_line_breaks() {
+        for input in [
+            "rgb(1,\u{00a0}2,3)",
+            "rgb(1,\u{000b}2,3)",
+            "rgb(1\u{2003}2 3)",
+            "rgb(1 2 3 /\u{00a0}0.5)",
+            "hsl(120\n100% 50%)",
+        ] {
+            assert_eq!(
+                classify_snapshot(&text_snapshot(input)).map(|clip| clip.content_type()),
+                Some(ContentType::Text),
+                "{input:?}",
             );
         }
     }
@@ -165,6 +190,8 @@ mod tests {
         snapshot.unicode_text = Some(" \r\n\t ".to_owned());
         assert!(classify_snapshot(&snapshot).is_none());
         snapshot.unicode_text = None;
+        assert!(classify_snapshot(&snapshot).is_none());
+        snapshot.has_unicode_text = false;
         assert_eq!(
             classify_snapshot(&snapshot),
             snapshot.png.clone().map(ClassifiedClip::Image)
@@ -183,10 +210,14 @@ mod tests {
         };
         assert_eq!(
             classify_snapshot(&snapshot),
-            Some(ClassifiedClip::Image(png))
+            Some(ClassifiedClip::Image(png.clone()))
         );
         snapshot.has_unicode_text = true;
         snapshot.unicode_text = Some("https://example.com".to_owned());
+        assert_eq!(
+            classify_snapshot(&snapshot),
+            Some(ClassifiedClip::Image(png))
+        );
         assert!(RgbaImage::new(1, 1, vec![1, 2, 3]).is_err());
         snapshot.png = RgbaImage::new(1, 1, vec![1, 2, 3]).ok();
         assert_eq!(
@@ -207,6 +238,7 @@ mod tests {
         let paths = ["third.txt", "first.txt", "second.txt"].map(PathBuf::from);
         let mut hdrop_paths = paths.to_vec();
         hdrop_paths.insert(1, PathBuf::new());
+        hdrop_paths.insert(2, PathBuf::from("invalid\0path"));
         let snapshot = ClipboardSnapshot {
             has_hdrop: true,
             hdrop_paths,
@@ -228,17 +260,20 @@ mod tests {
         let text = "Đ  ".repeat(512 * 1024);
         let mut snapshot = ClipboardSnapshot {
             has_hdrop: true,
-            hdrop_paths: vec![PathBuf::new()],
+            hdrop_paths: vec![PathBuf::new(), PathBuf::from("invalid\0path")],
             ..text_snapshot(&text)
         };
-        assert_eq!(
-            classify_snapshot(&snapshot),
-            Some(ClassifiedClip::Text {
-                text,
-                char_count: 3 * 512 * 1024,
-                word_count: 512 * 1024,
-            }),
-        );
+        let Some(ClassifiedClip::Text {
+            text: captured,
+            char_count,
+            word_count,
+        }) = classify_snapshot(&snapshot)
+        else {
+            panic!("expected text when all file paths are invalid");
+        };
+        assert_eq!(captured, text);
+        assert_eq!(char_count, 3 * 512 * 1024);
+        assert_eq!(word_count, 512 * 1024);
         snapshot.has_unicode_text = false;
         assert!(classify_snapshot(&snapshot).is_none());
     }

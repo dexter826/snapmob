@@ -61,16 +61,22 @@ fn path_key(path: &Path) -> Vec<u8> {
     }
     for component in path.components() {
         match component {
-            Component::Prefix(prefix) => {
-                if let Prefix::UNC(server, share) = prefix.kind() {
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::UNC(server, share) => {
                     key.push(b'U');
                     path_field(&mut key, server);
                     path_field(&mut key, share);
-                } else {
+                }
+                Prefix::Disk(letter) => {
+                    let drive = format!("{}:", char::from(letter.to_ascii_uppercase()));
+                    key.push(b'P');
+                    path_field(&mut key, OsStr::new(&drive));
+                }
+                _ => {
                     key.push(b'P');
                     path_field(&mut key, prefix.as_os_str());
                 }
-            }
+            },
             Component::RootDir => key.push(b'R'),
             Component::CurDir if path == Path::new(".") => key.push(b'.'),
             Component::CurDir => {}
@@ -221,6 +227,19 @@ mod tests {
             compute_content_hash(&KEY, &invalid_unicode),
             compute_content_hash(&KEY, &files(&["\u{fffd}"])),
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hashes_only_ordinary_windows_drive_letters_case_insensitively() {
+        let hash = |path| compute_content_hash(&KEY, &files(&[path]));
+        assert_eq!(hash(r"C:\Dir\first"), hash(r"c:\Dir\first"));
+        assert_eq!(hash(r"C:Dir\first"), hash(r"c:Dir\first"));
+        assert_ne!(hash(r"C:Dir\first"), hash(r"C:\Dir\first"));
+        assert_ne!(hash(r"C:\Dir\first"), hash(r"D:\Dir\first"));
+        assert_ne!(hash(r"C:\Dir\first"), hash(r"c:\dir\first"));
+        assert_ne!(hash(r"\\?\C:\Dir\first"), hash(r"\\?\c:\Dir\first"));
+        assert_ne!(hash(r"\\.\C:\Dir\first"), hash(r"\\.\c:\Dir\first"));
     }
 
     #[test]

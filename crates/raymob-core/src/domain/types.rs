@@ -180,6 +180,8 @@ fn parse_hex(hex: &str) -> Option<[u8; 4]> {
 
 // shortcut: literal RGB/HSL components only, extend if clipboard colors need CSS expressions.
 fn parse_color_function(text: &str) -> Option<[u8; 4]> {
+    const CSS_WHITESPACE: [char; 5] = [' ', '\t', '\n', '\r', '\u{000c}'];
+
     let (name, body) = text.strip_suffix(')')?.split_once('(')?;
     let rgb = name.eq_ignore_ascii_case("rgb") || name.eq_ignore_ascii_case("rgba");
     let hsl = name.eq_ignore_ascii_case("hsl") || name.eq_ignore_ascii_case("hsla");
@@ -188,7 +190,9 @@ fn parse_color_function(text: &str) -> Option<[u8; 4]> {
     }
     let legacy = body.contains(',');
     let ([first, second, third], alpha) = if legacy {
-        let mut parts = body.split(',').map(str::trim);
+        let mut parts = body
+            .split(',')
+            .map(|part| part.trim_matches(CSS_WHITESPACE));
         let channels = [parts.next()?, parts.next()?, parts.next()?];
         let alpha = parts.next();
         if parts.next().is_some() {
@@ -199,16 +203,26 @@ fn parse_color_function(text: &str) -> Option<[u8; 4]> {
         let (channels, alpha) = body
             .split_once('/')
             .map_or((body, None), |(channels, alpha)| {
-                (channels, Some(alpha.trim()))
+                (channels, Some(alpha.trim_matches(CSS_WHITESPACE)))
             });
-        let mut parts = channels.split_ascii_whitespace();
-        let channels = [parts.next()?, parts.next()?, parts.next()?];
+        let mut parts = channels
+            .split(CSS_WHITESPACE)
+            .filter(|part| !part.is_empty());
+        let mut channels = [parts.next()?, parts.next()?, parts.next()?];
         if parts.next().is_some() {
             return None;
+        }
+        // Standalone colors resolve missing components to zero in their own units.
+        let zeroes = if rgb { ["0"; 3] } else { ["0", "0%", "0%"] };
+        for (channel, zero) in channels.iter_mut().zip(zeroes) {
+            if channel.eq_ignore_ascii_case("none") {
+                *channel = zero;
+            }
         }
         (channels, alpha)
     };
     let alpha = match alpha {
+        Some(value) if !legacy && value.eq_ignore_ascii_case("none") => 0.0,
         Some(value) => number_or_percent(value, 1.0)?,
         None => 1.0,
     };
