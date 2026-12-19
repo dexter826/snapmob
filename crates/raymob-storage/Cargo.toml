@@ -5,5 +5,23 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[dependencies]
+atomicwrites = "0.4"
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+getrandom = "0.3"
+hex = "0.4"
+hkdf = "0.12"
+lru = "0.16"
+parking_lot.workspace = true
+png = "0.18"
+raymob-core = { path = "../raymob-core" }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+thiserror.workspace = true
+zeroize.workspace = true
+
 [lints]
 workspace = true
