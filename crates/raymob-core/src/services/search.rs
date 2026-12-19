@@ -15,6 +15,7 @@ const MAX_FUZZY_SCALARS: usize = 2_048;
 #[must_use]
 pub fn fold_vietnamese(input: &str) -> String {
     input
+        .stream_safe()
         .nfd()
         .filter(|&ch| !is_combining_mark(ch))
         .map(|ch| match ch {
@@ -250,7 +251,7 @@ impl SearchIndex {
                     .iter()
                     .filter(|field| field.canonical_chars & required_chars == required_chars)
                     .filter_map(|field| {
-                        let haystack = Utf32Str::new(field.text(use_folded), &mut field_chars);
+                        let haystack = matcher_text(field.text(use_folded), &mut field_chars);
                         rank(&mut self.matcher, haystack, needle)
                     })
                     .max()
@@ -320,15 +321,33 @@ fn normalized_prefix(text: &str, limit: usize) -> (String, bool) {
     if text.len() <= limit && text.is_ascii() {
         return (text.to_owned(), false);
     }
-    // Let NFC see the next combining characters before deciding what fits.
+    normalized_chars_prefix(text.chars(), limit)
+}
+
+fn normalized_chars_prefix(chars: impl Iterator<Item = char>, limit: usize) -> (String, bool) {
+    // shortcut: split runs past 30 non-starters, until NFC can preserve them with bounded lookahead.
     let mut prefix = String::new();
-    for ch in text.nfc() {
+    for ch in chars.stream_safe().nfc() {
         if prefix.len() + ch.len_utf8() > limit {
             return (prefix, true);
         }
         prefix.push(ch);
     }
     (prefix, false)
+}
+
+fn matcher_text<'a>(text: &'a str, scratch: &'a mut Vec<char>) -> Utf32Str<'a> {
+    if text.is_ascii() {
+        return Utf32Str::Ascii(text.as_bytes());
+    }
+    // Reuse initialized slots to decode scalars without pushing them one at a time.
+    scratch.resize(scratch.len().max(text.len()), '\0');
+    let mut len = 0;
+    for (slot, ch) in scratch.iter_mut().zip(text.chars()) {
+        *slot = ch;
+        len += 1;
+    }
+    Utf32Str::Unicode(&scratch[..len])
 }
 
 fn utf8_prefix(text: &str, max_bytes: usize) -> &str {
@@ -409,6 +428,7 @@ fn local_date(timestamp_ms: i64, zone: &impl TimeZone<Offset = FixedOffset>) -> 
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::path::PathBuf;
 
     use chrono::Utc;
@@ -450,6 +470,38 @@ mod tests {
                 .sum::<usize>();
         assert!(retained <= 65_536, "search fields retain {retained} bytes");
         assert!(entry.row.snippet.capacity() <= 160);
+    }
+
+    #[test]
+    fn nfc_prefix_stops_reading_inside_a_pathological_combining_run() {
+        let input = format!("a{}\u{323}", "\u{301}".repeat(1_048_576));
+        let read = Cell::new(0);
+        let chars = input.chars().inspect(|_| read.set(read.get() + 1));
+        let prefix = normalized_chars_prefix(chars, 2);
+        assert!(
+            read.get() <= 64,
+            "read {} scalars for a two-byte prefix",
+            read.get()
+        );
+        assert_eq!(prefix, ("á".into(), true));
+    }
+
+    #[test]
+    fn folding_pathological_combining_runs_preserves_base_text() {
+        let input = format!("a{}\u{323} Đắk", "\u{301}".repeat(1_048_576));
+        assert_eq!(fold_vietnamese(&input), "a Dak");
+    }
+
+    #[test]
+    fn matcher_scratch_exposes_only_the_current_fields_scalars() {
+        let mut scratch = Vec::new();
+        let mut reference = Vec::new();
+        for text in ["Hóa đơn \u{1f9fe} \u{301}", "mixed ASCII", "ắ", ""] {
+            assert_eq!(
+                matcher_text(text, &mut scratch),
+                Utf32Str::new(text, &mut reference)
+            );
+        }
     }
 
     #[test]
