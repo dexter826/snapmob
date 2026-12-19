@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<!-- GPUI 0.2.2's windows-manifest feature supplies these DPI and Common Controls settings. -->
+<!-- Post-link manifest for the Phase 1 test executable and the MSI payload. -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
     <assemblyIdentity type="win32" name="MOB.RayMOB" version="0.1.0.0" processorArchitecture="amd64" />
     <dependency>

@@ -7,7 +7,7 @@ fn main() -> std::io::Result<()> {
 
     println!("cargo:rerun-if-changed={ICON}");
 
-    // GPUI's default windows-manifest feature already links the executable's ID 1 manifest.
+    // GPUI links manifest ID 1; mt.exe replaces it on the post-link copy.
     winresource::WindowsResource::new()
         .set_icon(ICON)
         .set("ProductName", "RayMOB")

@@ -67,7 +67,7 @@ Người dùng hiện sử dụng Raycast trên Windows chủ yếu cho tính n�
   - Thư mục cấu hình: `%APPDATA%\RayMOB\config.toml`
   - Thư mục dữ liệu cục bộ: `%LOCALAPPDATA%\RayMOB\` (`history.db`, `master.key`, `blobs\`, `icons\`)
 - **Đơn tiến trình (Single Instance)**: sử dụng Windows Named Mutex (`Local\MOB.RayMOB.SingleInstance`). Khởi chạy lần thứ hai sẽ gửi tín hiệu mở popup của tiến trình đang chạy rồi thoát sạch.
-- **Windows Application Manifest**: bắt buộc nhúng manifest tại `assets/manifest/raymob.exe.manifest` khai báo `Microsoft.Windows.Common-Controls` v6 và DPI awareness `PerMonitorV2` để GPUI và hộp thoại/tray hiển thị sắc nét trên màn hình HiDPI.
+- **Windows Application Manifest**: bản chạy kiểm thử Phase 1 và bản đưa vào MSI phải nhúng `assets/manifest/raymob.exe.manifest` vào tài nguyên ID `1` sau khi liên kết. Manifest khai báo định danh assembly `MOB.RayMOB`, `Microsoft.Windows.Common-Controls` v6 và DPI awareness `PerMonitorV2` để GPUI và hộp thoại/tray hiển thị sắc nét trên màn hình HiDPI.
 
 ---
 
@@ -130,7 +130,7 @@ c:\MyProject\desktop-app\raymob\
 │   │       └── windows/               # clipboard, hotkey, paste, app_info, window_ctrl,
 │   │                                  #   dpapi, startup, single_instance, raii_guards
 │   └── raymob/                        # Binary crate (raymob.exe): Composition Root + GPUI UI
-│       ├── build.rs                   # Nhúng raymob.ico, version info, app manifest
+│       ├── build.rs                   # Nhúng raymob.ico và version info
 │       └── src/
 │           ├── main.rs                # Single-instance check, wire adapters, boot app
 │           ├── coordinator/           # Điều phối luồng nền (Win32 thread, storage worker, UI)
@@ -401,9 +401,9 @@ Một trang cuộn gọn duy nhất bằng tiếng Anh, đọc/ghi trực tiếp
 - **`crates/raymob/build.rs`**: biên dịch và nhúng file tài nguyên Windows (`.rc`) chứa:
   - Biểu tượng đa phân giải `assets/icons/raymob.ico` (`16`, `24`, `32`, `48`, `256` px).
   - Thông tin phiên bản (`ProductName = "RayMOB"`, `FileDescription = "RayMOB Clipboard History"`, version đồng bộ từ `Cargo.toml`).
-  - Application Manifest từ `assets/manifest/raymob.exe.manifest` (`ComCtl32 v6` và `PerMonitorV2` DPI).
+- **Application Manifest**: sau khi build, dùng `mt.exe` của Windows SDK để nhúng `assets/manifest/raymob.exe.manifest` vào tài nguyên ID `1` trên bản sao của release binary. Giữ nguyên binary do Cargo tạo.
 - **Bộ cài MSI (WiX v4/v5 tại `packaging/wix/`) & tự động hóa (`xtask/`)**:
-  - `cargo xtask msi` kiểm tra bản build release, thu thập asset và đóng gói `.msi` nhất quán trong cùng workspace Rust.
+  - `cargo xtask msi` kiểm tra bản build release, nhúng và kiểm tra manifest trên bản sao, thu thập asset và đóng gói bản sao đó vào `.msi` trong cùng workspace Rust.
   - Phạm vi cài đặt `perUser` (cài vào `%LocalAppData%\Programs\RayMOB`, không đòi hộp thoại UAC, vẫn đăng ký đầy đủ trong Windows *Installed Apps / Add or Remove Programs*).
   - Tạo shortcut trong Start Menu gắn `System.AppUserModel.ID = MOB.RayMOB`.
   - Hỗ trợ `MajorUpgrade` cài đè nâng cấp phiên bản mới sạch sẽ, giữ nguyên toàn bộ cấu hình ở `%APPDATA%\RayMOB` và lịch sử đã mã hóa ở `%LOCALAPPDATA%\RayMOB`.

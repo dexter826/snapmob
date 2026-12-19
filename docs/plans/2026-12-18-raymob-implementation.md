@@ -199,8 +199,8 @@ Chạy `cargo search` kiểm tra phiên bản ổn định mới nhất của `g
 
 - [ ] **Step 2: Tạo Windows Application Manifest (`ComCtl32 v6` + `PerMonitorV2`) và `crates/raymob/build.rs`**
 
-Tạo `assets/manifest/raymob.exe.manifest` khai báo `Microsoft.Windows.Common-Controls` v6 và `<dpiAwareness>PerMonitorV2</dpiAwareness>`.
-Viết `crates/raymob/build.rs` dùng `winresource` (hoặc `embed-resource`) nhúng `raymob.ico`, thông tin phiên bản (`ProductName = "RayMOB"`, `FileDescription = "RayMOB Clipboard History"`) và `raymob.exe.manifest` trên target Windows.
+Tạo `assets/manifest/raymob.exe.manifest` với định danh assembly `MOB.RayMOB`, `Microsoft.Windows.Common-Controls` v6 và `<dpiAwareness>PerMonitorV2</dpiAwareness>`.
+Viết `crates/raymob/build.rs` dùng `winresource` nhúng `raymob.ico` và thông tin phiên bản (`ProductName = "RayMOB"`, `FileDescription = "RayMOB Clipboard History"`) trên target Windows. GPUI đã cung cấp manifest ID `1` khi liên kết. Dùng `mt.exe` của Windows SDK để thay tài nguyên này trên bản sao sau khi build, theo Step 5.
 
 - [ ] **Step 3: Viết unit test cho cấu trúc khóa phím `Win+V` và RAII guard**
 
@@ -216,8 +216,35 @@ Trong `crates/raymob/src/main.rs`: mở cửa sổ frameless GPUI với 1 `Input
 
 - [ ] **Step 5: Chạy kiểm thử tự động và đo kiểm thực tế cổng Go/No-Go trên Windows 11**
 
-Run: `cargo fmt --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace; cargo build --release -p raymob`
-Sau đó chạy `target\release\raymob.exe` và đo trực tiếp 4 tiêu chí bắt buộc của Spec Mục 6.1:
+Chạy `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` và `cargo test --workspace`; chỉ tiếp tục khi cả ba lệnh thành công.
+
+Từ thư mục gốc repo, chạy trong Developer PowerShell x64 của Visual Studio để build theo `Cargo.lock`, nhúng và kiểm tra manifest ID `1` trên bản dùng để kiểm thử Phase 1:
+
+```powershell
+$ErrorActionPreference = 'Stop'
+cargo build --locked --release -p raymob
+if ($LASTEXITCODE -ne 0) { throw 'Build RayMOB thất bại.' }
+
+$stage = Join-Path (Get-Location).Path 'target\phase1'
+New-Item -ItemType Directory -Path $stage -Force | Out-Null
+$exe = Join-Path $stage 'raymob.exe'
+Copy-Item -LiteralPath 'target\release\raymob.exe' -Destination $exe -Force
+mt.exe -nologo -manifest assets/manifest/raymob.exe.manifest "-outputresource:$exe;#1"
+if ($LASTEXITCODE -ne 0) { throw 'Không nhúng được manifest vào bản Phase 1.' }
+
+$extracted = Join-Path $stage 'embedded.manifest'
+mt.exe -nologo "-inputresource:$exe;#1" "-out:$extracted"
+if ($LASTEXITCODE -ne 0) { throw 'Không đọc được manifest ID 1.' }
+[xml]$manifest = Get-Content -LiteralPath $extracted -Raw
+$assembly = $manifest.SelectSingleNode("/*[local-name()='assembly']/*[local-name()='assemblyIdentity']")
+$controls = $manifest.SelectSingleNode("//*[local-name()='assemblyIdentity'][@name='Microsoft.Windows.Common-Controls']")
+$dpi = $manifest.SelectSingleNode("//*[local-name()='dpiAwareness']")
+if ($assembly.name -ne 'MOB.RayMOB' -or $controls.version -ne '6.0.0.0' -or $dpi.InnerText -ne 'PerMonitorV2') {
+    throw 'Manifest Phase 1 sai định danh, phiên bản Common Controls hoặc cấu hình DPI.'
+}
+```
+
+Sau khi kiểm tra thành công, giữ nguyên `target\release\raymob.exe` và chạy `.\target\phase1\raymob.exe` để đo trực tiếp 4 tiêu chí bắt buộc của Spec Mục 6.1:
 1. Gõ tiếng Việt qua UniKey / EVKey / Windows Telex trong ô Input: không lặp chữ, không mất dấu.
 2. Bấm `Win+V` nhiều lần: hiện cửa sổ <50 ms, không chớp nền trắng, không hiện Taskbar/`Alt+Tab`, không bật Start Menu; thoát app là `Win+V` Windows hoạt động lại ngay.
 3. Không cần fork hay vá mã nguồn crate GPUI.
@@ -626,14 +653,14 @@ Expected: Commit sạch.
 - Create: `README.md`
 
 **Interfaces:**
-- Consumes: Release binary `target/release/raymob.exe` (từ Task 7–8), `assets/manifest/raymob.exe.manifest`, `assets/icons/raymob.ico`.
+- Consumes: Release binary `target/release/raymob.exe` (từ Task 7–8), `assets/manifest/raymob.exe.manifest`, `assets/icons/raymob.ico`. WiX nhận bản sao của release mới nhất tại `target/msi/stage/raymob.exe` sau khi đã nhúng và kiểm tra manifest như ở Phase 1.
 - Produces:
   - Lệnh chuẩn `cargo xtask msi` sinh gói cài `target/msi/RayMOB-<version>-x64.msi` (WiX v4/v5, `perUser`, `%LocalAppData%\Programs\RayMOB`, Start Menu shortcut có `System.AppUserModel.ID = MOB.RayMOB`, đăng ký Add/Remove Programs, `MajorUpgrade` bảo toàn `%APPDATA%\RayMOB` và `%LOCALAPPDATA%\RayMOB`, gỡ cài đặt sạch sẽ dừng tiến trình và dọn khóa `HKCU\...\Run\RayMOB`).
   - Tài liệu `README.md` (yêu cầu toolchain, cách build/test, cách đóng gói MSI).
 
 - [ ] **Step 1: Hoàn thiện bộ icon đa phân giải và SVG nội dung**
 
-Tạo `assets/icons/raymob.ico` đủ kích thước `16`, `24`, `32`, `48`, `256` px, `tray_normal.png`, `tray_paused.png` (có chấm/gạch báo đang Pause), và 6 icon SVG sạch cho 6 loại nội dung (`text`, `link`, `email`, `color`, `image`, `file`). Đảm bảo `crates/raymob/build.rs` nhúng đúng `raymob.ico`, version metadata và manifest.
+Tạo `assets/icons/raymob.ico` đủ kích thước `16`, `24`, `32`, `48`, `256` px, `tray_normal.png`, `tray_paused.png` (có chấm/gạch báo đang Pause), và 6 icon SVG sạch cho 6 loại nội dung (`text`, `link`, `email`, `color`, `image`, `file`). Đảm bảo `crates/raymob/build.rs` nhúng đúng `raymob.ico` và version metadata.
 
 - [ ] **Step 2: Viết `packaging/wix/raymob.wxs` và lệnh `cargo xtask msi`**
 
@@ -643,13 +670,13 @@ Tạo `assets/icons/raymob.ico` đủ kích thước `16`, `24`, `32`, `48`, `25
   - Shortcut Start Menu gắn `<ShortcutProperty Key="System.AppUserModel.ID" Value="MOB.RayMOB" />`.
   - `ARPPRODUCTICON` trỏ `raymob.ico`, đăng ký đầy đủ `Manufacturer="MOB"`, `Name="RayMOB"`.
   - `<RemoveRegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="RayMOB" />` khi gỡ cài đặt; không xóa dữ liệu người dùng khi nâng cấp đè.
-- `xtask/src/main.rs`: hỗ trợ `cargo xtask check` (fmt + clippy + test) và `cargo xtask msi` (chạy `check` -> `cargo build --release -p raymob` -> kiểm tra `wix` trên `PATH` -> `wix build packaging/wix/raymob.wxs -d Version=... -d BinaryPath=... -o target/msi/RayMOB-<version>-x64.msi`).
+- `xtask/src/main.rs`: hỗ trợ `cargo xtask check` (fmt + clippy + test) và `cargo xtask msi`. Lệnh MSI chạy `check` và `cargo build --locked --release -p raymob`, sao chép binary vừa build sang `target/msi/stage/raymob.exe`, rồi dùng `mt.exe` nhúng và kiểm tra manifest ID `1` trên bản sao theo Task 1, Step 5. Dừng nếu bước nào thất bại. Kiểm tra `wix` trên `PATH`, sau đó chạy `wix build packaging/wix/raymob.wxs -d Version=... -d BinaryPath=target/msi/stage/raymob.exe -o target/msi/RayMOB-<version>-x64.msi`.
 - Viết unit test trong `xtask` kiểm tra đọc đúng version từ root `Cargo.toml` và dựng đúng tham số dòng lệnh WiX.
 
 - [ ] **Step 3: Chạy toàn bộ cổng chất lượng và đóng gói file MSI**
 
 Run: `cargo xtask msi`
-Expected: `fmt`, `clippy -D warnings`, `test --workspace`, `build --release`, và `wix build` đều PASS; sinh ra `target\msi\RayMOB-0.1.0-x64.msi`.
+Expected: `fmt`, `clippy -D warnings`, `test --workspace`, `build --release`, nhúng và kiểm tra manifest trên bản dùng cho WiX, và `wix build` đều PASS; sinh ra `target\msi\RayMOB-0.1.0-x64.msi`.
 
 - [ ] **Step 4: Kiểm chứng End-to-End chu trình cài đặt và sử dụng thật trên Windows 11**
 
