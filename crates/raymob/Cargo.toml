@@ -2,8 +2,21 @@
 name = "raymob"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.88" # GPUI 0.2.2 uses let chains in its Windows build script.
 license.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+anyhow.workspace = true
+gpui.workspace = true
+gpui-component.workspace = true
+gpui-tray.workspace = true
+image.workspace = true
+raw-window-handle.workspace = true
+raymob-platform = { path = "../raymob-platform" }
+smol.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource.workspace = true
 
 [lints]
 workspace = true

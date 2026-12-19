@@ -17,12 +17,20 @@ license = "Apache-2.0"
 [workspace.dependencies]
 anyhow = "1"
 crossbeam-channel = "0.5"
+gpui = "=0.2.2"
+gpui-component = "=0.5.1"
+gpui-tray = "=0.3.0"
+image = { version = "0.25", default-features = false, features = ["ico", "png"] }
 parking_lot = "0.12"
+raw-window-handle = "0.6"
 serde = "1"
+smol = "2"
 thiserror = "2"
 toml = "0.9"
 tracing = "0.1"
 tracing-subscriber = "0.3"
+windows = "0.61"
+winresource = { version = "0.1", default-features = false }
 zeroize = "1"
 
 [workspace.lints.rust]
