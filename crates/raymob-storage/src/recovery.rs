@@ -17,7 +17,9 @@ use crate::{
 const BACKUP_PREFIX: &str = "raymob-";
 const BACKUP_SUFFIX: &str = ".bak";
 const BACKUP_ID_LEN: usize = 12;
+const COMPLETED_PREFIX: &str = "complete:";
 const MARKER_LEN: u64 = (BACKUP_PREFIX.len() + BACKUP_SUFFIX.len() + BACKUP_ID_LEN) as u64;
+const COMPLETED_LEN: u64 = MARKER_LEN + COMPLETED_PREFIX.len() as u64;
 const SQLITE_HEADER_BYTES: u64 = 100;
 
 /// Open the active store under the application's single-instance guard.
@@ -32,38 +34,39 @@ pub fn open_or_recover_storage(
     secret_store: &dyn SecretStore,
 ) -> Result<OpenedStorage, StorageError> {
     let marker = marker_path(data_dir)?;
-    let previous = PendingRecovery::load(&marker)?;
-    if let Some(pending) = &previous {
-        match pending
-            .state(data_dir)
-            .map_err(|error| pending.error(error))?
-        {
-            RecoveryState::NotMoved => return pending.install(data_dir, secret_store, true),
-            RecoveryState::Archived => return pending.install(data_dir, secret_store, false),
-            RecoveryState::Installed => {}
+    let previous = RecoveryRecord::load(&marker)?;
+    if let Some(record) = &previous {
+        if !record.completed {
+            return match record
+                .state(data_dir)
+                .map_err(|error| record.error(error))?
+            {
+                RecoveryState::NotMoved => record.install(data_dir, &marker, secret_store, true),
+                RecoveryState::Archived => record.install(data_dir, &marker, secret_store, false),
+                RecoveryState::Installed => {
+                    record.complete_install(data_dir, &marker, secret_store)
+                }
+            };
         }
+        if !has_directory(data_dir).map_err(|error| record.error(error))? {
+            return Err(record.error(invalid_layout("the recovered active directory is missing")));
+        }
+        require_database(data_dir).map_err(|error| record.error(error))?;
     }
 
     let key_path = data_dir.join("master.key");
     match CryptoBox::load(&key_path, secret_store) {
         Ok(Some(crypto)) => {
-            let crypto = Arc::new(crypto);
-            match previous {
-                Some(pending) => pending.open_installed(data_dir, crypto),
-                None => open_with_key(data_dir, crypto),
+            let opened = open_with_key(data_dir, Arc::new(crypto));
+            if let Some(record) = previous {
+                return opened.map_err(|error| record.error(error));
             }
+            opened
         }
-        Ok(None) if !has_history(data_dir)? => {
-            if let Some(pending) = previous {
-                return Err(pending.error(invalid_layout(
-                    "the installed store is missing its key and history",
-                )));
-            }
-            open_with_key(
-                data_dir,
-                Arc::new(CryptoBox::init(&key_path, secret_store)?),
-            )
-        }
+        Ok(None) if previous.is_none() && !has_history(data_dir)? => open_with_key(
+            data_dir,
+            Arc::new(CryptoBox::init(&key_path, secret_store)?),
+        ),
         Ok(None) | Err(StorageError::MasterKeyUnreadable) => {
             start_recovery(data_dir, &marker, secret_store, previous.is_some())
         }
@@ -71,9 +74,11 @@ pub fn open_or_recover_storage(
     }
 }
 
-struct PendingRecovery {
+struct RecoveryRecord {
+    name: String,
     backup_dir: PathBuf,
     staged_dir: PathBuf,
+    completed: bool,
 }
 
 enum RecoveryState {
@@ -82,11 +87,14 @@ enum RecoveryState {
     Installed,
 }
 
-impl PendingRecovery {
-    fn new(root: &Path) -> Self {
+impl RecoveryRecord {
+    fn new(parent: &Path, name: &str, completed: bool) -> Self {
+        let root = parent.join(name);
         Self {
+            name: name.to_owned(),
             backup_dir: root.join("store"),
             staged_dir: root.join("staged"),
+            completed,
         }
     }
 
@@ -95,14 +103,16 @@ impl PendingRecovery {
         let Some(metadata) = local_metadata(marker)? else {
             return Ok(None);
         };
-        if !metadata.is_file() || metadata.len() != MARKER_LEN {
+        if !metadata.is_file() || !matches!(metadata.len(), MARKER_LEN | COMPLETED_LEN) {
             return Err(invalid());
         }
         let mut bytes = Vec::new();
         File::open(marker)?
-            .take(MARKER_LEN + 1)
+            .take(COMPLETED_LEN + 1)
             .read_to_end(&mut bytes)?;
-        let name = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+        let record = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+        let completed_name = record.strip_prefix(COMPLETED_PREFIX);
+        let name = completed_name.unwrap_or(record);
         let id = name
             .strip_prefix(BACKUP_PREFIX)
             .and_then(|name| name.strip_suffix(BACKUP_SUFFIX))
@@ -110,16 +120,17 @@ impl PendingRecovery {
         if id.len() != BACKUP_ID_LEN || !id.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
             return Err(invalid());
         }
-        let root = parent_dir(marker).join(name);
-        let pending = Self::new(&root);
-        // Check the parent before resolving either of the recorded children.
-        if !has_directory(&root).map_err(|error| pending.error(error))? {
-            return Err(pending.error(invalid_layout("the recovery directory is missing")));
-        }
-        Ok(Some(pending))
+        Ok(Some(Self::new(
+            parent_dir(marker),
+            name,
+            completed_name.is_some(),
+        )))
     }
 
     fn state(&self, data_dir: &Path) -> Result<RecoveryState, StorageError> {
+        if !has_directory(parent_dir(&self.backup_dir))? {
+            return Err(invalid_layout("the recovery directory is missing"));
+        }
         match (
             has_directory(data_dir)?,
             has_directory(&self.backup_dir)?,
@@ -137,15 +148,15 @@ impl PendingRecovery {
     fn install(
         &self,
         data_dir: &Path,
+        marker: &Path,
         secret_store: &dyn SecretStore,
         archive_active: bool,
     ) -> Result<OpenedStorage, StorageError> {
-        let move_stores = || -> Result<Arc<CryptoBox>, StorageError> {
+        let move_stores = || -> Result<(), StorageError> {
             let crypto = CryptoBox::load(&self.staged_dir.join("master.key"), secret_store)?
                 .ok_or(StorageError::MasterKeyUnreadable)?;
-            let crypto = Arc::new(crypto);
             require_database(&self.staged_dir)?;
-            open_with_key(&self.staged_dir, Arc::clone(&crypto))?
+            open_with_key(&self.staged_dir, Arc::new(crypto))?
                 .repo
                 .close()?;
 
@@ -162,27 +173,40 @@ impl PendingRecovery {
             }
             // If either move fails, retain the marker and both paths for the next open.
             move_atomic(&self.staged_dir, data_dir)?;
-            Ok(crypto)
+            Ok(())
         };
-        let crypto = move_stores().map_err(|error| self.error(error))?;
-        self.open_installed(data_dir, crypto)
+        move_stores().map_err(|error| self.error(error))?;
+        self.complete_install(data_dir, marker, secret_store)
     }
 
-    fn open_installed(
+    fn complete_install(
         &self,
         data_dir: &Path,
-        crypto: Arc<CryptoBox>,
+        marker: &Path,
+        secret_store: &dyn SecretStore,
     ) -> Result<OpenedStorage, StorageError> {
-        require_database(data_dir).map_err(|error| self.error(error))?;
-        let mut opened = open_with_key(data_dir, crypto).map_err(|error| self.error(error))?;
-        // The same record retains the warning on subsequent successful startups.
-        opened.recovery = Some(StorageRecovery::ResetFromBackup {
-            backup_dir: self.backup_dir.clone(),
-        });
-        Ok(opened)
+        let complete = || -> Result<OpenedStorage, StorageError> {
+            require_database(data_dir)?;
+            let crypto = CryptoBox::load(&data_dir.join("master.key"), secret_store)?
+                .ok_or(StorageError::MasterKeyUnreadable)?;
+            let mut opened = open_with_key(data_dir, Arc::new(crypto))?;
+            let notice = format!("{COMPLETED_PREFIX}{}", self.name);
+            write_atomic(marker, notice.as_bytes(), AllowOverwrite)?;
+            opened.recovery = Some(StorageRecovery::ResetFromBackup {
+                backup_dir: self.backup_dir.clone(),
+            });
+            Ok(opened)
+        };
+        complete().map_err(|error| self.error(error))
     }
 
     fn error(&self, source: StorageError) -> StorageError {
+        if self.completed {
+            return StorageError::RecoveredStoreUnavailable {
+                backup_dir: self.backup_dir.clone(),
+                source: Box::new(source),
+            };
+        }
         StorageError::RecoveryPending {
             backup_dir: self.backup_dir.clone(),
             staged_dir: self.staged_dir.clone(),
@@ -202,24 +226,26 @@ fn start_recovery(
         .suffix(BACKUP_SUFFIX)
         .rand_bytes(BACKUP_ID_LEN)
         .tempdir_in(parent_dir(data_dir))?;
-    let pending = PendingRecovery::new(root.path());
+    let name = root
+        .path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| StorageError::InvalidRecoveryMarker(marker.to_path_buf()))?;
+    let pending = RecoveryRecord::new(parent_dir(root.path()), name, false);
     let crypto = Arc::new(CryptoBox::init(
         &pending.staged_dir.join("master.key"),
         secret_store,
     )?);
     open_with_key(&pending.staged_dir, crypto)?.repo.close()?;
-    let root = root.keep();
-    let name = root
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| StorageError::InvalidRecoveryMarker(marker.to_path_buf()))?;
+    let _root = root.keep();
     let behavior = if had_previous_recovery {
         AllowOverwrite
     } else {
         DisallowOverwrite
     };
-    write_atomic(marker, name.as_bytes(), behavior).map_err(|error| pending.error(error.into()))?;
-    pending.install(data_dir, secret_store, true)
+    write_atomic(marker, pending.name.as_bytes(), behavior)
+        .map_err(|error| pending.error(error.into()))?;
+    pending.install(data_dir, marker, secret_store, true)
 }
 
 fn marker_path(data_dir: &Path) -> Result<PathBuf, StorageError> {

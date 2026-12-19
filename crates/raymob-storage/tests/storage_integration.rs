@@ -417,7 +417,7 @@ fn an_inconsistent_blob_reference_does_not_produce_a_sweep_set() -> TestResult {
 }
 
 #[test]
-fn recovery_resumes_from_archived_and_keeps_the_warning_after_install() -> TestResult {
+fn recovery_resumes_from_archived_and_reports_the_install() -> TestResult {
     let root = TempDir::new()?;
     let live = root.path().join("store");
     let backup_root = root.path().join("raymob-Abc123Def456.bak");
@@ -447,12 +447,59 @@ fn recovery_resumes_from_archived_and_keeps_the_warning_after_install() -> TestR
     assert!(!staged.exists());
     assert_eq!(fs::read(archive.join("history.db"))?, original);
     drop(replacement);
-    assert_eq!(
-        open(&live)?.recovery,
-        Some(StorageRecovery::ResetFromBackup {
-            backup_dir: archive
-        })
-    );
+    assert!(open(&live)?.recovery.is_none());
+    Ok(())
+}
+
+#[test]
+fn completed_recovery_reopens_active_history_after_backup_is_moved() -> TestResult {
+    for move_entire_root in [false, true] {
+        let root = TempDir::new()?;
+        let live = root.path().join("store");
+        drop(open(&live)?);
+        fs::write(live.join("master.key"), b"bad old key")?;
+        let mut recovered = open(&live)?;
+        let Some(StorageRecovery::ResetFromBackup { backup_dir }) = recovered.recovery.take()
+        else {
+            return Err("expected recovery warning".into());
+        };
+        let item = recovered
+            .repo
+            .insert(new_clip(1, text("active history"))?)?;
+        drop(recovered);
+
+        let moved = root.path().join("moved-archive");
+        let source = if move_entire_root {
+            backup_dir.parent().ok_or("missing backup root")?
+        } else {
+            &backup_dir
+        };
+        fs::rename(source, &moved)?;
+        let reopened = open(&live)?;
+        assert_item(
+            &reopened.repo.get(item.id)?.ok_or("active row missing")?,
+            &item,
+        );
+        assert!(reopened.recovery.is_none());
+        drop(reopened);
+
+        let database = live.join("history.db");
+        let moved_db = root.path().join("moved-active.db");
+        fs::rename(&database, &moved_db)?;
+        assert!(matches!(
+            open(&live),
+            Err(StorageError::RecoveredStoreUnavailable { .. })
+        ));
+        assert!(!database.exists());
+        fs::rename(&moved_db, &database)?;
+        fs::rename(&live, root.path().join("moved-active"))?;
+        assert!(matches!(
+            open(&live),
+            Err(StorageError::RecoveredStoreUnavailable { .. })
+        ));
+        assert!(!live.exists());
+        assert!(moved.is_dir());
+    }
     Ok(())
 }
 
@@ -478,13 +525,21 @@ fn unexpected_recovery_paths_and_malformed_marker_do_not_initialize_or_replace_h
     assert!(
         matches!(open(&live), Err(StorageError::RecoveryPending { backup_dir, .. }) if backup_dir == archive)
     );
+    let moved = root.path().join("moved-archive");
+    fs::rename(&backup_root, &moved)?;
+    assert!(
+        matches!(open(&live), Err(StorageError::RecoveryPending { backup_dir, .. }) if backup_dir == archive)
+    );
     fs::write(&marker, b"../somewhere-else")?;
     assert!(
         matches!(open(&live), Err(StorageError::InvalidRecoveryMarker(path)) if path == marker)
     );
     assert!(!live.join("master.key").exists());
     assert_eq!(fs::read(live.join("keep"))?, b"active");
-    assert_eq!(fs::read(archive.join("history.db"))?, b"archived");
+    assert_eq!(
+        fs::read(moved.join("store").join("history.db"))?,
+        b"archived"
+    );
     Ok(())
 }
 
@@ -506,6 +561,31 @@ fn installed_recovery_is_reported_on_the_first_open_after_the_move() -> TestResu
     )?;
     fs::rename(&live, &archive)?;
     fs::rename(&staged, &live)?;
+
+    let key_path = live.join("master.key");
+    let replacement_key = fs::read(&key_path)?;
+    fs::write(&key_path, b"bad replacement key")?;
+    assert!(
+        matches!(open(&live), Err(StorageError::RecoveryPending { backup_dir, .. }) if backup_dir == archive)
+    );
+    assert_eq!(
+        fs::read(root.path().join("store.recovery"))?,
+        b"raymob-Abc123Def456.bak"
+    );
+    fs::write(&key_path, replacement_key)?;
+
+    let database = live.join("history.db");
+    let moved_db = root.path().join("moved-replacement.db");
+    fs::rename(&database, &moved_db)?;
+    assert!(
+        matches!(open(&live), Err(StorageError::RecoveryPending { backup_dir, .. }) if backup_dir == archive)
+    );
+    assert!(!database.exists());
+    assert_eq!(
+        fs::read(root.path().join("store.recovery"))?,
+        b"raymob-Abc123Def456.bak"
+    );
+    fs::rename(&moved_db, &database)?;
 
     let installed = open(&live)?;
     assert_eq!(*installed.crypto.hmac_key(), staged_key);

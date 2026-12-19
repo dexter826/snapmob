@@ -42,6 +42,14 @@ pub enum StorageError {
         #[source]
         source: Box<StorageError>,
     },
+    #[error(
+        "the recovered history cannot be opened: {source} (original backup location: {backup_dir:?})"
+    )]
+    RecoveredStoreUnavailable {
+        backup_dir: PathBuf,
+        #[source]
+        source: Box<StorageError>,
+    },
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]
