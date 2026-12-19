@@ -1,13 +1,16 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
-use chrono::{DateTime, Datelike, Local, NaiveDate};
-use nucleo_matcher::{Config, Matcher, Utf32Str, Utf32String};
+use chrono::{DateTime, Datelike, FixedOffset, Local, NaiveDate, TimeZone};
+use nucleo_matcher::{Config, Matcher, Utf32Str, chars::to_lower_case};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 use crate::domain::{ClipId, ClipItem, ClipPayload, ContentType, TypeFilter};
 
 const INDEX_BYTES: usize = 64 * 1024;
+const SOURCE_FIELD_BYTES: usize = 512;
+const FILE_FIELD_BYTES: usize = 1024;
+const MAX_FUZZY_SCALARS: usize = 2_048;
 
 #[must_use]
 pub fn fold_vietnamese(input: &str) -> String {
@@ -48,41 +51,57 @@ pub struct SearchRow {
 }
 
 struct Field {
-    canonical: Utf32String,
-    folded: Option<Utf32String>,
+    canonical: Box<str>,
+    folded: Option<Box<str>>,
+    canonical_chars: u64,
 }
 
 impl Field {
-    fn new(text: &str) -> Self {
-        let text = utf8_prefix(text, INDEX_BYTES).trim();
-        if text.is_ascii() {
-            return Self {
-                canonical: Utf32String::from(text),
-                folded: None,
-            };
+    fn new(text: &str, limit: usize) -> Self {
+        let (mut canonical, _) = normalized_prefix(text.trim(), limit);
+        canonical.truncate(canonical.trim_end().len());
+        let mut folded = None;
+        if !canonical.is_ascii() {
+            let mut plain = fold_vietnamese(&canonical);
+            if plain != canonical && canonical.len() + plain.len() > limit {
+                // Reserve room for both spellings of the prefix.
+                canonical.truncate(utf8_prefix(&canonical, limit / 2).len());
+                canonical.truncate(canonical.trim_end().len());
+                plain = fold_vietnamese(&canonical);
+                plain.truncate(utf8_prefix(&plain, limit - canonical.len()).len());
+            }
+            if plain != canonical {
+                folded = Some(plain.into_boxed_str());
+            }
         }
-        let canonical: String = text.nfc().collect();
-        let folded = fold_vietnamese(&canonical);
+        let canonical_chars = if canonical.len() > 1024 && !canonical.is_ascii() {
+            character_mask(&canonical)
+        } else {
+            u64::MAX
+        };
         Self {
-            folded: (folded != canonical)
-                .then(|| Utf32String::from(utf8_prefix(&folded, INDEX_BYTES))),
-            canonical: Utf32String::from(utf8_prefix(&canonical, INDEX_BYTES)),
+            canonical: canonical.into_boxed_str(),
+            folded,
+            canonical_chars,
         }
     }
 
-    fn view(&self, use_folded: bool) -> Utf32Str<'_> {
+    fn text(&self, use_folded: bool) -> &str {
         if use_folded {
-            self.folded.as_ref().unwrap_or(&self.canonical).slice(..)
+            self.folded.as_deref().unwrap_or(&self.canonical)
         } else {
-            self.canonical.slice(..)
+            &self.canonical
         }
+    }
+
+    fn retained_bytes(&self) -> usize {
+        size_of::<Self>() + self.canonical.len() + self.folded.as_deref().map_or(0, str::len)
     }
 }
 
 struct Entry {
     row: SearchRow,
-    date: Option<NaiveDate>,
-    fields: Vec<Field>,
+    fields: Box<[Field]>,
 }
 
 pub struct SearchIndex {
@@ -110,23 +129,41 @@ impl SearchIndex {
     }
 
     pub fn upsert(&mut self, item: &ClipItem) {
-        let mut fields = vec![
-            Field::new(&item.source_app.display_name),
-            Field::new(item.source_app.exe_name.as_str()),
-        ];
+        let mut fields = Vec::new();
+        let mut remaining = INDEX_BYTES;
+        add_field(
+            &mut fields,
+            &mut remaining,
+            &item.source_app.display_name,
+            SOURCE_FIELD_BYTES,
+        );
+        add_field(
+            &mut fields,
+            &mut remaining,
+            item.source_app.exe_name.as_str(),
+            SOURCE_FIELD_BYTES,
+        );
         let snippet = match &item.payload {
-            ClipPayload::Text { text, .. } | ClipPayload::Color { raw: text, .. } => {
-                add_text(&mut fields, text)
-            }
-            ClipPayload::Link { url } => add_text(&mut fields, url.raw()),
-            ClipPayload::Email { address } => add_text(&mut fields, address.raw()),
             ClipPayload::Image { width, height, .. } => format!("{width} × {height}"),
             ClipPayload::File { paths, .. } => {
                 for path in paths {
-                    fields.push(Field::new(&path.to_string_lossy()));
-                    if let Some(name) = path.file_name().filter(|name| *name != path.as_os_str()) {
-                        fields.push(Field::new(&name.to_string_lossy()));
+                    if remaining <= size_of::<Field>() {
+                        break;
                     }
+                    if let Some(name) = path.file_name().filter(|name| *name != path.as_os_str()) {
+                        add_field(
+                            &mut fields,
+                            &mut remaining,
+                            &name.to_string_lossy(),
+                            FILE_FIELD_BYTES,
+                        );
+                    }
+                    add_field(
+                        &mut fields,
+                        &mut remaining,
+                        &path.to_string_lossy(),
+                        FILE_FIELD_BYTES,
+                    );
                 }
                 paths.first().map_or_else(String::new, |path| {
                     snippet(
@@ -137,6 +174,11 @@ impl SearchIndex {
                     )
                 })
             }
+            ClipPayload::Text { text, .. } | ClipPayload::Color { raw: text, .. } => {
+                add_text(&mut fields, &mut remaining, text)
+            }
+            ClipPayload::Link { url } => add_text(&mut fields, &mut remaining, url.raw()),
+            ClipPayload::Email { address } => add_text(&mut fields, &mut remaining, address.raw()),
         };
         self.entries.insert(
             item.id,
@@ -147,13 +189,7 @@ impl SearchIndex {
                     is_pinned: item.is_pinned,
                     last_copied_at: item.last_copied_at,
                 },
-                date: DateTime::from_timestamp_millis(item.last_copied_at)
-                    .and_then(|utc| {
-                        let local = utc.with_timezone(&Local);
-                        utc.naive_utc().checked_add_offset(*local.offset())
-                    })
-                    .map(|local| local.date()),
-                fields,
+                fields: fields.into_boxed_slice(),
             },
         );
     }
@@ -177,37 +213,58 @@ impl SearchIndex {
         filter: TypeFilter,
         now_local_date: NaiveDate,
     ) -> Vec<SearchSection> {
-        let query = query.trim();
-        if query.len() > INDEX_BYTES {
+        self.query_with_date(query, filter, now_local_date, &Local)
+    }
+
+    fn query_with_date(
+        &mut self,
+        query: &str,
+        filter: TypeFilter,
+        now_local_date: NaiveDate,
+        zone: &impl TimeZone<Offset = FixedOffset>,
+    ) -> Vec<SearchSection> {
+        let (canonical, overflowed) = normalized_prefix(query.trim(), INDEX_BYTES);
+        if overflowed {
             return Vec::new();
         }
-        let canonical: String = query.nfc().collect();
         let use_folded = canonical.is_ascii() || fold_vietnamese(&canonical) == canonical;
         self.matcher.config.ignore_case = !canonical.chars().any(char::is_uppercase);
         let mut chars = Vec::new();
         let needle = Utf32Str::new(&canonical, &mut chars);
+        let required_chars = if !use_folded && needle.len() <= MAX_FUZZY_SCALARS {
+            character_mask(&canonical)
+        } else {
+            0
+        };
+        let mut field_chars = Vec::new();
         let mut hits = Vec::new();
         for (&id, entry) in &self.entries {
             if !passes_filter(filter, entry.row.content_type) {
                 continue;
             }
-            let (kind, score) = if needle.is_empty() {
-                (section_for_date(entry.date, now_local_date), (0, 0))
+            let score = if needle.is_empty() {
+                (0, 0)
             } else {
                 let Some(score) = entry
                     .fields
                     .iter()
-                    .filter_map(|field| rank(&mut self.matcher, field.view(use_folded), needle))
+                    .filter(|field| field.canonical_chars & required_chars == required_chars)
+                    .filter_map(|field| {
+                        let haystack = Utf32Str::new(field.text(use_folded), &mut field_chars);
+                        rank(&mut self.matcher, haystack, needle)
+                    })
                     .max()
                 else {
                     continue;
                 };
-                (SearchSectionKind::Matches, score)
+                score
             };
             let kind = if entry.row.is_pinned {
                 SearchSectionKind::Pinned
+            } else if needle.is_empty() {
+                section_for_date(local_date(entry.row.last_copied_at, zone), now_local_date)
             } else {
-                kind
+                SearchSectionKind::Matches
             };
             hits.push((
                 kind,
@@ -231,8 +288,22 @@ impl SearchIndex {
     }
 }
 
-fn add_text(fields: &mut Vec<Field>, text: &str) -> String {
-    fields.push(Field::new(text));
+fn add_field(fields: &mut Vec<Field>, remaining: &mut usize, text: &str, field_limit: usize) {
+    let limit = remaining
+        .saturating_sub(size_of::<Field>())
+        .min(field_limit);
+    if limit == 0 {
+        return;
+    }
+    let field = Field::new(text, limit);
+    if !field.canonical.is_empty() {
+        *remaining -= field.retained_bytes();
+        fields.push(field);
+    }
+}
+
+fn add_text(fields: &mut Vec<Field>, remaining: &mut usize, text: &str) -> String {
+    add_field(fields, remaining, text, INDEX_BYTES);
     snippet(text)
 }
 
@@ -245,6 +316,21 @@ fn snippet(text: &str) -> String {
         .to_owned()
 }
 
+fn normalized_prefix(text: &str, limit: usize) -> (String, bool) {
+    if text.len() <= limit && text.is_ascii() {
+        return (text.to_owned(), false);
+    }
+    // Let NFC see the next combining characters before deciding what fits.
+    let mut prefix = String::new();
+    for ch in text.nfc() {
+        if prefix.len() + ch.len_utf8() > limit {
+            return (prefix, true);
+        }
+        prefix.push(ch);
+    }
+    (prefix, false)
+}
+
 fn utf8_prefix(text: &str, max_bytes: usize) -> &str {
     let mut end = text.len().min(max_bytes);
     while !text.is_char_boundary(end) {
@@ -253,13 +339,20 @@ fn utf8_prefix(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
+// Match the nucleo case fold; bucket collisions only defer to the matcher.
+fn character_mask(text: &str) -> u64 {
+    text.chars().fold(0, |mask, ch| {
+        mask | 1 << (u32::from(to_lower_case(ch)) % u64::BITS)
+    })
+}
+
 fn rank(matcher: &mut Matcher, field: Utf32Str<'_>, needle: Utf32Str<'_>) -> Option<(u8, u16)> {
     if field.len() < needle.len() {
         return None;
     }
     // shortcut: over 2,048 scalars only literal prefixes are ranked, until nucleo widens its score.
     let prefix = field.slice(..needle.len());
-    let matches_prefix = if needle.len() <= 2_048 {
+    let matches_prefix = if needle.len() <= MAX_FUZZY_SCALARS {
         matcher.exact_match(prefix, needle).is_some()
     } else if matcher.config.ignore_case {
         prefix
@@ -272,7 +365,7 @@ fn rank(matcher: &mut Matcher, field: Utf32Str<'_>, needle: Utf32Str<'_>) -> Opt
     if matches_prefix {
         return Some((if field.len() == needle.len() { 3 } else { 2 }, 0));
     }
-    if needle.len() <= 2_048 {
+    if needle.len() <= MAX_FUZZY_SCALARS {
         matcher.fuzzy_match(field, needle).map(|score| (1, score))
     } else {
         None
@@ -303,5 +396,126 @@ fn section_for_date(date: Option<NaiveDate>, now: NaiveDate) -> SearchSectionKin
             SearchSectionKind::ThisWeek
         }
         _ => SearchSectionKind::Earlier,
+    }
+}
+
+fn local_date(timestamp_ms: i64, zone: &impl TimeZone<Offset = FixedOffset>) -> Option<NaiveDate> {
+    let utc = DateTime::from_timestamp_millis(timestamp_ms)?.naive_utc();
+    Some(
+        utc.checked_add_offset(zone.offset_from_utc_datetime(&utc))?
+            .date(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use chrono::Utc;
+
+    use super::*;
+    use crate::domain::{ContentHash, ExeName, SourceAppInfo};
+    use crate::ports::NewClip;
+
+    fn item(payload: ClipPayload, copied_at_ms: i64) -> ClipItem {
+        NewClip {
+            content_hash: ContentHash::new([0; 32]),
+            payload,
+            source_app: SourceAppInfo {
+                exe_name: ExeName::parse("editor.exe").unwrap(),
+                display_name: "Trình sửa".into(),
+                exe_path: None,
+                icon_key: None,
+            },
+            copied_at_ms,
+        }
+        .with_id(ClipId::new(1).unwrap())
+    }
+
+    fn text(text: String) -> ClipPayload {
+        ClipPayload::Text {
+            char_count: text.chars().count(),
+            word_count: 1,
+            text,
+        }
+    }
+
+    fn assert_budget(index: &SearchIndex) {
+        let entry = index.entries.values().next().unwrap();
+        let retained = size_of_val(entry.fields.as_ref())
+            + entry
+                .fields
+                .iter()
+                .map(|field| field.canonical.len() + field.folded.as_deref().map_or(0, str::len))
+                .sum::<usize>();
+        assert!(retained <= 65_536, "search fields retain {retained} bytes");
+        assert!(entry.row.snippet.capacity() <= 160);
+    }
+
+    #[test]
+    fn mixed_text_has_one_retained_search_budget() {
+        let mut index = SearchIndex::default();
+        index.upsert(&item(
+            text(format!(
+                "HÓA ĐƠN {}{}",
+                "x".repeat(50_000),
+                "ắ".repeat(100_000)
+            )),
+            0,
+        ));
+        assert_budget(&index);
+        assert_eq!(
+            index.query("hóa đơn", TypeFilter::Text, NaiveDate::MIN)[0].ids,
+            [ClipId::new(1).unwrap()]
+        );
+    }
+
+    #[test]
+    fn many_files_share_one_retained_search_budget() {
+        let mut index = SearchIndex::default();
+        let mut paths = vec![PathBuf::from("special-folder/Chứng từ.pdf")];
+        paths.extend((0..2_000).map(|i| PathBuf::from(format!("Thư mục {i}/Biên bản {i}.pdf"))));
+        index.upsert(&item(
+            ClipPayload::File {
+                paths,
+                total_size: None,
+            },
+            0,
+        ));
+        assert_budget(&index);
+        for query in [
+            "trinh sua",
+            "Chứng từ.pdf",
+            "special-folder",
+            "Biên bản 60.pdf",
+        ] {
+            assert_eq!(
+                index.query(query, TypeFilter::File, NaiveDate::MIN)[0].ids,
+                [ClipId::new(1).unwrap()]
+            );
+        }
+    }
+
+    #[test]
+    fn empty_search_regroups_existing_rows_when_local_timezone_changes() {
+        let mut index = SearchIndex::default();
+        let timestamp = Utc
+            .with_ymd_and_hms(2026, 12, 16, 0, 30, 0)
+            .unwrap()
+            .timestamp_millis();
+        index.upsert(&item(text("example".into()), timestamp));
+        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        for (offset, expected) in [
+            (3_600, SearchSectionKind::Today),
+            (-3_600, SearchSectionKind::Yesterday),
+        ] {
+            let zone = FixedOffset::east_opt(offset).unwrap();
+            let sections = index.query_with_date("", TypeFilter::All, today, &zone);
+            assert_eq!(sections[0].kind, expected);
+        }
+        let zone = FixedOffset::east_opt(3_600).unwrap();
+        let end_of_calendar = NaiveDate::MAX.and_hms_opt(23, 59, 0).unwrap().and_utc();
+        assert_eq!(local_date(end_of_calendar.timestamp_millis(), &zone), None);
+        assert_eq!(local_date(i64::MAX, &zone), None);
     }
 }

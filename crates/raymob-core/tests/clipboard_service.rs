@@ -1,7 +1,7 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io;
 
-use raymob_core::config::HistoryConfig;
 use raymob_core::domain::{
     BlobId, ClipId, ClipItem, ClipPayload, ClipboardSnapshot, ContentHash, ExeName, RgbaImage,
     SourceAppInfo,
@@ -10,9 +10,10 @@ use raymob_core::ports::{
     BlobStore, BlobWrite, ClipboardEvent, DeleteAllScope, DeletedClip, HistoryRepository,
     InsertError, NewClip, RetentionEntry, StoredImage,
 };
-use raymob_core::services::{ClipboardService, IngestError, IngestOutcome};
+use raymob_core::services::{ClipboardService, IngestError, IngestOutcome, RetentionPolicy};
 
 const KEY: [u8; 32] = [7; 32];
+const IMAGE_LIMIT_MB: u32 = 25;
 
 #[derive(Default)]
 struct MemoryHistory {
@@ -20,6 +21,7 @@ struct MemoryHistory {
     next_id: i64,
     insert_failure: Option<bool>,
     fail_delete: bool,
+    retention_reads: Cell<usize>,
 }
 
 impl HistoryRepository for MemoryHistory {
@@ -35,6 +37,7 @@ impl HistoryRepository for MemoryHistory {
     }
 
     fn retention_entries(&self) -> io::Result<Vec<RetentionEntry>> {
+        self.retention_reads.set(self.retention_reads.get() + 1);
         Ok(self.items.values().map(RetentionEntry::from).collect())
     }
 
@@ -171,19 +174,16 @@ fn blob(item: &ClipItem) -> &BlobId {
 #[test]
 fn test_ingest_dedup_and_retention_cleans_blobs() {
     let mut clips = ClipboardService::new(MemoryHistory::default(), MemoryBlobs::default());
-    let config = HistoryConfig {
-        max_items: 2,
-        ..HistoryConfig::default()
-    };
-    let IngestOutcome::Recorded { item: original, .. } =
-        clips.ingest(&event(1, "a.exe", 10), &KEY, &config).unwrap()
+    let IngestOutcome::Recorded { item: original } = clips
+        .ingest(&event(1, "a.exe", 10), &KEY, IMAGE_LIMIT_MB)
+        .unwrap()
     else {
         panic!("expected an insert");
     };
     assert!(clips.toggle_pin(original.id).unwrap().unwrap().is_pinned);
-    let IngestOutcome::Recorded {
-        item: duplicate, ..
-    } = clips.ingest(&event(1, "b.exe", 20), &KEY, &config).unwrap()
+    let IngestOutcome::Recorded { item: duplicate } = clips
+        .ingest(&event(1, "b.exe", 20), &KEY, IMAGE_LIMIT_MB)
+        .unwrap()
     else {
         panic!("expected a duplicate update");
     };
@@ -194,20 +194,31 @@ fn test_ingest_dedup_and_retention_cleans_blobs() {
     assert_eq!(duplicate.source_app.exe_name.as_str(), "b.exe");
     assert!(duplicate.is_pinned);
     assert_eq!(duplicate.payload, original.payload);
-    let IngestOutcome::Recorded { item: old, .. } =
-        clips.ingest(&event(2, "a.exe", 30), &KEY, &config).unwrap()
+    let IngestOutcome::Recorded { item: old } = clips
+        .ingest(&event(2, "a.exe", 30), &KEY, IMAGE_LIMIT_MB)
+        .unwrap()
     else {
         panic!("expected a second image");
     };
-    let IngestOutcome::Recorded {
-        item: latest,
-        retention,
-        ..
-    } = clips.ingest(&event(3, "a.exe", 40), &KEY, &config).unwrap()
+    let IngestOutcome::Recorded { item: latest } = clips
+        .ingest(&event(3, "a.exe", 40), &KEY, IMAGE_LIMIT_MB)
+        .unwrap()
     else {
         panic!("expected a third image");
     };
-    let deletion = retention.unwrap();
+    assert_eq!(clips.repository().retention_reads.get(), 0);
+    assert!(clips.repository().get(old.id).unwrap().is_some());
+    assert!(clips.blobs().read(blob(&old)).is_ok());
+    let deletion = clips
+        .run_retention(
+            RetentionPolicy {
+                retention_days: 90,
+                max_items: 2,
+            },
+            40,
+        )
+        .unwrap();
+    assert_eq!(clips.repository().retention_reads.get(), 1);
     assert_eq!(deletion.deleted, [old.id]);
     assert!(deletion.cleanup_failures.is_empty());
     assert_eq!(clips.blobs().writes, 3);
@@ -251,7 +262,7 @@ fn image_insert_failure_only_reclaims_blobs_known_to_be_unreferenced() {
         };
         let mut clips = ClipboardService::new(repo, MemoryBlobs::default());
         let error = clips
-            .ingest(&event(1, "a.exe", 10), &KEY, &HistoryConfig::default())
+            .ingest(&event(1, "a.exe", 10), &KEY, IMAGE_LIMIT_MB)
             .unwrap_err();
         assert!(matches!(
             error,
@@ -264,10 +275,10 @@ fn image_insert_failure_only_reclaims_blobs_known_to_be_unreferenced() {
         assert_eq!(clips.blobs().read(&image_id).is_ok(), unknown);
         assert_eq!(clips.repository().items.len(), usize::from(unknown));
         let retry = clips
-            .ingest(&event(1, "b.exe", 20), &KEY, &HistoryConfig::default())
+            .ingest(&event(1, "b.exe", 20), &KEY, IMAGE_LIMIT_MB)
             .unwrap();
         assert!(
-            matches!(retry, IngestOutcome::Recorded { item, .. } if item.times_copied == if unknown { 2 } else { 1 })
+            matches!(retry, IngestOutcome::Recorded { item } if item.times_copied == if unknown { 2 } else { 1 })
         );
         assert_eq!(clips.blobs().images.len(), 1);
     }
@@ -285,8 +296,8 @@ fn deletion_only_cleans_after_commit_and_reports_failed_file_cleanup() {
             ..MemoryBlobs::default()
         };
         let mut clips = ClipboardService::new(repo, blobs);
-        let IngestOutcome::Recorded { item, .. } = clips
-            .ingest(&event(1, "a.exe", 10), &KEY, &HistoryConfig::default())
+        let IngestOutcome::Recorded { item } = clips
+            .ingest(&event(1, "a.exe", 10), &KEY, IMAGE_LIMIT_MB)
             .unwrap()
         else {
             panic!("expected an insert");
@@ -313,14 +324,8 @@ fn skipped_images_and_retention_failures_are_distinct_from_insertion_errors() {
         ..MemoryBlobs::default()
     };
     let mut clips = ClipboardService::new(MemoryHistory::default(), blobs);
-    let image_limit = HistoryConfig {
-        max_image_mb: 1,
-        ..HistoryConfig::default()
-    };
     assert!(matches!(
-        clips
-            .ingest(&event(1, "a.exe", 10), &KEY, &image_limit)
-            .unwrap(),
+        clips.ingest(&event(1, "a.exe", 10), &KEY, 1).unwrap(),
         IngestOutcome::ImageExceedsLimit
     ));
     assert!(clips.repository().items.is_empty());
@@ -329,22 +334,30 @@ fn skipped_images_and_retention_failures_are_distinct_from_insertion_errors() {
         ..MemoryHistory::default()
     };
     let mut clips = ClipboardService::new(repo, MemoryBlobs::default());
-    let config = HistoryConfig {
-        max_items: 1,
-        ..HistoryConfig::default()
-    };
     let mut text = event(1, "a.exe", 10);
     text.snapshot = ClipboardSnapshot {
         has_unicode_text: true,
         unicode_text: Some("  clipboard text\r\n".into()),
         ..ClipboardSnapshot::default()
     };
-    clips.ingest(&event(1, "a.exe", 5), &KEY, &config).unwrap();
-    let IngestOutcome::Recorded { item, retention } = clips.ingest(&text, &KEY, &config).unwrap()
+    clips
+        .ingest(&event(1, "a.exe", 5), &KEY, IMAGE_LIMIT_MB)
+        .unwrap();
+    let IngestOutcome::Recorded { item } = clips.ingest(&text, &KEY, IMAGE_LIMIT_MB).unwrap()
     else {
         panic!("expected text to be recorded");
     };
-    assert!(retention.is_err());
+    assert!(
+        clips
+            .run_retention(
+                RetentionPolicy {
+                    retention_days: 0,
+                    max_items: 1
+                },
+                10
+            )
+            .is_err()
+    );
     assert!(
         matches!(clips.repository().get(item.id).unwrap().unwrap().payload, ClipPayload::Text { text, .. } if text == "  clipboard text\r\n")
     );

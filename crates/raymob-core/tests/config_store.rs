@@ -187,3 +187,35 @@ fn config_read_access_errors_are_not_recovery() {
     assert_eq!(fs::read_to_string(&path).unwrap(), SPEC_V1);
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
+
+#[cfg(windows)]
+#[test]
+fn config_replace_denied_preserves_original_and_backups() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let backup = dir.path().join("config.toml.bak");
+    let recovery_backup = dir.path().join("config.toml.bak.1");
+    fs::write(&backup, b"prior backup").unwrap();
+    for contents in [SPEC_V1, "broken = ["] {
+        fs::write(&path, contents).unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ, deliberately without FILE_SHARE_DELETE.
+            .open(&path)
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+        let error = if contents == SPEC_V1 {
+            ConfigStore::save_atomic(&path, &Config::default()).unwrap_err()
+        } else {
+            ConfigStore::load_or_recover(&path).unwrap_err()
+        };
+        assert!(matches!(error, CoreError::ConfigIo { path: failed, .. } if failed == path));
+        assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+        assert_eq!(fs::read(&backup).unwrap(), b"prior backup");
+        drop(lock);
+    }
+    assert_eq!(fs::read(&recovery_backup).unwrap(), b"broken = [");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+}

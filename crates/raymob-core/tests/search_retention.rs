@@ -148,6 +148,82 @@ fn search_indexes_paths_and_basenames_and_respects_utf8_budget() {
     );
 }
 
+#[test]
+fn normalized_spelling_is_identical_at_the_retained_boundary() {
+    let mut index = SearchIndex::default();
+    let mut matches_at = |padding: usize, accent: &str, query: &str| {
+        index.upsert(&item(
+            1,
+            format!("{}{}v{}", "x".repeat(padding), accent, "z".repeat(65_536)),
+            0,
+            false,
+        ));
+        hits(&mut index, query, TypeFilter::Text) == [1]
+    };
+    let (mut fits, mut exceeds) = (0, 65_536);
+    while exceeds - fits > 1 {
+        let midpoint = usize::midpoint(fits, exceeds);
+        if matches_at(midpoint, "ắ", "ắv") {
+            fits = midpoint;
+        } else {
+            exceeds = midpoint;
+        }
+    }
+    for spelling in ["ắ", "a\u{306}\u{301}"] {
+        for query in ["ắv", "av"] {
+            assert!(matches_at(fits, spelling, query), "{spelling:?}, {query}");
+            assert!(
+                !matches_at(exceeds, spelling, query),
+                "{spelling:?}, {query}"
+            );
+        }
+    }
+    assert!(!matches_at(fits, "a", "ắv"));
+    assert!(matches_at(fits, "a", "av"));
+}
+
+#[test]
+fn long_needles_use_literal_ranking_after_the_fuzzy_score_limit() {
+    let mut index = SearchIndex::default();
+    let text = "Ắ".repeat(2_048);
+    index.rebuild(&[
+        item(1, format!("{text}Ắ tail"), 0, false),
+        item(2, format!("{text}Ắ"), 0, false),
+        item(
+            3,
+            format!("{}-{}Ắ", "Ắ".repeat(1_024), "Ắ".repeat(1_024)),
+            0,
+            false,
+        ),
+    ]);
+    assert_eq!(
+        hits(&mut index, &"ắ".repeat(2_048), TypeFilter::Text),
+        [2, 1, 3]
+    );
+    assert_eq!(
+        hits(&mut index, &"ắ".repeat(2_049), TypeFilter::Text),
+        [2, 1]
+    );
+}
+
+#[test]
+fn long_queries_use_the_normalized_size_limit() {
+    let mut index = SearchIndex::default();
+    index.upsert(&item(1, "한".repeat(10_000), 0, false));
+    assert_eq!(
+        hits(&mut index, &"한".repeat(10_000), TypeFilter::Text),
+        [1]
+    );
+    assert_eq!(
+        hits(
+            &mut index,
+            &"\u{1112}\u{1161}\u{11ab}".repeat(10_000),
+            TypeFilter::Text
+        ),
+        [1]
+    );
+}
+
 fn sample_index() -> SearchIndex {
     let mut index = SearchIndex::default();
     for value in 1..=5_000 {
@@ -190,23 +266,72 @@ fn test_search_5000_items_is_correct() {
 #[ignore = "run explicitly in release to measure the 5 ms target"]
 fn test_search_5000_items_under_5ms() {
     let mut index = sample_index();
-    let _ = hits(&mut index, "hoa don", TypeFilter::All);
-    let mut times: Vec<Duration> = (0..200)
+    let broad: Vec<_> = std::iter::once(30)
+        .chain((1..=5_000).rev().filter(|id| *id != 30))
+        .collect();
+    measure_queries(
+        &mut index,
+        "original selective",
+        "hoa don",
+        &[30, 20, 10, 40],
+        200,
+    );
+    measure_queries(&mut index, "broad source match", "trinh sua", &broad, 200);
+    measure_queries(&mut index, "empty query / local dates", "", &broad, 30);
+
+    let prefix = "batch item đang xử lý; ".repeat(900);
+    let suffix = "kết quả đã được lưu; ".repeat(4_000);
+    let start = Instant::now();
+    for value in 4_745..=5_000 {
+        let marker = if value == 5_000 { "ắv" } else { "xq" };
+        index.upsert(&item(
+            value,
+            format!("{prefix}{marker}{suffix}"),
+            timestamp(16) + value,
+            false,
+        ));
+    }
+    println!(
+        "Reindexed 256 mixed payloads of {} bytes each in {:.1} ms",
+        prefix.len() + suffix.len() + "ắv".len(),
+        start.elapsed().as_secs_f64() * 1_000.0
+    );
+    measure_queries(&mut index, "mixed text, unaccented", "av", &[5_000], 50);
+    measure_queries(&mut index, "mixed text, accented", "ắv", &[5_000], 50);
+    let long_ids: Vec<_> = (4_745..=5_000).rev().collect();
+    measure_queries(
+        &mut index,
+        "mixed text, dense accented matches",
+        "đang",
+        &long_ids,
+        20,
+    );
+}
+
+fn measure_queries(
+    index: &mut SearchIndex,
+    label: &str,
+    query: &str,
+    expected: &[i64],
+    samples: usize,
+) {
+    assert_eq!(hits(index, query, TypeFilter::All), expected);
+    let mut times: Vec<Duration> = (0..samples)
         .map(|_| {
             let start = Instant::now();
-            let ids = hits(&mut index, "hoa don", TypeFilter::All);
+            let ids = hits(index, query, TypeFilter::All);
             let elapsed = start.elapsed();
-            assert_eq!(ids, [30, 20, 10, 40]);
+            assert_eq!(ids, expected);
             elapsed
         })
         .collect();
     times.sort_unstable();
     println!(
-        "5,000 items, 200 queries: min {:.3} ms, p50 {:.3} ms, p95 {:.3} ms, max {:.3} ms",
+        "{label}: 5,000 items, {samples} queries: min {:.3} ms, p50 {:.3} ms, p95 {:.3} ms, max {:.3} ms",
         times[0].as_secs_f64() * 1_000.0,
-        times[99].as_secs_f64() * 1_000.0,
-        times[189].as_secs_f64() * 1_000.0,
-        times[199].as_secs_f64() * 1_000.0
+        times[samples.div_ceil(2) - 1].as_secs_f64() * 1_000.0,
+        times[(samples * 95).div_ceil(100) - 1].as_secs_f64() * 1_000.0,
+        times[samples - 1].as_secs_f64() * 1_000.0
     );
 }
 
