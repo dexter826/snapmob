@@ -1,3 +1,5 @@
+use std::{io, path::PathBuf};
+
 use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -20,4 +22,15 @@ pub enum CoreError {
     InvalidExeName,
     #[error("RGBA images require positive dimensions and exactly four bytes per pixel")]
     InvalidRgbaImage,
+    #[error("unsupported config schema version: {0}")]
+    UnsupportedConfigVersion(i64),
+    #[error("invalid config: {0}")]
+    InvalidConfig(String),
+    #[error("config I/O at {path}: {detail}")]
+    ConfigIo {
+        path: PathBuf,
+        kind: io::ErrorKind,
+        raw_os_error: Option<i32>,
+        detail: String,
+    },
 }
