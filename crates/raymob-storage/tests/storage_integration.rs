@@ -363,11 +363,20 @@ fn blob_references_are_released_once_after_commit_and_failed_commit_is_unknown()
             .ok_or("failed commit removed a row")?,
         &second,
     );
-    conn.execute_batch("DROP TRIGGER fail_delete;")?;
+    conn.execute_batch("DROP TRIGGER fail_insert; DROP TRIGGER fail_delete;")?;
     assert_eq!(
         store.repo.delete(&[second.id, second.id])?[0].unreferenced_blob,
-        Some(blob)
+        Some(blob.clone())
     );
+    let first = store.repo.insert(new_clip(4, image_payload(&blob))?)?;
+    let second = store.repo.insert(new_clip(5, image_payload(&blob))?)?;
+    let released: Vec<_> = store
+        .repo
+        .delete(&[first.id, second.id])?
+        .into_iter()
+        .filter_map(|clip| clip.unreferenced_blob)
+        .collect();
+    assert_eq!(released, [blob]);
     assert!(store.repo.referenced_blob_ids()?.is_empty());
     Ok(())
 }
@@ -379,6 +388,8 @@ fn an_inconsistent_blob_reference_does_not_produce_a_sweep_set() -> TestResult {
     let pixels = RgbaImage::new(4, 3, vec![10; 48])?;
     let actual = write_blob(&mut store, &pixels, 1)?.id;
     let item = store.repo.insert(new_clip(1, image_payload(&actual))?)?;
+    let shared = store.repo.insert(new_clip(2, image_payload(&actual))?)?;
+    let unrelated = store.repo.insert(new_clip(3, text("unrelated"))?)?;
     let conn = Connection::open(root.path().join("history.db"))?;
     conn.execute(
         "UPDATE clip_items SET blob_id = 'different-but-valid' WHERE id = ?1",
@@ -388,7 +399,181 @@ fn an_inconsistent_blob_reference_does_not_produce_a_sweep_set() -> TestResult {
         store.repo.referenced_blob_ids(),
         Err(StorageError::InvalidRow)
     ));
+    assert_eq!(
+        store.repo.delete(&[unrelated.id])?[0].unreferenced_blob,
+        None
+    );
+    assert!(store.repo.delete(&[shared.id]).is_err());
+    assert!(store.repo.delete(&[item.id]).is_err());
+    conn.execute(
+        "UPDATE clip_items SET blob_id = NULL, content_type = 0 WHERE id = ?1",
+        [item.id.value()],
+    )?;
+    assert!(store.repo.delete(&[shared.id]).is_err());
+    let retained: i64 = conn.query_row("SELECT count(*) FROM clip_items", [], |row| row.get(0))?;
+    assert_eq!(retained, 2);
     assert_eq!(store.blobs.read(&actual)?, pixels);
+    Ok(())
+}
+
+#[test]
+fn recovery_resumes_from_archived_and_keeps_the_warning_after_install() -> TestResult {
+    let root = TempDir::new()?;
+    let live = root.path().join("store");
+    let backup_root = root.path().join("raymob-Abc123Def456.bak");
+    let archive = backup_root.join("store");
+    let staged = backup_root.join("staged");
+    let mut old = open(&live)?;
+    old.repo.insert(new_clip(1, text(SECRET))?)?;
+    drop(old);
+    let original = fs::read(live.join("history.db"))?;
+    let fresh = open(&staged)?;
+    let next_key = *fresh.crypto.hmac_key();
+    drop(fresh);
+    fs::write(
+        root.path().join("store.recovery"),
+        b"raymob-Abc123Def456.bak",
+    )?;
+    fs::rename(&live, &archive)?;
+
+    let replacement = open(&live)?;
+    assert_eq!(*replacement.crypto.hmac_key(), next_key);
+    assert_eq!(
+        replacement.recovery,
+        Some(StorageRecovery::ResetFromBackup {
+            backup_dir: archive.clone()
+        })
+    );
+    assert!(!staged.exists());
+    assert_eq!(fs::read(archive.join("history.db"))?, original);
+    drop(replacement);
+    assert_eq!(
+        open(&live)?.recovery,
+        Some(StorageRecovery::ResetFromBackup {
+            backup_dir: archive
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn unexpected_recovery_paths_and_malformed_marker_do_not_initialize_or_replace_history()
+-> TestResult {
+    let root = TempDir::new()?;
+    let live = root.path().join("store");
+    let backup_root = root.path().join("raymob-Abc123Def456.bak");
+    let archive = backup_root.join("store");
+    let marker = root.path().join("store.recovery");
+    fs::create_dir_all(&archive)?;
+    fs::write(archive.join("history.db"), b"archived")?;
+    fs::write(&marker, b"raymob-Abc123Def456.bak")?;
+    assert!(
+        matches!(open(&live), Err(StorageError::RecoveryPending { backup_dir, .. }) if backup_dir == archive)
+    );
+    assert!(!live.exists());
+
+    fs::create_dir_all(&live)?;
+    fs::write(live.join("keep"), b"active")?;
+    fs::create_dir_all(backup_root.join("staged"))?;
+    assert!(
+        matches!(open(&live), Err(StorageError::RecoveryPending { backup_dir, .. }) if backup_dir == archive)
+    );
+    fs::write(&marker, b"../somewhere-else")?;
+    assert!(
+        matches!(open(&live), Err(StorageError::InvalidRecoveryMarker(path)) if path == marker)
+    );
+    assert!(!live.join("master.key").exists());
+    assert_eq!(fs::read(live.join("keep"))?, b"active");
+    assert_eq!(fs::read(archive.join("history.db"))?, b"archived");
+    Ok(())
+}
+
+#[test]
+fn installed_recovery_is_reported_on_the_first_open_after_the_move() -> TestResult {
+    let root = TempDir::new()?;
+    let live = root.path().join("store");
+    let backup_root = root.path().join("raymob-Abc123Def456.bak");
+    let archive = backup_root.join("store");
+    let staged = backup_root.join("staged");
+    drop(open(&live)?);
+    let original = fs::read(live.join("history.db"))?;
+    let staged_store = open(&staged)?;
+    let staged_key = *staged_store.crypto.hmac_key();
+    drop(staged_store);
+    fs::write(
+        root.path().join("store.recovery"),
+        b"raymob-Abc123Def456.bak",
+    )?;
+    fs::rename(&live, &archive)?;
+    fs::rename(&staged, &live)?;
+
+    let installed = open(&live)?;
+    assert_eq!(*installed.crypto.hmac_key(), staged_key);
+    assert_eq!(
+        installed.recovery,
+        Some(StorageRecovery::ResetFromBackup {
+            backup_dir: archive.clone()
+        })
+    );
+    assert_eq!(fs::read(archive.join("history.db"))?, original);
+    Ok(())
+}
+
+#[test]
+fn row_size_guards_keep_large_original_text_and_reject_oversized_fields() -> TestResult {
+    let root = TempDir::new()?;
+    let mut store = open(root.path())?;
+    let original = "abcde".repeat(1024 * 1024);
+    let item = store.repo.insert(new_clip(1, text(&original))?)?;
+    assert_eq!(
+        store.repo.get(item.id)?.ok_or("large row missing")?.payload,
+        text(&original)
+    );
+
+    let mut oversized_source = new_clip(2, text("small"))?;
+    oversized_source.source_app.display_name = "a".repeat(257 * 1024);
+    assert!(matches!(
+        store.repo.insert(oversized_source),
+        Err(InsertError::Uncommitted(StorageError::RecordTooLarge))
+    ));
+    let oversized_payload = new_clip(3, text(&"\0".repeat(3 * 1024 * 1024)))?;
+    assert!(matches!(
+        store.repo.insert(oversized_payload),
+        Err(InsertError::Uncommitted(StorageError::RecordTooLarge))
+    ));
+    let too_long = PathBuf::from("x".repeat(32_768));
+    let oversized_paths = new_clip(
+        4,
+        ClipPayload::File {
+            paths: vec![too_long.clone()],
+            total_size: None,
+        },
+    )?;
+    let mut oversized_exe = new_clip(5, text("source path"))?;
+    oversized_exe.source_app.exe_path = Some(too_long);
+    for clip in [oversized_paths, oversized_exe] {
+        assert!(matches!(
+            store.repo.insert(clip),
+            Err(InsertError::Uncommitted(StorageError::RecordTooLarge))
+        ));
+    }
+    assert_eq!(store.repo.retention_entries()?.len(), 1);
+
+    let raw = Connection::open(root.path().join("history.db"))?;
+    for (column, size) in [
+        ("search_text_ciphertext", 257 * 1024),
+        ("payload_ciphertext", 16 * 1024 * 1024 + 1024),
+        ("payload_ciphertext", 17 * 1024 * 1024),
+    ] {
+        raw.execute(
+            &format!("UPDATE clip_items SET {column} = zeroblob(?1) WHERE id = ?2"),
+            [size, item.id.value()],
+        )?;
+        assert!(matches!(
+            store.repo.get(item.id),
+            Err(StorageError::RecordTooLarge)
+        ));
+    }
     Ok(())
 }
 
@@ -473,11 +658,41 @@ fn windows_key_read_and_backup_move_denials_preserve_the_original_store() -> Tes
         .share_mode(SHARE_READ_WRITE)
         .custom_flags(BACKUP_SEMANTICS)
         .open(&live)?;
-    assert!(matches!(open(&live), Err(StorageError::Io(_))));
+    let Err(StorageError::RecoveryPending {
+        backup_dir,
+        staged_dir,
+        ..
+    }) = open(&live)
+    else {
+        return Err("expected a resumable archive failure".into());
+    };
     drop(deny_move);
     assert_eq!(fs::read(&key)?, b"bad");
     assert_eq!(fs::read(live.join("history.db"))?, db);
-    assert_eq!(fs::read_dir(root.path())?.count(), 1);
+    assert!(!backup_dir.exists());
+    assert!(staged_dir.join("history.db").is_file());
+
+    let deny_install = OpenOptions::new()
+        .read(true)
+        .share_mode(SHARE_READ_WRITE)
+        .custom_flags(BACKUP_SEMANTICS)
+        .open(&staged_dir)?;
+    assert!(
+        matches!(open(&live), Err(StorageError::RecoveryPending { backup_dir: dir, .. }) if dir == backup_dir)
+    );
+    assert!(!live.exists());
+    assert_eq!(fs::read(backup_dir.join("history.db"))?, db);
+    assert!(staged_dir.join("history.db").is_file());
+    drop(deny_install);
+
+    let reopened = open(&live)?;
+    assert_eq!(
+        reopened.recovery,
+        Some(StorageRecovery::ResetFromBackup {
+            backup_dir: backup_dir.clone()
+        })
+    );
+    assert_eq!(fs::read(backup_dir.join("history.db"))?, db);
     Ok(())
 }
 

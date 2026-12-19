@@ -27,19 +27,25 @@ pub enum StorageError {
     WalUnavailable,
     #[error("inconsistent history row metadata")]
     InvalidRow,
+    #[error("the history record exceeds the storage size limit")]
+    RecordTooLarge,
+    #[error("the history connection has an unresolved transaction; reopen storage")]
+    UncommittedTransaction,
+    #[error("invalid history recovery marker at {0:?}")]
+    InvalidRecoveryMarker(PathBuf),
     #[error(
-        "could not install the replacement store ({install}); the old store is at {backup_dir:?} (restore failed: {restore})"
+        "history recovery could not finish: {source} (backup: {backup_dir:?}, staging: {staged_dir:?})"
     )]
-    RecoveryInstall {
+    RecoveryPending {
         backup_dir: PathBuf,
+        staged_dir: PathBuf,
         #[source]
-        install: io::Error,
-        restore: io::Error,
+        source: Box<StorageError>,
     },
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(rusqlite::Error),
     #[error(transparent)]
     InvalidData(#[from] CoreError),
     #[error("could not encode or decode a history record")]
@@ -50,4 +56,14 @@ pub enum StorageError {
     PngDecode(#[from] png::DecodingError),
     #[error("could not allocate a storage buffer")]
     Allocation(#[from] TryReserveError),
+}
+
+impl From<rusqlite::Error> for StorageError {
+    fn from(error: rusqlite::Error) -> Self {
+        if error.sqlite_error_code() == Some(rusqlite::ErrorCode::TooBig) {
+            Self::RecordTooLarge
+        } else {
+            Self::Sqlite(error)
+        }
+    }
 }

@@ -4,15 +4,13 @@ use raymob_core::{
     domain::{BlobId, ClipId, ClipItem, ClipPayload, ContentHash, SourceAppInfo},
     ports::{DeletedClip, HistoryRepository, InsertError, NewClip, RetentionEntry},
 };
-use rusqlite::{
-    Connection, OptionalExtension, Params, Row, Transaction, TransactionBehavior, params,
-};
+use rusqlite::{Connection, Params, Row, Transaction, TransactionBehavior, limits::Limit, params};
 
 use super::{
     migrations,
     record::{
-        blob_ref, content_type_code, decrypt_payload, decrypt_source, encrypt_payload,
-        encrypt_source,
+        MAX_ROW_BYTES, blob_ref, check_ciphertext_sizes, content_type_code, decrypt_payload,
+        decrypt_source, encrypt_payload, encrypt_source,
     },
 };
 use crate::{CryptoBox, StorageError};
@@ -33,6 +31,8 @@ impl SqliteHistoryRepository {
     /// Returns a database error, or refuses an unsupported schema or unavailable WAL mode.
     pub fn open(db_path: &Path, crypto: Arc<CryptoBox>) -> Result<Self, StorageError> {
         let mut connection = Connection::open(db_path)?;
+        let max_row = i32::try_from(MAX_ROW_BYTES).map_err(|_| StorageError::RecordTooLarge)?;
+        connection.set_limit(Limit::SQLITE_LIMIT_LENGTH, max_row)?;
         let mode: String =
             connection.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
         if !mode.eq_ignore_ascii_case("wal") {
@@ -53,13 +53,16 @@ impl SqliteHistoryRepository {
     /// # Errors
     /// Returns a read or validation error without exposing a partial set.
     pub fn referenced_blob_ids(&self) -> Result<HashSet<BlobId>, StorageError> {
-        let mut ids = HashSet::new();
-        self.visit(&mut |item| {
-            if let ClipPayload::Image { blob_id, .. } = &item.payload {
-                ids.insert(blob_id.clone());
-            }
-        })?;
-        Ok(ids)
+        self.ensure_autocommit()?;
+        collect_references(&self.connection, &self.crypto)
+    }
+
+    fn ensure_autocommit(&self) -> Result<(), StorageError> {
+        if self.connection.is_autocommit() {
+            Ok(())
+        } else {
+            Err(StorageError::UncommittedTransaction)
+        }
     }
 }
 
@@ -67,21 +70,17 @@ impl HistoryRepository for SqliteHistoryRepository {
     type Error = StorageError;
 
     fn get(&self, id: ClipId) -> Result<Option<ClipItem>, Self::Error> {
+        self.ensure_autocommit()?;
         select_item(&self.connection, &self.crypto, "id", [id.value()])
     }
 
     fn visit(&self, visit: &mut dyn FnMut(&ClipItem)) -> Result<(), Self::Error> {
-        let mut statement = self
-            .connection
-            .prepare(&format!("SELECT {ITEM_COLUMNS} FROM clip_items"))?;
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            visit(&decode_row(row, &self.crypto)?);
-        }
-        Ok(())
+        self.ensure_autocommit()?;
+        visit_rows(&self.connection, &self.crypto, visit)
     }
 
     fn retention_entries(&self) -> Result<Vec<RetentionEntry>, Self::Error> {
+        self.ensure_autocommit()?;
         let mut statement = self
             .connection
             .prepare("SELECT id, last_copied_at, is_pinned FROM clip_items")?;
@@ -98,12 +97,20 @@ impl HistoryRepository for SqliteHistoryRepository {
     }
 
     fn insert(&mut self, clip: NewClip) -> Result<ClipItem, InsertError<Self::Error>> {
+        self.ensure_autocommit().map_err(InsertError::Unknown)?;
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| InsertError::Uncommitted(error.into()))?;
-        let item =
-            insert_row(&transaction, &self.crypto, clip).map_err(InsertError::Uncommitted)?;
+        let item = match insert_row(&transaction, &self.crypto, clip) {
+            Ok(item) => item,
+            Err(error) => {
+                transaction
+                    .rollback()
+                    .map_err(|error| InsertError::Unknown(error.into()))?;
+                return Err(InsertError::Uncommitted(error));
+            }
+        };
         transaction
             .commit()
             .map_err(|error| InsertError::Unknown(error.into()))?;
@@ -116,6 +123,7 @@ impl HistoryRepository for SqliteHistoryRepository {
         source_app: &SourceAppInfo,
         copied_at_ms: i64,
     ) -> Result<Option<ClipItem>, Self::Error> {
+        self.ensure_autocommit()?;
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -140,6 +148,7 @@ impl HistoryRepository for SqliteHistoryRepository {
     }
 
     fn toggle_pin(&mut self, id: ClipId) -> Result<Option<ClipItem>, Self::Error> {
+        self.ensure_autocommit()?;
         update_item(
             &mut self.connection,
             &self.crypto,
@@ -154,6 +163,7 @@ impl HistoryRepository for SqliteHistoryRepository {
         id: ClipId,
         recalled_at_ms: i64,
     ) -> Result<Option<ClipItem>, Self::Error> {
+        self.ensure_autocommit()?;
         update_item(
             &mut self.connection,
             &self.crypto,
@@ -164,41 +174,67 @@ impl HistoryRepository for SqliteHistoryRepository {
     }
 
     fn delete(&mut self, ids: &[ClipId]) -> Result<Vec<DeletedClip>, Self::Error> {
+        self.ensure_autocommit()?;
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut deleted = Vec::new();
         for &id in ids {
-            let blob: Option<Option<String>> = transaction
-                .query_row(
-                    "DELETE FROM clip_items WHERE id = ?1 RETURNING blob_id",
-                    [id.value()],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let Some(blob) = blob else { continue };
-            let unreferenced_blob = if let Some(blob) = blob {
-                let referenced: bool = transaction.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM clip_items WHERE blob_id = ?1)",
-                    [&blob],
-                    |row| row.get(0),
-                )?;
-                if referenced {
-                    None
-                } else {
-                    Some(BlobId::new(&blob)?)
-                }
-            } else {
-                None
+            let Some(item) = select_item(&transaction, &self.crypto, "id", [id.value()])? else {
+                continue;
             };
+            let unreferenced_blob = match item.payload {
+                ClipPayload::Image { blob_id, .. } => Some(blob_id),
+                _ => None,
+            };
+            if transaction.execute("DELETE FROM clip_items WHERE id = ?1", [id.value()])? != 1 {
+                return Err(StorageError::InvalidRow);
+            }
             deleted.push(DeletedClip {
                 id,
                 unreferenced_blob,
             });
         }
+        if deleted.iter().any(|clip| clip.unreferenced_blob.is_some()) {
+            let mut references = collect_references(&transaction, &self.crypto)?;
+            for clip in &mut deleted {
+                if let Some(blob) = &clip.unreferenced_blob {
+                    // Count a blob already assigned to another deletion as referenced.
+                    if !references.insert(blob.clone()) {
+                        clip.unreferenced_blob = None;
+                    }
+                }
+            }
+        }
         transaction.commit()?;
         Ok(deleted)
     }
+}
+
+fn visit_rows(
+    connection: &Connection,
+    crypto: &CryptoBox,
+    visit: &mut dyn FnMut(&ClipItem),
+) -> Result<(), StorageError> {
+    let mut statement = connection.prepare(&format!("SELECT {ITEM_COLUMNS} FROM clip_items"))?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        visit(&decode_row(row, crypto)?);
+    }
+    Ok(())
+}
+
+fn collect_references(
+    connection: &Connection,
+    crypto: &CryptoBox,
+) -> Result<HashSet<BlobId>, StorageError> {
+    let mut ids = HashSet::new();
+    visit_rows(connection, crypto, &mut |item| {
+        if let ClipPayload::Image { blob_id, .. } = &item.payload {
+            ids.insert(blob_id.clone());
+        }
+    })?;
+    Ok(ids)
 }
 
 fn insert_row(
@@ -277,9 +313,13 @@ fn decode_row(row: &Row<'_>, crypto: &CryptoBox) -> Result<ClipItem, StorageErro
         .get_ref(4)?
         .as_blob()
         .map_err(|_| StorageError::InvalidRow)?;
+    check_ciphertext_sizes(payload_ciphertext, source_ciphertext)?;
     let payload = decrypt_payload(crypto, id, &content_hash, payload_ciphertext)?;
     let source_app = decrypt_source(crypto, id, &content_hash, source_ciphertext)?;
-    let column_blob: Option<String> = row.get(5)?;
+    let column_blob = row
+        .get_ref(5)?
+        .as_str_or_null()
+        .map_err(|_| StorageError::InvalidRow)?;
     let mut item = NewClip {
         content_hash,
         payload,
@@ -288,7 +328,7 @@ fn decode_row(row: &Row<'_>, crypto: &CryptoBox) -> Result<ClipItem, StorageErro
     }
     .with_id(id);
     if content_type_code(item.content_type) != row.get::<_, i64>(2)?
-        || blob_ref(&item.payload) != column_blob.as_deref()
+        || blob_ref(&item.payload) != column_blob
     {
         return Err(StorageError::InvalidRow);
     }
@@ -296,4 +336,77 @@ fn decode_row(row: &Row<'_>, crypto: &CryptoBox) -> Result<ClipItem, StorageErro
     item.times_copied = row.get(7)?;
     item.last_copied_at = row.get(9)?;
     Ok(item)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use raymob_core::ports::{SecretStore, SecretStoreError};
+
+    struct FakeSecretStore;
+
+    impl SecretStore for FakeSecretStore {
+        fn protect(&self, data: &[u8]) -> Result<Vec<u8>, SecretStoreError> {
+            Ok(data.iter().map(|byte| byte ^ 0xa5).collect())
+        }
+
+        fn unprotect(&self, data: &[u8]) -> Result<Vec<u8>, SecretStoreError> {
+            self.protect(data)
+        }
+    }
+
+    #[test]
+    fn a_connection_left_in_a_transaction_cannot_read_or_write_history()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use raymob_core::domain::ExeName;
+
+        let root = tempfile::tempdir()?;
+        let crypto = CryptoBox::open_or_init(&root.path().join("master.key"), &FakeSecretStore)?;
+        let mut repo =
+            SqliteHistoryRepository::open(&root.path().join("history.db"), Arc::new(crypto))?;
+        let new_clip = || -> Result<NewClip, raymob_core::CoreError> {
+            Ok(NewClip {
+                content_hash: ContentHash::new([7; 32]),
+                payload: ClipPayload::Image {
+                    blob_id: BlobId::new("pending")?,
+                    width: 1,
+                    height: 1,
+                    byte_size: 100,
+                },
+                source_app: SourceAppInfo {
+                    exe_name: ExeName::parse("test.exe")?,
+                    display_name: String::new(),
+                    exe_path: None,
+                    icon_key: None,
+                },
+                copied_at_ms: 0,
+            })
+        };
+        let id = repo.insert(new_clip()?)?.id;
+        repo.connection
+            .execute_batch("BEGIN IMMEDIATE; UPDATE clip_items SET is_pinned = 1")?;
+        let mut visited = false;
+        assert!(repo.get(id).is_err());
+        assert!(repo.visit(&mut |_| visited = true).is_err());
+        assert!(!visited);
+        assert!(repo.retention_entries().is_err());
+        assert!(repo.referenced_blob_ids().is_err());
+        assert!(matches!(
+            repo.insert(new_clip()?),
+            Err(InsertError::Unknown(_))
+        ));
+        assert!(repo.delete(&[id]).is_err());
+        assert!(repo.toggle_pin(id).is_err());
+        assert!(repo.promote_on_recall(id, 1).is_err());
+        let clip = new_clip()?;
+        assert!(
+            repo.record_duplicate(&clip.content_hash, &clip.source_app, 1)
+                .is_err()
+        );
+        let crypto = Arc::clone(&repo.crypto);
+        drop(repo);
+        let repo = SqliteHistoryRepository::open(&root.path().join("history.db"), crypto)?;
+        assert!(!repo.get(id)?.ok_or("missing committed row")?.is_pinned);
+        Ok(())
+    }
 }

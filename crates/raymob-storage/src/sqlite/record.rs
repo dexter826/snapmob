@@ -1,5 +1,6 @@
 use std::{
     borrow::Cow,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
@@ -8,12 +9,33 @@ use raymob_core::domain::{
     SourceAppInfo,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use zeroize::Zeroizing;
 
-use crate::{CryptoBox, StorageError};
+use crate::{CryptoBox, StorageError, crypto::ENCRYPTION_OVERHEAD};
 
 // The search index is rebuilt in memory from the original payload and encrypted source fields.
 const PAYLOAD: u8 = 0;
 const SEARCH: u8 = 1;
+const MAX_PAYLOAD_JSON: usize = 16 * 1024 * 1024;
+const MAX_SOURCE_JSON: usize = 256 * 1024;
+const MAX_NATIVE_PATH_UNITS: usize = 32_767;
+const MAX_PATHS: usize = 4096;
+const MAX_PATH_LIST_UNITS: usize = 256 * 1024;
+// A Windows unit uses at most five decimal digits plus a separator.
+const MAX_PATH_LIST_JSON: usize = 6 * MAX_PATH_LIST_UNITS + 3 * MAX_PATHS + 2;
+pub(super) const MAX_ROW_BYTES: usize =
+    MAX_PAYLOAD_JSON + MAX_SOURCE_JSON + 2 * ENCRYPTION_OVERHEAD + 4096;
+
+pub(super) fn check_ciphertext_sizes(payload: &[u8], source: &[u8]) -> Result<(), StorageError> {
+    if payload.len() > MAX_PAYLOAD_JSON + ENCRYPTION_OVERHEAD
+        || source.len() > MAX_SOURCE_JSON + ENCRYPTION_OVERHEAD
+    {
+        Err(StorageError::RecordTooLarge)
+    } else {
+        Ok(())
+    }
+}
 
 fn aad(field: u8, id: ClipId, hash: &ContentHash) -> [u8; 41] {
     let mut aad = [field; 41];
@@ -23,33 +45,38 @@ fn aad(field: u8, id: ClipId, hash: &ContentHash) -> [u8; 41] {
 }
 
 #[derive(Serialize, Deserialize)]
-enum StoredPayload<'a> {
+enum StoredPayload<'a, Paths> {
     Text {
+        #[serde(borrow)]
         text: Cow<'a, str>,
         char_count: usize,
         word_count: usize,
     },
-    Link(Cow<'a, str>),
-    Email(Cow<'a, str>),
+    Link(#[serde(borrow)] Cow<'a, str>),
+    Email(#[serde(borrow)] Cow<'a, str>),
     Color {
+        #[serde(borrow)]
         raw: Cow<'a, str>,
         rgba: [u8; 4],
     },
     Image {
+        #[serde(borrow)]
         blob_id: Cow<'a, str>,
         width: u32,
         height: u32,
         byte_size: u64,
     },
     File {
-        paths: Vec<NativePath>,
+        paths: Paths,
         total_size: Option<u64>,
     },
 }
 
 #[derive(Serialize, Deserialize)]
 struct StoredSource<'a> {
+    #[serde(borrow)]
     exe_name: Cow<'a, str>,
+    #[serde(borrow)]
     display_name: Cow<'a, str>,
     exe_path: Option<NativePath>,
     icon_key: Option<Cow<'a, str>>,
@@ -89,11 +116,11 @@ pub(super) fn encrypt_payload(
             byte_size: *byte_size,
         },
         ClipPayload::File { paths, total_size } => StoredPayload::File {
-            paths: paths.iter().map(|path| encode_path(path)).collect(),
+            paths: encode_paths(paths)?,
             total_size: *total_size,
         },
     };
-    let plain = zeroize::Zeroizing::new(serde_json::to_vec(&payload)?);
+    let plain = encode_json(&payload, MAX_PAYLOAD_JSON)?;
     crypto.encrypt(&aad(PAYLOAD, id, hash), &plain)
 }
 
@@ -103,8 +130,9 @@ pub(super) fn decrypt_payload(
     hash: &ContentHash,
     ciphertext: &[u8],
 ) -> Result<ClipPayload, StorageError> {
-    let plain = zeroize::Zeroizing::new(crypto.decrypt(&aad(PAYLOAD, id, hash), ciphertext)?);
-    Ok(match serde_json::from_slice(&plain)? {
+    let plain = Zeroizing::new(crypto.decrypt(&aad(PAYLOAD, id, hash), ciphertext)?);
+    let payload: StoredPayload<'_, &RawValue> = serde_json::from_slice(&plain)?;
+    Ok(match payload {
         StoredPayload::Text {
             text,
             char_count,
@@ -136,7 +164,7 @@ pub(super) fn decrypt_payload(
             byte_size,
         },
         StoredPayload::File { paths, total_size } => ClipPayload::File {
-            paths: paths.into_iter().map(decode_path).collect(),
+            paths: decode_paths(paths)?,
             total_size,
         },
     })
@@ -148,13 +176,18 @@ pub(super) fn encrypt_source(
     hash: &ContentHash,
     source: &SourceAppInfo,
 ) -> Result<Vec<u8>, StorageError> {
+    let mut path_budget = MAX_NATIVE_PATH_UNITS;
     let source = StoredSource {
         exe_name: Cow::Borrowed(source.exe_name.as_str()),
         display_name: Cow::Borrowed(&source.display_name),
-        exe_path: source.exe_path.as_deref().map(encode_path),
+        exe_path: source
+            .exe_path
+            .as_deref()
+            .map(|path| encode_path(path, &mut path_budget))
+            .transpose()?,
         icon_key: source.icon_key.as_deref().map(Cow::Borrowed),
     };
-    let plain = zeroize::Zeroizing::new(serde_json::to_vec(&source)?);
+    let plain = encode_json(&source, MAX_SOURCE_JSON)?;
     crypto.encrypt(&aad(SEARCH, id, hash), &plain)
 }
 
@@ -164,14 +197,61 @@ pub(super) fn decrypt_source(
     hash: &ContentHash,
     ciphertext: &[u8],
 ) -> Result<SourceAppInfo, StorageError> {
-    let plain = zeroize::Zeroizing::new(crypto.decrypt(&aad(SEARCH, id, hash), ciphertext)?);
+    let plain = Zeroizing::new(crypto.decrypt(&aad(SEARCH, id, hash), ciphertext)?);
     let source: StoredSource<'_> = serde_json::from_slice(&plain)?;
+    let mut path_budget = MAX_NATIVE_PATH_UNITS;
     Ok(SourceAppInfo {
         exe_name: ExeName::parse(&source.exe_name)?,
         display_name: source.display_name.into_owned(),
-        exe_path: source.exe_path.map(decode_path),
+        exe_path: source
+            .exe_path
+            .map(|path| decode_bounded_path(path, &mut path_budget))
+            .transpose()?,
         icon_key: source.icon_key.map(Cow::into_owned),
     })
+}
+
+fn encode_json(value: &impl Serialize, limit: usize) -> Result<Zeroizing<Vec<u8>>, StorageError> {
+    struct BoundedJson {
+        bytes: Zeroizing<Vec<u8>>,
+        limit: usize,
+        exceeded: bool,
+    }
+
+    impl Write for BoundedJson {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            let len = self.bytes.len();
+            if buffer.len() > self.limit - len {
+                self.exceeded = true;
+                return Err(io::Error::other("history record exceeds size limit"));
+            }
+            let needed = len + buffer.len();
+            if needed > self.bytes.capacity() {
+                let target = (self.bytes.capacity() * 2).max(needed).min(self.limit);
+                self.bytes
+                    .try_reserve_exact(target - len)
+                    .map_err(io::Error::other)?;
+            }
+            self.bytes.extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut output = BoundedJson {
+        bytes: Zeroizing::new(Vec::new()),
+        limit,
+        exceeded: false,
+    };
+    let result = serde_json::to_writer(&mut output, value);
+    if output.exceeded {
+        return Err(StorageError::RecordTooLarge);
+    }
+    result?;
+    Ok(output.bytes)
 }
 
 pub(super) fn content_type_code(kind: ContentType) -> i64 {
@@ -193,14 +273,62 @@ pub(super) fn blob_ref(payload: &ClipPayload) -> Option<&str> {
 }
 
 #[cfg(windows)]
-type NativePath = Vec<u16>;
+type NativeUnit = u16;
 #[cfg(unix)]
-type NativePath = Vec<u8>;
+type NativeUnit = u8;
+type NativePath = Vec<NativeUnit>;
+
+fn encode_paths(paths: &[PathBuf]) -> Result<Vec<NativePath>, StorageError> {
+    if paths.len() > MAX_PATHS {
+        return Err(StorageError::RecordTooLarge);
+    }
+    let mut budget = MAX_PATH_LIST_UNITS;
+    paths
+        .iter()
+        .map(|path| encode_path(path, &mut budget))
+        .collect()
+}
+
+fn decode_paths(paths: &RawValue) -> Result<Vec<PathBuf>, StorageError> {
+    if paths.get().len() > MAX_PATH_LIST_JSON {
+        return Err(StorageError::RecordTooLarge);
+    }
+    let paths: Vec<NativePath> = serde_json::from_str(paths.get())?;
+    if paths.len() > MAX_PATHS {
+        return Err(StorageError::RecordTooLarge);
+    }
+    let mut budget = MAX_PATH_LIST_UNITS;
+    paths
+        .into_iter()
+        .map(|path| decode_bounded_path(path, &mut budget))
+        .collect()
+}
+
+fn encode_path(path: &Path, budget: &mut usize) -> Result<NativePath, StorageError> {
+    let units: NativePath = native_units(path)
+        .take((*budget).min(MAX_NATIVE_PATH_UNITS) + 1)
+        .collect();
+    use_path_budget(units.len(), budget)?;
+    Ok(units)
+}
+
+fn decode_bounded_path(path: NativePath, budget: &mut usize) -> Result<PathBuf, StorageError> {
+    use_path_budget(path.len(), budget)?;
+    Ok(decode_path(path))
+}
+
+fn use_path_budget(len: usize, budget: &mut usize) -> Result<(), StorageError> {
+    if len > MAX_NATIVE_PATH_UNITS || len > *budget {
+        return Err(StorageError::RecordTooLarge);
+    }
+    *budget -= len;
+    Ok(())
+}
 
 #[cfg(windows)]
-fn encode_path(path: &Path) -> NativePath {
+fn native_units(path: &Path) -> impl Iterator<Item = NativeUnit> + '_ {
     use std::os::windows::ffi::OsStrExt;
-    path.as_os_str().encode_wide().collect()
+    path.as_os_str().encode_wide()
 }
 
 #[cfg(windows)]
@@ -214,9 +342,9 @@ fn decode_path(path: NativePath) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn encode_path(path: &Path) -> NativePath {
+fn native_units(path: &Path) -> impl Iterator<Item = NativeUnit> + '_ {
     use std::os::unix::ffi::OsStrExt;
-    path.as_os_str().as_bytes().to_vec()
+    path.as_os_str().as_bytes().iter().copied()
 }
 
 #[cfg(unix)]
