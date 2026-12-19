@@ -18,14 +18,14 @@ use windows::Win32::{
     UI::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-            KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
-            VK_NONAME, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_V,
+            KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
+            VK_LWIN, VK_MENU, VK_NONAME, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
         },
         WindowsAndMessaging::{
-            CallNextHookEx, DispatchMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
-            MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
-            SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT,
-            WM_SYSKEYDOWN, WM_SYSKEYUP,
+            CallNextHookEx, DispatchMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
+            LLKHF_INJECTED, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
+            PeekMessageW, QS_ALLINPUT, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL,
+            WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
         },
     },
 };
@@ -90,10 +90,85 @@ const MODIFIER_KEYS: [VIRTUAL_KEY; 8] = [
 ];
 
 struct HookState {
+    shortcut: ShortcutState,
+    toggle: Sender<()>,
+}
+
+#[derive(Default)]
+struct ShortcutState {
     held: [bool; 8],
     target_down: bool,
     target_consumed: bool,
-    toggle: Sender<()>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum KeyDisposition {
+    Forward,
+    Candidate,
+    Consume,
+}
+
+impl ShortcutState {
+    fn event(&mut self, key: &KBDLLHOOKSTRUCT, down: bool) -> KeyDisposition {
+        let Ok(vk) = u16::try_from(key.vkCode) else {
+            return KeyDisposition::Forward;
+        };
+        // Generic modifier events may carry their side in the flags or Shift scan code.
+        let extended = key.flags.contains(LLKHF_EXTENDED);
+        let modifier = match VIRTUAL_KEY(vk) {
+            VK_CONTROL if extended => VK_RCONTROL,
+            VK_CONTROL => VK_LCONTROL,
+            VK_MENU if extended => VK_RMENU,
+            VK_MENU => VK_LMENU,
+            VK_SHIFT if key.scanCode == 0x36 => VK_RSHIFT,
+            VK_SHIFT => VK_LSHIFT,
+            other => other,
+        };
+        if let Some(index) = MODIFIER_KEYS.iter().position(|key| *key == modifier) {
+            self.held[index] = down;
+            return KeyDisposition::Forward;
+        }
+        if key.vkCode != RawKeyChord::WIN_V.vk || key.flags.contains(LLKHF_INJECTED) {
+            return KeyDisposition::Forward;
+        }
+        if !down {
+            self.target_down = false;
+            return if std::mem::take(&mut self.target_consumed) {
+                KeyDisposition::Consume
+            } else {
+                KeyDisposition::Forward
+            };
+        }
+        if std::mem::replace(&mut self.target_down, true) {
+            return if self.target_consumed {
+                KeyDisposition::Consume
+            } else {
+                KeyDisposition::Forward
+            };
+        }
+
+        let [
+            left_win,
+            right_win,
+            left_ctrl,
+            right_ctrl,
+            left_alt,
+            right_alt,
+            left_shift,
+            right_shift,
+        ] = self.held;
+        let held = ModifiersState {
+            win: left_win || right_win,
+            ctrl: left_ctrl || right_ctrl,
+            alt: left_alt || right_alt,
+            shift: left_shift || right_shift,
+        };
+        if matches_raw_chord(key.vkCode, held, RawKeyChord::WIN_V) {
+            KeyDisposition::Candidate
+        } else {
+            KeyDisposition::Forward
+        }
+    }
 }
 
 static HOOK_STATE: OnceLock<Mutex<Option<HookState>>> = OnceLock::new();
@@ -102,18 +177,11 @@ static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 struct HookRegistration;
 
 impl HookRegistration {
-    fn claim(toggle: Sender<()>) -> Result<Self, PlatformError> {
+    fn claim() -> Result<Self, PlatformError> {
         if HOOK_ACTIVE.swap(true, Ordering::AcqRel) {
             return Err(PlatformError::HotkeyAlreadyRegistered);
         }
-        let registration = Self;
-        *HOOK_STATE.get_or_init(|| Mutex::new(None)).lock() = Some(HookState {
-            held: MODIFIER_KEYS.map(|key| key_down(u32::from(key.0))),
-            target_down: key_down(RawKeyChord::WIN_V.vk),
-            target_consumed: false,
-            toggle,
-        });
-        Ok(registration)
+        Ok(Self)
     }
 }
 
@@ -184,19 +252,28 @@ impl Drop for Hotkey {
 }
 
 fn install(toggle: Sender<()>) -> Result<(HookRegistration, OwnedHhook), PlatformError> {
-    let registration = HookRegistration::claim(toggle)?;
+    let registration = HookRegistration::claim()?;
     // SAFETY: A null module name borrows the current executable module until process exit.
     let module = unsafe { GetModuleHandleW(None) }?;
     // SAFETY: The callback has the low-level hook ABI and lives in the current executable.
-    let hook = unsafe {
+    let hook = OwnedHhook(unsafe {
         SetWindowsHookExW(
             WH_KEYBOARD_LL,
             Some(keyboard_hook),
             Some(HINSTANCE(module.0)),
             0,
         )
-    }?;
-    Ok((registration, OwnedHhook(hook)))
+    }?);
+    // Snapshot after installing: this thread delivers queued hook events once it pumps messages.
+    *HOOK_STATE.get_or_init(|| Mutex::new(None)).lock() = Some(HookState {
+        shortcut: ShortcutState {
+            held: MODIFIER_KEYS.map(|key| key_down(u32::from(key.0))),
+            target_down: key_down(RawKeyChord::WIN_V.vk),
+            target_consumed: false,
+        },
+        toggle,
+    });
+    Ok((registration, hook))
 }
 
 fn run_message_loop(stop: &OwnedHandle) {
@@ -231,12 +308,9 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         }
         // SAFETY: Win32 supplies a live KBDLLHOOKSTRUCT for HC_ACTION until the callback returns.
         let key = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        if key.flags.contains(LLKHF_INJECTED) {
-            return false;
-        }
         match u32::try_from(wparam.0) {
-            Ok(WM_KEYDOWN | WM_SYSKEYDOWN) => handle_key(key.vkCode, true),
-            Ok(WM_KEYUP | WM_SYSKEYUP) => handle_key(key.vkCode, false),
+            Ok(WM_KEYDOWN | WM_SYSKEYDOWN) => handle_key(key, true),
+            Ok(WM_KEYUP | WM_SYSKEYUP) => handle_key(key, false),
             _ => false,
         }
     })
@@ -248,7 +322,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-fn handle_key(vk: u32, down: bool) -> bool {
+fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool) -> bool {
     let Some(state) = HOOK_STATE.get() else {
         return false;
     };
@@ -257,48 +331,18 @@ fn handle_key(vk: u32, down: bool) -> bool {
         let Some(hook) = lock.as_mut() else {
             return false;
         };
-        if let Some(index) = MODIFIER_KEYS.iter().position(|key| u32::from(key.0) == vk) {
-            hook.held[index] = down;
-            return false;
+        match hook.shortcut.event(key, down) {
+            KeyDisposition::Forward => return false,
+            KeyDisposition::Consume => return true,
+            KeyDisposition::Candidate => hook.toggle.clone(),
         }
-        if vk != RawKeyChord::WIN_V.vk {
-            return false;
-        }
-        if !down {
-            hook.target_down = false;
-            return std::mem::take(&mut hook.target_consumed);
-        }
-        if std::mem::replace(&mut hook.target_down, true) {
-            return hook.target_consumed;
-        }
-
-        let [
-            left_win,
-            right_win,
-            left_ctrl,
-            right_ctrl,
-            left_alt,
-            right_alt,
-            left_shift,
-            right_shift,
-        ] = hook.held;
-        let held = ModifiersState {
-            win: left_win || right_win,
-            ctrl: left_ctrl || right_ctrl,
-            alt: left_alt || right_alt,
-            shift: left_shift || right_shift,
-        };
-        if !matches_raw_chord(vk, held, RawKeyChord::WIN_V) {
-            return false;
-        }
-        hook.toggle.clone()
     };
 
     if !cancel_start_menu() || toggle.send(()).is_err() {
         return false;
     }
     if let Some(hook) = state.lock().as_mut() {
-        hook.target_consumed = true;
+        hook.shortcut.target_consumed = true;
     }
     true
 }
@@ -324,6 +368,65 @@ fn cancel_start_menu() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::KBDLLHOOKSTRUCT_FLAGS;
+
+    fn key(vk: VIRTUAL_KEY, scan_code: u32, flags: KBDLLHOOKSTRUCT_FLAGS) -> KBDLLHOOKSTRUCT {
+        KBDLLHOOKSTRUCT {
+            vkCode: u32::from(vk.0),
+            scanCode: scan_code,
+            flags,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn injected_modifiers_block_the_exact_shortcut_until_released() {
+        let plain = KBDLLHOOKSTRUCT_FLAGS(0);
+        let win = key(VK_LWIN, 0, plain);
+        let v = key(VK_V, 0, plain);
+        for (press, release) in [
+            (
+                key(VK_LCONTROL, 0, LLKHF_INJECTED),
+                key(VK_LCONTROL, 0, plain),
+            ),
+            (
+                key(VK_CONTROL, 0, LLKHF_INJECTED | LLKHF_EXTENDED),
+                key(VK_RCONTROL, 0, plain),
+            ),
+            (key(VK_MENU, 0, plain), key(VK_LMENU, 0, LLKHF_INJECTED)),
+            (
+                key(VK_SHIFT, 0x36, LLKHF_INJECTED),
+                key(VK_RSHIFT, 0, plain),
+            ),
+        ] {
+            let mut state = ShortcutState::default();
+            assert_eq!(state.event(&win, true), KeyDisposition::Forward);
+            assert_eq!(state.event(&press, true), KeyDisposition::Forward);
+            assert_eq!(state.event(&v, true), KeyDisposition::Forward);
+            assert_eq!(state.event(&v, false), KeyDisposition::Forward);
+            assert_eq!(state.event(&release, false), KeyDisposition::Forward);
+            assert_eq!(state.event(&v, true), KeyDisposition::Candidate);
+        }
+    }
+
+    #[test]
+    fn injected_v_is_forwarded_and_a_consumed_physical_press_is_paired() {
+        let plain = KBDLLHOOKSTRUCT_FLAGS(0);
+        let win = key(VK_RWIN, 0, plain);
+        let v = key(VK_V, 0, plain);
+        let injected_v = key(VK_V, 0, LLKHF_INJECTED);
+        let mut state = ShortcutState::default();
+        assert_eq!(state.event(&win, true), KeyDisposition::Forward);
+        assert_eq!(state.event(&injected_v, true), KeyDisposition::Forward);
+        assert_eq!(state.event(&injected_v, false), KeyDisposition::Forward);
+        assert_eq!(state.event(&v, true), KeyDisposition::Candidate);
+        state.target_consumed = true;
+        assert_eq!(state.event(&injected_v, false), KeyDisposition::Forward);
+        assert_eq!(state.event(&win, false), KeyDisposition::Forward);
+        assert_eq!(state.event(&v, true), KeyDisposition::Consume);
+        assert_eq!(state.event(&v, false), KeyDisposition::Consume);
+        assert_eq!(state.event(&v, true), KeyDisposition::Forward);
+    }
 
     #[test]
     fn test_win_v_chord_matches_only_exact_modifiers() {

@@ -17,4 +17,6 @@ pub enum PlatformError {
     HotkeyThreadStopped,
     #[error("expected a Win32 window handle")]
     InvalidWindowHandle,
+    #[error("Windows did not give RayMOB keyboard focus")]
+    ForegroundDenied,
 }

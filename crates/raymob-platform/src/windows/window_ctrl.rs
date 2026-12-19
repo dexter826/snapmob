@@ -20,6 +20,7 @@ use windows::{
         UI::{
             Controls::MARGINS,
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+            Input::KeyboardAndMouse::{GetFocus, SetFocus},
             Shell::SetCurrentProcessExplicitAppUserModelID,
             WindowsAndMessaging::{
                 GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetWindowLongW,
@@ -159,7 +160,7 @@ impl WindowController {
     /// Centers on the foreground window's monitor, falling back to the pointer monitor.
     ///
     /// # Errors
-    /// Returns an error if Windows cannot locate the work area or position the window.
+    /// Returns an error if Windows cannot position the window or refuses keyboard focus.
     pub fn show_centered(&self, width: i32, height: i32) -> Result<(), PlatformError> {
         const _: () = assert!(size_of::<MONITORINFO>() == 40);
         let hwnd = self.live_hwnd()?;
@@ -187,7 +188,7 @@ impl WindowController {
         let height = scaled_size(height, dpi_y, work_height);
 
         // SAFETY: The HWND is live on this thread and the dimensions fit the selected work area.
-        unsafe {
+        let focused = unsafe {
             SetWindowPos(
                 hwnd,
                 None,
@@ -199,8 +200,12 @@ impl WindowController {
             )?;
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
-        }
-        Ok(())
+            if GetForegroundWindow() == hwnd {
+                let _ = SetFocus(Some(hwnd));
+            }
+            GetForegroundWindow() == hwnd && GetFocus() == hwnd
+        };
+        confirm_foreground(focused, || self.hide())
     }
 
     pub fn hide(&self) {
@@ -215,4 +220,33 @@ fn scaled_size(logical: i32, dpi: u32, work_area: i32) -> i32 {
     let physical = i64::from(logical) * i64::from(dpi) / 96;
     let limit = work_area.saturating_mul(9) / 10;
     i32::try_from(physical.clamp(1, i64::from(limit.max(1)))).unwrap_or(1)
+}
+
+fn confirm_foreground(focused: bool, hide: impl FnOnce()) -> Result<(), PlatformError> {
+    if focused {
+        Ok(())
+    } else {
+        hide();
+        Err(PlatformError::ForegroundDenied)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn denied_foreground_hides_the_popup_and_returns_an_error() {
+        let mut hidden = false;
+        let result = confirm_foreground(false, || hidden = true);
+        assert!(matches!(result, Err(PlatformError::ForegroundDenied)));
+        assert!(hidden);
+    }
+
+    #[test]
+    fn confirmed_foreground_keeps_the_popup_open() {
+        let mut hidden = false;
+        assert!(confirm_foreground(true, || hidden = true).is_ok());
+        assert!(!hidden);
+    }
 }

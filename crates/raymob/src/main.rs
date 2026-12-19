@@ -157,9 +157,11 @@ mod desktop {
             .spawn(async move {
                 if window.is_visible() {
                     window.hide();
-                } else if let Err(error) = window.show_centered(i32::from(WIDTH), i32::from(HEIGHT))
-                {
-                    show_error(&format!("Could not toggle RayMOB:\n{error:#}"));
+                } else {
+                    match window.show_centered(i32::from(WIDTH), i32::from(HEIGHT)) {
+                        Ok(()) | Err(PlatformError::ForegroundDenied) => {}
+                        Err(error) => show_error(&format!("Could not toggle RayMOB:\n{error:#}")),
+                    }
                 }
             })
             .detach();
