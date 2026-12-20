@@ -238,12 +238,10 @@ impl MainPopupView {
                     return;
                 }
                 self.selected_item = item;
-                if !preserve_preview
-                    && self
-                        .selected_item
-                        .as_ref()
-                        .is_none_or(|item| !matches!(item.payload, ClipPayload::Image { .. }))
-                {
+                let should_clear_preview = self.selected_item.as_ref().is_none_or(|loaded| {
+                    !preserve_preview && !matches!(loaded.payload, ClipPayload::Image { .. })
+                });
+                if should_clear_preview {
                     self.replace_image_preview(ImagePreviewState::Loading, None, cx);
                 }
                 cx.notify();
@@ -374,14 +372,14 @@ impl MainPopupView {
 
         let next_selected = self.list_state.selected_id();
         if self.popup_visible {
-            let selection_changed = next_selected != prev_selected
-                || self.selected_item.as_ref().map(|item| item.id) != next_selected;
-            if selection_changed {
-                self.request_selected_detail(next_selected, false, None, cx);
-            } else if let Some(id) = next_selected {
-                // Keep existing decoded preview intact while refreshing metadata (e.g., pin/count).
-                self.request_selected_detail(Some(id), true, None, cx);
-            }
+            let metadata_only = should_refresh_metadata_only(
+                was_reset,
+                prev_selected,
+                next_selected,
+                self.selected_item.as_ref(),
+                &self.image_preview,
+            );
+            self.request_selected_detail(next_selected, metadata_only, None, cx);
         } else {
             self.selected_item = None;
             self.replace_image_preview(ImagePreviewState::Loading, None, cx);
@@ -430,6 +428,7 @@ impl MainPopupView {
 
     fn clear_preview_on_hide(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         self.selection_request_id = self.selection_request_id.wrapping_add(1);
+        self.selected_item = None;
         self.replace_image_preview(ImagePreviewState::Loading, window, cx);
     }
 
@@ -777,5 +776,129 @@ impl Render for MainPopupView {
                 self.notification.as_ref(),
                 &palette,
             ))
+    }
+}
+
+fn should_refresh_metadata_only(
+    was_reset: bool,
+    prev_selected: Option<ClipId>,
+    next_selected: Option<ClipId>,
+    selected_item: Option<&ClipItem>,
+    image_preview: &ImagePreviewState,
+) -> bool {
+    if was_reset || next_selected != prev_selected {
+        return false;
+    }
+    let Some(id) = next_selected else {
+        return false;
+    };
+    let Some(item) = selected_item else {
+        return false;
+    };
+    if item.id != id {
+        return false;
+    }
+    if matches!(item.payload, ClipPayload::Image { .. })
+        && !matches!(image_preview, ImagePreviewState::Ready(_))
+    {
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use raymob_core::domain::{
+        BlobId, ClipId, ClipItem, ClipPayload, ContentHash, ContentType, ExeName, RgbaImage,
+        SourceAppInfo,
+    };
+
+    use super::should_refresh_metadata_only;
+    use crate::ui::{components::preview_pane::ImagePreviewState, rgba_to_render_image};
+
+    fn sample_image_item(id: i64) -> ClipItem {
+        ClipItem {
+            id: ClipId::new(id).expect("positive id"),
+            content_hash: ContentHash::new([1u8; 32]),
+            content_type: ContentType::Image,
+            payload: ClipPayload::Image {
+                blob_id: BlobId::new("blob-img-1").expect("valid blob id"),
+                width: 2,
+                height: 2,
+                byte_size: 16,
+            },
+            source_app: SourceAppInfo {
+                exe_name: ExeName::parse("snippingtool.exe").expect("exe"),
+                display_name: "Snipping Tool".to_owned(),
+                exe_path: None,
+                icon_key: None,
+            },
+            is_pinned: false,
+            times_copied: 1,
+            first_copied_at: 1_700_000_000_000,
+            last_copied_at: 1_700_000_000_000,
+        }
+    }
+
+    fn ready_preview() -> ImagePreviewState {
+        let rgba = RgbaImage::new(1, 1, vec![255, 0, 0, 255]).expect("valid 1x1 rgba");
+        let render_img = rgba_to_render_image(&rgba).expect("render image");
+        ImagePreviewState::Ready(render_img)
+    }
+
+    #[test]
+    fn test_refresh_metadata_only_reloads_image_after_hide_reopen() {
+        let img = sample_image_item(1);
+        let id = Some(img.id);
+        let ready = ready_preview();
+
+        // Hide -> reopen resets selection (`was_reset = true`) and clears `selected_item` + preview:
+        // must force full detail + image decode (`refresh_metadata_only == false`).
+        assert!(!should_refresh_metadata_only(
+            true,
+            id,
+            id,
+            None,
+            &ImagePreviewState::Loading,
+        ));
+
+        // Even if `selected_item` still held the same image while preview was cleared to Loading,
+        // must force full image decode.
+        assert!(!should_refresh_metadata_only(
+            false,
+            id,
+            id,
+            Some(&img),
+            &ImagePreviewState::Loading,
+        ));
+
+        // Even on reopen with a Ready preview, `was_reset` forces full detail load.
+        assert!(!should_refresh_metadata_only(
+            true,
+            id,
+            id,
+            Some(&img),
+            &ready,
+        ));
+
+        // Live background snapshot while visible with the same Image already Ready:
+        // must keep `refresh_metadata_only == true` (no flicker or redundant decode).
+        assert!(should_refresh_metadata_only(
+            false,
+            id,
+            id,
+            Some(&img),
+            &ready,
+        ));
+
+        // Selection changed to another item: must force full detail + decode.
+        let other = Some(ClipId::new(2).expect("positive id"));
+        assert!(!should_refresh_metadata_only(
+            false,
+            id,
+            other,
+            Some(&img),
+            &ready,
+        ));
     }
 }
