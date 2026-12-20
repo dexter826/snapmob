@@ -16,6 +16,16 @@ pub enum PlatformError {
     SingleInstanceThread(#[source] std::io::Error),
     #[error("the single-instance wake thread stopped during startup")]
     SingleInstanceStopped,
+    #[error("could not start the clipboard watcher thread: {0}")]
+    ClipboardThread(#[source] std::io::Error),
+    #[error("the clipboard watcher thread stopped during startup")]
+    ClipboardThreadStopped,
+    #[error("could not start the theme watcher thread: {0}")]
+    ThemeThread(#[source] std::io::Error),
+    #[error("the theme watcher thread stopped during startup")]
+    ThemeThreadStopped,
+    #[error("Windows rejected the synthetic paste input")]
+    PasteSendInputFailed,
     #[error("invalid platform argument: {0}")]
     InvalidArgument(&'static str),
     #[error("Windows shell launch failed with code {code}")]

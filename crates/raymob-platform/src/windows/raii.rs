@@ -1,26 +1,34 @@
 // Win32 handle and resource ownership is implemented in this private module.
 #![allow(unsafe_code)]
 
-use std::marker::PhantomData;
+use std::{ffi::c_void, marker::PhantomData};
 
 use windows::{
     Win32::{
         Foundation::{
-            CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE, HLOCAL, HWND,
-            LocalFree, SetLastError,
+            CloseHandle, E_INVALIDARG, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError,
+            GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HLOCAL, HWND, LocalFree, SetLastError,
         },
         Graphics::Gdi::{DeleteObject, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC},
         Security::Cryptography::CRYPT_INTEGER_BLOB,
         System::{
-            DataExchange::{CloseClipboard, OpenClipboard},
+            DataExchange::{
+                AddClipboardFormatListener, CloseClipboard, OpenClipboard,
+                RemoveClipboardFormatListener, SetClipboardData,
+            },
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
             Registry::{HKEY, RegCloseKey},
             Threading::{CreateEventW, CreateMutexW, SetEvent},
         },
-        UI::WindowsAndMessaging::{
-            DestroyIcon, DestroyWindow, GetIconInfo, HHOOK, HICON, ICONINFO, UnhookWindowsHookEx,
+        UI::{
+            Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey},
+            WindowsAndMessaging::{
+                DestroyIcon, DestroyWindow, GetIconInfo, HHOOK, HICON, ICONINFO, RegisterClassExW,
+                UnhookWindowsHookEx, UnregisterClassW, WNDCLASSEXW, WNDPROC,
+            },
         },
     },
-    core::{Error, HSTRING, Result},
+    core::{Error, HSTRING, PCWSTR, Result},
 };
 use zeroize::Zeroize;
 
@@ -108,18 +116,10 @@ impl Drop for OwnedHicon {
 }
 
 /// RAII guard for an open Win32 clipboard session on the current thread.
-#[allow(
-    dead_code,
-    reason = "Used by clipboard watcher and paste engine adapters"
-)]
 pub(super) struct ClipboardGuard {
     _not_send_sync: PhantomData<*mut ()>,
 }
 
-#[allow(
-    dead_code,
-    reason = "Used by clipboard watcher and paste engine adapters"
-)]
 impl ClipboardGuard {
     pub(super) fn open(owner: Option<HWND>) -> Result<Self> {
         // SAFETY: OpenClipboard accepts an optional window handle and pairs with CloseClipboard in Drop.
@@ -134,6 +134,204 @@ impl Drop for ClipboardGuard {
     fn drop(&mut self) {
         // SAFETY: This guard was created by a successful OpenClipboard on this thread.
         let _ = unsafe { CloseClipboard() };
+    }
+}
+
+/// RAII owner for a registered Win32 window class.
+pub(super) struct OwnedWindowClass {
+    class_name: HSTRING,
+    instance: HINSTANCE,
+}
+
+impl OwnedWindowClass {
+    pub(super) fn register(
+        class_name: HSTRING,
+        instance: HINSTANCE,
+        wnd_proc: WNDPROC,
+    ) -> Result<Self> {
+        let wc = WNDCLASSEXW {
+            cbSize: u32::try_from(size_of::<WNDCLASSEXW>()).unwrap_or(0),
+            lpfnWndProc: wnd_proc,
+            hInstance: instance,
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        // SAFETY: `wc` is properly initialized and `class_name` remains live through RegisterClassExW.
+        let atom = unsafe { RegisterClassExW(&raw const wc) };
+        if atom == 0 {
+            return Err(Error::from_win32());
+        }
+        Ok(Self {
+            class_name,
+            instance,
+        })
+    }
+
+    pub(super) const fn class_name(&self) -> &HSTRING {
+        &self.class_name
+    }
+
+    pub(super) const fn instance(&self) -> HINSTANCE {
+        self.instance
+    }
+}
+
+impl Drop for OwnedWindowClass {
+    fn drop(&mut self) {
+        // SAFETY: All windows using this class are destroyed before this guard drops.
+        let _ = unsafe { UnregisterClassW(&self.class_name, Some(self.instance)) };
+    }
+}
+
+/// RAII guard for a Win32 clipboard format listener registered via `AddClipboardFormatListener`.
+pub(super) struct ClipboardListenerGuard {
+    hwnd: HWND,
+    _not_send_sync: PhantomData<*mut ()>,
+}
+
+impl ClipboardListenerGuard {
+    pub(super) fn register(hwnd: HWND) -> Result<Self> {
+        // SAFETY: `hwnd` is a live window owned by this thread; Drop calls RemoveClipboardFormatListener.
+        unsafe { AddClipboardFormatListener(hwnd) }?;
+        Ok(Self {
+            hwnd,
+            _not_send_sync: PhantomData,
+        })
+    }
+}
+
+impl Drop for ClipboardListenerGuard {
+    fn drop(&mut self) {
+        // SAFETY: Listener was registered on `self.hwnd` on this thread and is removed once.
+        let _ = unsafe { RemoveClipboardFormatListener(self.hwnd) };
+    }
+}
+
+/// RAII lock guard for reading a borrowed `HGLOBAL` while an owning resource (such as an open
+/// clipboard session) remains alive.
+pub(super) struct GlobalLockGuard<'a> {
+    handle: HGLOBAL,
+    ptr: *mut c_void,
+    size: usize,
+    _owner: PhantomData<&'a ()>,
+    _not_send_sync: PhantomData<*mut ()>,
+}
+
+impl GlobalLockGuard<'_> {
+    /// # Safety
+    /// `handle` must be a valid `HGLOBAL` that remains alive for `'a` (for example, returned by
+    /// `GetClipboardData` while `ClipboardGuard` is held).
+    pub(super) unsafe fn lock(handle: HGLOBAL) -> Result<Self> {
+        // SAFETY: Caller guarantees `handle` is a live HGLOBAL for `'a`.
+        let size = unsafe { GlobalSize(handle) };
+        // SAFETY: Caller guarantees `handle` is a live HGLOBAL; Drop unlocks it once.
+        let ptr = unsafe { GlobalLock(handle) };
+        if ptr.is_null() {
+            return Err(Error::from_win32());
+        }
+        Ok(Self {
+            handle,
+            ptr,
+            size,
+            _owner: PhantomData,
+            _not_send_sync: PhantomData,
+        })
+    }
+
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        if self.size == 0 {
+            return &[];
+        }
+        // SAFETY: `self.ptr` is non-null and locked for `self.size` readable bytes until Drop.
+        unsafe { std::slice::from_raw_parts(self.ptr.cast::<u8>(), self.size) }
+    }
+}
+
+impl Drop for GlobalLockGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `self.handle` was locked in `GlobalLockGuard::lock` and is unlocked once here.
+        let _ = unsafe { GlobalUnlock(self.handle) };
+    }
+}
+
+/// RAII owner for a `GMEM_MOVEABLE` global memory allocation prepared for `SetClipboardData`.
+pub(super) struct OwnedGlobalMem(Option<HGLOBAL>);
+
+impl OwnedGlobalMem {
+    pub(super) fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.is_empty() {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        }
+        // SAFETY: Allocates a movable global memory block owned by this guard until Drop or transfer.
+        let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }?;
+        let owned = Self(Some(handle));
+        // SAFETY: `handle` is uniquely owned by `owned` and locked exclusively across the copy.
+        let ptr = unsafe { GlobalLock(handle) };
+        if ptr.is_null() {
+            return Err(Error::from_win32());
+        }
+        // SAFETY: `ptr` points to `bytes.len()` writable bytes; unlock runs immediately after copy.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+            let _ = GlobalUnlock(handle);
+        }
+        Ok(owned)
+    }
+
+    /// Transfers ownership of this `HGLOBAL` to the open clipboard via `SetClipboardData`.
+    /// On error, Windows does not take ownership, so `Drop` frees the allocation cleanly.
+    pub(super) fn set_clipboard_data(
+        mut self,
+        format: u32,
+        _clipboard: &ClipboardGuard,
+    ) -> Result<()> {
+        let Some(handle) = self.0 else {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        };
+        // SAFETY: `_clipboard` proves the clipboard is open on this thread and `handle` is GMEM_MOVEABLE.
+        unsafe { SetClipboardData(format, Some(HANDLE(handle.0))) }?;
+        self.0 = None;
+        Ok(())
+    }
+}
+
+impl Drop for OwnedGlobalMem {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            // SAFETY: Ownership was not transferred to the clipboard; free the HGLOBAL once.
+            let _ = unsafe { GlobalFree(Some(handle)) };
+        }
+    }
+}
+
+/// RAII guard for a Win32 hotkey registered via `RegisterHotKey`.
+pub(super) struct OwnedHotKey {
+    hwnd: Option<HWND>,
+    id: i32,
+    _not_send_sync: PhantomData<*mut ()>,
+}
+
+impl OwnedHotKey {
+    pub(super) fn register(
+        hwnd: Option<HWND>,
+        id: i32,
+        modifiers: HOT_KEY_MODIFIERS,
+        vk: u32,
+    ) -> Result<Self> {
+        // SAFETY: Registers a hotkey on this thread/window; Drop calls UnregisterHotKey once.
+        unsafe { RegisterHotKey(hwnd, id, modifiers, vk) }?;
+        Ok(Self {
+            hwnd,
+            id,
+            _not_send_sync: PhantomData,
+        })
+    }
+}
+
+impl Drop for OwnedHotKey {
+    fn drop(&mut self) {
+        // SAFETY: Hotkey was registered on this thread/window and is unregistered once on Drop.
+        let _ = unsafe { UnregisterHotKey(self.hwnd, self.id) };
     }
 }
 

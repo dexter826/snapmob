@@ -7,6 +7,8 @@ mod windows;
 pub use error::PlatformError;
 #[cfg(windows)]
 pub use windows::{
-    Hotkey, SingleInstanceGuard, WinAppInfoProvider, WinDpapiSecretStore, WinShellLauncher,
-    WinStartupManager, WindowController, WindowTarget, initialize_app, show_error,
+    DEFAULT_POPUP_LOGICAL_SIZE, Hotkey, Rect, SelfWriteSuppressor, SingleInstanceGuard,
+    WinAppInfoProvider, WinClipboardWatcher, WinDpapiSecretStore, WinHotkeyManager, WinPasteEngine,
+    WinShellLauncher, WinStartupManager, WinWindowController, WindowController, WindowTarget,
+    compute_centered_rect, initialize_app, select_backend, show_error,
 };

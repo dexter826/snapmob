@@ -1,6 +1,8 @@
 mod app_info;
+mod clipboard;
 mod dpapi;
 mod hotkey;
+mod paste;
 mod raii;
 mod shell;
 mod single_instance;
@@ -13,12 +15,17 @@ use ::windows::Win32::Foundation::HWND;
 
 pub use crate::error::PlatformError;
 pub use app_info::WinAppInfoProvider;
+pub use clipboard::{SelfWriteSuppressor, WinClipboardWatcher};
 pub use dpapi::WinDpapiSecretStore;
-pub use hotkey::Hotkey;
+pub use hotkey::{Hotkey, WinHotkeyManager, select_backend};
+pub use paste::WinPasteEngine;
 pub use shell::WinShellLauncher;
 pub use single_instance::SingleInstanceGuard;
 pub use startup::WinStartupManager;
-pub use window_ctrl::{WindowController, initialize_app, show_error};
+pub use window_ctrl::{
+    DEFAULT_POPUP_LOGICAL_SIZE, Rect, WinWindowController, WindowController, compute_centered_rect,
+    initialize_app, show_error,
+};
 
 /// Non-null Win32 `HWND` identifier reusable across platform ports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -48,10 +55,6 @@ impl WindowTarget {
         self.0
     }
 
-    #[allow(
-        dead_code,
-        reason = "Used by Task 6 hotkey, paste, and window adapters"
-    )]
     pub(crate) fn from_hwnd(hwnd: HWND) -> Option<Self> {
         NonZeroIsize::new(hwnd.0 as isize).map(Self)
     }
