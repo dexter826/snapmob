@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -13,18 +13,18 @@ use anyhow::{Context as _, Result};
 use chrono::Local;
 use crossbeam_channel::{Receiver, Sender, after, bounded, select};
 use raymob_core::{
-    config::{AppearanceConfig, Config},
+    config::{AppearanceConfig, Config, ConfigStore},
     domain::{BlobId, ClipId, ClipItem, ClipPayload, ContentType, HttpUrl, RgbaImage, TypeFilter},
     ports::{
         AppInfoProvider, BlobStore, ClipboardEvent, ClipboardWatcher, DeleteAllScope,
-        HistoryRepository, IconCache, InsertError, PasteContent, PasteEngine, PasteMode,
-        PasteOutcome, ShellLauncher,
+        HistoryRepository, HotkeyBackendKind, HotkeyManager as _, IconCache, InsertError,
+        PasteContent, PasteEngine, PasteMode, PasteOutcome, ShellLauncher, StartupManager as _,
     },
     services::{ClipboardService, IngestError, IngestOutcome, RetentionPolicy, SearchIndex},
 };
 use raymob_platform::{
     SelfWriteSuppressor, WinAppInfoProvider, WinClipboardWatcher, WinDpapiSecretStore,
-    WinPasteEngine, WinShellLauncher, WinStartupManager, WindowTarget,
+    WinHotkeyManager, WinPasteEngine, WinShellLauncher, WinStartupManager, WindowTarget,
 };
 use raymob_storage::{
     CryptoBox, DecodedImage, DiskIconCache, EncryptedBlobStore, OpenedStorage,
@@ -121,10 +121,6 @@ pub struct AppStateSnapshot {
 }
 
 #[derive(Debug)]
-#[allow(
-    dead_code,
-    reason = "delete, shell, and explicit pause commands are wired for Task 8 overlays"
-)]
 pub enum UiCommand {
     PopupOpened {
         target: Option<WindowTarget>,
@@ -151,7 +147,6 @@ pub enum UiCommand {
         id: ClipId,
     },
     TogglePause,
-    SetPaused(bool),
     DeleteItem {
         id: ClipId,
     },
@@ -164,12 +159,18 @@ pub enum UiCommand {
     RevealInExplorer {
         path: PathBuf,
     },
+    UpdateConfig(Config),
+    #[allow(dead_code, reason = "used by worker loop tests and explicit shutdown")]
     Shutdown,
 }
 
 #[derive(Debug)]
 pub enum UiEvent {
     StateUpdated(AppStateSnapshot),
+    ConfigUpdated {
+        config: Config,
+        active_hotkey_backend: Option<HotkeyBackendKind>,
+    },
     SelectedItemLoaded {
         request_id: u64,
         item: Option<ClipItem>,
@@ -209,6 +210,7 @@ pub struct CoordinatorInit {
     pub storage: OpenedStorage,
     pub suppressor: Arc<SelfWriteSuppressor>,
     pub paused: Arc<AtomicBool>,
+    pub hotkey: Arc<Mutex<Option<WinHotkeyManager>>>,
     pub initial_notifications: Vec<UiNotification>,
 }
 
@@ -469,7 +471,7 @@ trait WorkerBackend {
 
 struct WorkerState<'a> {
     data_dir: PathBuf,
-    _config_path: PathBuf,
+    config_path: PathBuf,
     config: Config,
     service: Option<ClipboardService<SqliteHistoryRepository, EncryptedBlobStore>>,
     icons: DiskIconCache,
@@ -478,7 +480,9 @@ struct WorkerState<'a> {
     paste_engine: WinPasteEngine,
     app_info: Arc<WinAppInfoProvider>,
     shell_launcher: WinShellLauncher,
-    _startup_manager: Option<WinStartupManager>,
+    startup_manager: Option<WinStartupManager>,
+    hotkey: Arc<Mutex<Option<WinHotkeyManager>>>,
+    watcher: Option<WinClipboardWatcher>,
     paused: Arc<AtomicBool>,
     query: String,
     filter: TypeFilter,
@@ -513,6 +517,120 @@ impl WorkerState<'_> {
     fn publish_state(&mut self) {
         let snapshot = self.snapshot();
         self.emit(UiEvent::StateUpdated(snapshot));
+    }
+
+    fn active_hotkey_backend(&self) -> Option<HotkeyBackendKind> {
+        self.hotkey
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(WinHotkeyManager::active_backend))
+    }
+
+    fn publish_config(&self) {
+        self.emit(UiEvent::ConfigUpdated {
+            config: self.config.clone(),
+            active_hotkey_backend: self.active_hotkey_backend(),
+        });
+    }
+
+    fn handle_update_config(&mut self, next_config: Config) {
+        let prev = self.config.clone();
+        let mut candidate = next_config;
+        let mut errors: Vec<String> = Vec::new();
+        let mut warning: Option<String> = None;
+        let mut rebind_succeeded = false;
+        let mut startup_changed = false;
+
+        if candidate.hotkey != prev.hotkey {
+            match self.rebind_hotkey(&candidate.hotkey) {
+                Ok(true) => rebind_succeeded = true,
+                Ok(false) => {
+                    warning = Some(
+                        "Shortcut saved — restart RayMOB to activate global hotkey".to_owned(),
+                    );
+                }
+                Err(message) => {
+                    candidate.hotkey.clone_from(&prev.hotkey);
+                    errors.push(message);
+                }
+            }
+        }
+
+        if candidate.system.launch_at_startup != prev.system.launch_at_startup {
+            match self.apply_startup_toggle(candidate.system.launch_at_startup) {
+                Ok(()) => startup_changed = true,
+                Err(message) => {
+                    candidate.system.launch_at_startup = prev.system.launch_at_startup;
+                    errors.push(message);
+                }
+            }
+        }
+
+        if candidate != prev
+            && let Err(err) = ConfigStore::save_atomic(&self.config_path, &candidate)
+        {
+            if rebind_succeeded {
+                let _ = self.rebind_hotkey(&prev.hotkey);
+            }
+            if startup_changed {
+                let _ = self.apply_startup_toggle(prev.system.launch_at_startup);
+            }
+            self.publish_config();
+            self.emit(UiEvent::Notification(UiNotification::error(format!(
+                "Could not save settings: {err}"
+            ))));
+            return;
+        }
+
+        if candidate.privacy.excluded_apps != prev.privacy.excluded_apps
+            && let Some(watcher) = &self.watcher
+        {
+            watcher.set_excluded_apps(candidate.privacy.excluded_apps.clone());
+        }
+
+        let retention_changed = candidate.history.retention_days != prev.history.retention_days
+            || candidate.history.max_items != prev.history.max_items;
+        self.config = candidate;
+
+        if retention_changed {
+            // Task 3 ruling: retention changes in Settings must flush immediately.
+            self.flush_retention(false);
+        }
+
+        self.publish_config();
+        self.publish_state();
+
+        let notice = if !errors.is_empty() {
+            UiNotification::error(errors.join("; "))
+        } else if let Some(msg) = warning {
+            UiNotification::warning(msg)
+        } else {
+            UiNotification::info("Settings saved")
+        };
+        self.emit(UiEvent::Notification(notice));
+    }
+
+    fn rebind_hotkey(&self, chord: &raymob_core::domain::HotkeyChord) -> Result<bool, String> {
+        let guard = self
+            .hotkey
+            .lock()
+            .map_err(|_| "Hotkey service lock was poisoned".to_owned())?;
+        let Some(manager) = guard.as_ref() else {
+            return Ok(false);
+        };
+        manager
+            .rebind(chord)
+            .map(|_| true)
+            .map_err(|err| format!("Could not register shortcut: {err}"))
+    }
+
+    fn apply_startup_toggle(&self, enabled: bool) -> Result<(), String> {
+        let Some(manager) = self.startup_manager.as_ref() else {
+            return Err("Could not locate RayMOB executable for startup registration".to_owned());
+        };
+        manager
+            .set_enabled(enabled)
+            .map_err(|err| format!("Could not update Windows startup setting: {err}"))
     }
 
     fn rebuild_index_and_collect_blobs(&mut self) -> Result<HashSet<BlobId>, StorageError> {
@@ -822,7 +940,11 @@ impl WorkerState<'_> {
             }
             Err(err) => {
                 tracing::warn!("delete_item failed: {err}");
-                let _ = self.handle_storage_error(&err);
+                if !self.handle_storage_error(&err) {
+                    self.emit(UiEvent::Notification(UiNotification::error(
+                        "Could not delete clipboard entry",
+                    )));
+                }
             }
         }
     }
@@ -840,7 +962,11 @@ impl WorkerState<'_> {
             }
             Err(err) => {
                 tracing::warn!("delete_all failed: {err}");
-                let _ = self.handle_storage_error(&err);
+                if !self.handle_storage_error(&err) {
+                    self.emit(UiEvent::Notification(UiNotification::error(
+                        "Could not clear clipboard history",
+                    )));
+                }
             }
         }
     }
@@ -918,11 +1044,6 @@ impl WorkerBackend for WorkerState<'_> {
                 self.emit(UiEvent::PauseChanged { is_paused: next });
                 self.publish_state();
             }
-            UiCommand::SetPaused(paused) => {
-                self.paused.store(paused, Ordering::Release);
-                self.emit(UiEvent::PauseChanged { is_paused: paused });
-                self.publish_state();
-            }
             UiCommand::DeleteItem { id } => {
                 self.handle_delete_item(id);
             }
@@ -942,6 +1063,9 @@ impl WorkerBackend for WorkerState<'_> {
                         "Could not reveal file in Explorer: {err}"
                     ))));
                 }
+            }
+            UiCommand::UpdateConfig(next_config) => {
+                self.handle_update_config(next_config);
             }
             UiCommand::Shutdown => {
                 self.on_shutdown();
@@ -1028,11 +1152,17 @@ fn run_worker_thread(
 ) {
     let app_info = Arc::new(WinAppInfoProvider::new());
     let startup_manager = std::env::current_exe().ok().map(WinStartupManager::new);
+    let mut initial_config = init.config;
+    if let Some(manager) = startup_manager.as_ref()
+        && let Ok(actual_enabled) = manager.is_enabled()
+    {
+        initial_config.system.launch_at_startup = actual_enabled;
+    }
 
     let mut state = WorkerState {
         data_dir: init.data_dir,
-        _config_path: init.config_path,
-        config: init.config,
+        config_path: init.config_path,
+        config: initial_config,
         service: Some(ClipboardService::new(init.storage.repo, init.storage.blobs)),
         icons: init.storage.icons,
         crypto: init.storage.crypto,
@@ -1040,7 +1170,9 @@ fn run_worker_thread(
         paste_engine: WinPasteEngine::new(Arc::clone(&init.suppressor)),
         app_info: Arc::clone(&app_info),
         shell_launcher: WinShellLauncher::new(),
-        _startup_manager: startup_manager,
+        startup_manager,
+        hotkey: init.hotkey,
+        watcher: None,
         paused: Arc::clone(&init.paused),
         query: String::new(),
         filter: TypeFilter::All,
@@ -1063,6 +1195,7 @@ fn run_worker_thread(
                 tracing::warn!("startup orphan blob sweep failed: {err}");
             }
             state.flush_retention(true);
+            state.publish_config();
             state.publish_state();
         }
         Err(err) => {
@@ -1070,6 +1203,7 @@ fn run_worker_thread(
             state.emit(UiEvent::Notification(UiNotification::error(
                 "Could not load clipboard history on startup",
             )));
+            state.publish_config();
             state.publish_state();
         }
     }
@@ -1092,11 +1226,14 @@ fn run_worker_thread(
     };
 
     let (_never_tx, never_rx) = bounded::<ClipboardEvent>(1);
-    let clip_rx = watcher.as_ref().map_or(&never_rx, ClipboardWatcher::events);
+    let clip_rx = watcher
+        .as_ref()
+        .map_or_else(|| never_rx.clone(), |w| w.events().clone());
+    state.watcher = watcher;
 
-    run_worker_loop(&mut state, cmd_rx, clip_rx, shutdown_rx);
+    run_worker_loop(&mut state, cmd_rx, &clip_rx, shutdown_rx);
 
-    drop(watcher);
+    drop(state.watcher.take());
 }
 
 /// Production event/timer/shutdown loop shared directly by `"raymob-worker"` and unit tests.
@@ -1766,5 +1903,140 @@ mod tests {
             .expect("worker must exit cleanly after clip_rx disconnect");
         assert_eq!(commands_handled.load(Ordering::Acquire), 2);
         drop(shutdown_tx);
+    }
+
+    struct TestSecretStore;
+
+    impl raymob_core::ports::SecretStore for TestSecretStore {
+        fn protect(
+            &self,
+            plaintext: &[u8],
+        ) -> Result<Vec<u8>, raymob_core::ports::SecretStoreError> {
+            Ok(plaintext.to_vec())
+        }
+
+        fn unprotect(
+            &self,
+            protected: &[u8],
+        ) -> Result<Vec<u8>, raymob_core::ports::SecretStoreError> {
+            Ok(protected.to_vec())
+        }
+    }
+
+    #[test]
+    fn test_settings_retention_change_triggers_immediate_retention_flush() {
+        use std::path::PathBuf;
+
+        use raymob_core::config::{Config, ConfigStore};
+        use raymob_platform::{
+            SelfWriteSuppressor, WinAppInfoProvider, WinPasteEngine, WinShellLauncher,
+        };
+        use raymob_storage::open_or_recover_storage;
+
+        use super::{DEFAULT_RETENTION_BURST_CAP, WorkerState};
+
+        let unique = format!("raymob-t8-ret-{}-{}", std::process::id(), now_unix_ms());
+        let root = std::env::temp_dir().join(unique);
+        let data_dir = root.join("data");
+        let config_path = root.join("config.toml");
+        std::fs::create_dir_all(&data_dir).expect("create temp data dir");
+
+        let storage = open_or_recover_storage(&data_dir, &TestSecretStore).expect("open storage");
+        let mut config = Config::default();
+        config.history.retention_days = 90;
+        config.history.max_items = 100;
+        ConfigStore::save_atomic(&config_path, &config).expect("save initial config");
+
+        let (events_tx, events_rx) = bounded(64);
+        let (_shutdown_tx, shutdown_rx) = bounded(1);
+        let shutdown_flag = AtomicBool::new(false);
+        let suppressor = Arc::new(SelfWriteSuppressor::new());
+
+        let mut worker = WorkerState {
+            data_dir: data_dir.clone(),
+            config_path: config_path.clone(),
+            config: config.clone(),
+            service: Some(ClipboardService::new(storage.repo, storage.blobs)),
+            icons: storage.icons,
+            crypto: storage.crypto,
+            catalog: IndexedCatalog::default(),
+            paste_engine: WinPasteEngine::new(suppressor),
+            app_info: Arc::new(WinAppInfoProvider::new()),
+            shell_launcher: WinShellLauncher::new(),
+            startup_manager: None,
+            hotkey: Arc::new(Mutex::new(None)),
+            watcher: None,
+            paused: Arc::new(AtomicBool::new(false)),
+            query: String::new(),
+            filter: raymob_core::domain::TypeFilter::All,
+            // Huge trailing delay so retention can ONLY run if UpdateConfig flushes immediately.
+            retention: RetentionScheduler::new(
+                Duration::from_secs(3600),
+                DEFAULT_RETENTION_BURST_CAP,
+            ),
+            events_tx: &events_tx,
+            shutdown_rx: &shutdown_rx,
+            shutdown_flag: &shutdown_flag,
+        };
+
+        let base_ms = now_unix_ms();
+        let forty_days_ms = 40 * 24 * 60 * 60 * 1_000i64;
+        // Old unpinned entry (40 days ago) and old pinned entry (40 days ago).
+        worker.on_clipboard_event(&make_text_event("old-unpinned", base_ms - forty_days_ms));
+        worker.on_clipboard_event(&make_text_event("old-pinned", base_ms - forty_days_ms + 10));
+        let pinned_id = worker
+            .catalog
+            .query_rows("old-pinned", raymob_core::domain::TypeFilter::All)
+            .into_iter()
+            .find_map(|row| row.entry_id())
+            .expect("pinned item id");
+        worker.on_command(UiCommand::TogglePin { id: pinned_id });
+
+        // Three recent unpinned entries.
+        for idx in 0..3i64 {
+            worker.on_clipboard_event(&make_text_event(
+                &format!("retention-item-{idx}"),
+                base_ms + idx * 100,
+            ));
+        }
+        assert_eq!(worker.catalog.total_items(), 5);
+
+        // Drain earlier events before testing UpdateConfig.
+        while events_rx.try_recv().is_ok() {}
+
+        // 1) Lowering retention_days to 7 must immediately purge old-unpinned while keeping old-pinned.
+        let mut updated_days = config;
+        updated_days.history.retention_days = 7;
+        worker.on_command(UiCommand::UpdateConfig(updated_days.clone()));
+        assert_eq!(
+            worker.catalog.total_items(),
+            4,
+            "lowering retention_days in Settings must purge expired unpinned items immediately"
+        );
+
+        // 2) Lowering max_items to 2 must immediately trim to 2 total (1 pinned + 1 newest unpinned).
+        let mut updated_max = updated_days;
+        updated_max.history.max_items = 2;
+        worker.on_command(UiCommand::UpdateConfig(updated_max));
+        assert_eq!(
+            worker.catalog.total_items(),
+            2,
+            "lowering max_items to 2 must immediately retain 1 pinned + 1 newest unpinned entry"
+        );
+        let pinned_still_present = worker
+            .catalog
+            .query_rows("old-pinned", raymob_core::domain::TypeFilter::All)
+            .into_iter()
+            .any(|row| row.entry_id() == Some(pinned_id));
+        assert!(
+            pinned_still_present,
+            "pinned entry must survive immediate retention flush"
+        );
+        let persisted = ConfigStore::load_or_recover(&config_path).expect("reload config");
+        assert_eq!(persisted.config.history.retention_days, 7);
+        assert_eq!(persisted.config.history.max_items, 2);
+
+        drop(worker);
+        let _ = std::fs::remove_dir_all(PathBuf::from(&root));
     }
 }

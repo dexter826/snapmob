@@ -19,26 +19,14 @@ pub const fn type_filter_label(filter: TypeFilter) -> &'static str {
     }
 }
 
-#[must_use]
-pub const fn next_type_filter(filter: TypeFilter) -> TypeFilter {
-    match filter {
-        TypeFilter::All => TypeFilter::Text,
-        TypeFilter::Text => TypeFilter::Image,
-        TypeFilter::Image => TypeFilter::File,
-        TypeFilter::File => TypeFilter::Link,
-        TypeFilter::Link => TypeFilter::Email,
-        TypeFilter::Email => TypeFilter::Color,
-        TypeFilter::Color => TypeFilter::All,
-    }
-}
-
 pub fn render_search_bar(
     search_input: &Entity<InputState>,
     filter: TypeFilter,
+    is_filter_open: bool,
     palette: &ThemePalette,
     on_filter_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let filter_active = filter != TypeFilter::All;
+    let filter_active = filter != TypeFilter::All || is_filter_open;
     let pill_bg = if filter_active {
         palette.selection_bg
     } else {

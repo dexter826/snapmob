@@ -1,4 +1,6 @@
-use gpui::{FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px};
+use gpui::{
+    App, ClickEvent, FontWeight, IntoElement, ParentElement, Styled, Window, div, prelude::*, px,
+};
 
 use crate::{
     coordinator::{NotificationKind, UiNotification},
@@ -9,8 +11,10 @@ pub fn render_footer_bar(
     active_target_name: Option<&str>,
     has_selection: bool,
     is_paused: bool,
+    is_actions_open: bool,
     notification: Option<&UiNotification>,
     palette: &ThemePalette,
+    on_actions_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let paste_label = match active_target_name {
         Some(name) if !name.is_empty() => format!("Paste to {name}"),
@@ -33,7 +37,13 @@ pub fn render_footer_bar(
         .justify_between()
         .gap_3()
         .child(left_status)
-        .child(render_action_hints(&paste_label, has_selection, palette))
+        .child(render_action_hints(
+            &paste_label,
+            has_selection,
+            is_actions_open,
+            palette,
+            on_actions_click,
+        ))
 }
 
 fn render_notification_pill(notice: &UiNotification, palette: &ThemePalette) -> impl IntoElement {
@@ -110,8 +120,11 @@ fn render_brand_status(is_paused: bool, palette: &ThemePalette) -> impl IntoElem
 fn render_action_hints(
     paste_label: &str,
     has_selection: bool,
+    is_actions_open: bool,
     palette: &ThemePalette,
+    on_actions_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let hover = palette.hover_bg;
     div()
         .flex_shrink_0()
         .flex()
@@ -138,20 +151,41 @@ fn render_action_hints(
         .child(div().w(px(1.0)).h(px(14.0)).bg(palette.border))
         .child(
             div()
+                .id("footer-actions-btn")
+                .px(px(6.0))
+                .py(px(3.0))
+                .rounded(px(5.0))
+                .bg(if is_actions_open {
+                    palette.selection_bg
+                } else {
+                    gpui::transparent_black()
+                })
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .on_click(on_actions_click)
                 .flex()
                 .items_center()
                 .gap(px(6.0))
                 .child(
                     div()
                         .text_size(px(11.5))
-                        .text_color(palette.text_secondary)
+                        .font_weight(if is_actions_open {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if is_actions_open {
+                            palette.accent
+                        } else {
+                            palette.text_secondary
+                        })
                         .child("Actions"),
                 )
                 .child(keycap("^K", palette)),
         )
 }
 
-fn keycap(label: &str, palette: &ThemePalette) -> impl IntoElement {
+pub(crate) fn keycap(label: &str, palette: &ThemePalette) -> impl IntoElement {
     div()
         .px(px(5.0))
         .py(px(1.0))

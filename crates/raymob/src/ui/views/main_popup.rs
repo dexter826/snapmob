@@ -1,15 +1,15 @@
 use std::{collections::HashMap, rc::Rc, sync::Arc};
 
 use gpui::{
-    App, ClickEvent, Context, Entity, Focusable, IntoElement, KeyDownEvent, ParentElement, Render,
-    RenderImage, ScrollStrategy, Styled, Subscription, UniformListScrollHandle, Window, div,
-    prelude::*, px, relative, uniform_list,
+    App, ClickEvent, Context, Entity, Focusable, IntoElement, KeyDownEvent, Modifiers,
+    ParentElement, Render, RenderImage, ScrollStrategy, Styled, Subscription,
+    UniformListScrollHandle, Window, div, prelude::*, px, relative, uniform_list,
 };
 use gpui_component::input::{InputEvent, InputState};
 use raymob_core::{
-    config::AppearanceConfig,
+    config::{AppearanceConfig, Config},
     domain::{ClipId, ClipItem, ClipPayload, ContentType, RgbaImage, TypeFilter},
-    ports::PasteMode,
+    ports::{HotkeyBackendKind, PasteMode},
 };
 use raymob_platform::{WinWindowController, WindowTarget};
 
@@ -17,37 +17,90 @@ use crate::{
     coordinator::{AppStateSnapshot, UiCommand, UiEvent, UiNotification},
     ui::{
         components::{
+            action_panel::{
+                ActionDescriptor, ActionKind, ActionPanelState, build_context_actions,
+                build_empty_context_actions, filter_actions, render_action_panel,
+            },
             clip_list::{
                 ClipListState, ListRow, render_entry_row, render_section_header,
                 scroll_target_for_row,
             },
+            confirm_dialog::{
+                ConfirmAction, ConfirmDialogKind, ConfirmDialogState, render_confirm_dialog,
+            },
             footer_bar::render_footer_bar,
+            hotkey_recorder::{default_win_v_chord, gpui_keystroke_to_chord},
             metadata_pane::render_metadata_pane,
             preview_pane::{ImagePreviewState, render_preview_pane},
-            search_bar::{next_type_filter, render_search_bar},
+            search_bar::render_search_bar,
+            type_filter_popover::{TypeFilterPopoverState, render_type_filter_popover},
         },
         rgba_to_render_image,
         theme::ThemePalette,
+        views::settings::{
+            SettingsAction, SettingsPanelState, append_excluded_app, parse_positive_setting,
+            render_settings_view,
+        },
     },
 };
 
 const PAGE_JUMP_ROWS: usize = 10;
 const MAX_CACHED_ICONS: usize = 64;
+const MAX_ALLOWED_ITEMS: u32 = 100_000;
+const MAX_ALLOWED_IMAGE_MB: u32 = 500;
 
-/// Tracks which in-app overlay is active (hook for Task 8 overlays and `Esc` handling).
+/// Tracks which in-app overlay is active (controls `Esc` handling and focus-loss protection).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[allow(
-    dead_code,
-    reason = "overlay variants prepare Esc and focus-loss hooks for Task 8"
-)]
 pub enum ActiveOverlay {
     #[default]
     None,
-    TypeFilterMenu,
+    TypeFilter,
     ActionPanel,
-    ConfirmDelete,
+    ConfirmDeletePinned(ClipId),
     ConfirmDeleteAll,
     Settings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteTriggerOutcome {
+    NoSelection,
+    DeleteImmediately(ClipId),
+    OpenOverlay(ActiveOverlay),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EscapeOutcome {
+    HideWindow,
+    CloseOverlay,
+}
+
+/// Resolves `Ctrl+Delete` on the selected entry: deletes unpinned entries immediately,
+/// and routes pinned entries to an inline confirmation dialog.
+#[must_use]
+pub const fn resolve_delete_shortcut(selected: Option<(ClipId, bool)>) -> DeleteTriggerOutcome {
+    match selected {
+        None => DeleteTriggerOutcome::NoSelection,
+        Some((id, false)) => DeleteTriggerOutcome::DeleteImmediately(id),
+        Some((id, true)) => {
+            DeleteTriggerOutcome::OpenOverlay(ActiveOverlay::ConfirmDeletePinned(id))
+        }
+    }
+}
+
+/// Resolves `Esc` / `Ctrl+W`: closes any active overlay without hiding the main window,
+/// and hides the window only when already on the base view.
+#[must_use]
+pub const fn resolve_escape_action(
+    active_overlay: ActiveOverlay,
+) -> (ActiveOverlay, EscapeOutcome) {
+    match active_overlay {
+        ActiveOverlay::None => (ActiveOverlay::None, EscapeOutcome::HideWindow),
+        ActiveOverlay::TypeFilter
+        | ActiveOverlay::ActionPanel
+        | ActiveOverlay::ConfirmDeletePinned(_)
+        | ActiveOverlay::ConfirmDeleteAll
+        | ActiveOverlay::Settings => (ActiveOverlay::None, EscapeOutcome::CloseOverlay),
+    }
 }
 
 pub type CommandSender = Rc<dyn Fn(UiCommand)>;
@@ -59,6 +112,8 @@ pub type HideCallback = Rc<dyn Fn(Option<UiCommand>, &mut App)>;
 )]
 pub struct MainPopupView {
     search_input: Entity<InputState>,
+    action_filter_input: Entity<InputState>,
+    action_filter_query: String,
     list_state: ClipListState,
     list_scroll: UniformListScrollHandle,
     query: String,
@@ -68,6 +123,12 @@ pub struct MainPopupView {
     popup_visible: bool,
     reset_selection_on_next_snapshot: bool,
     active_overlay: ActiveOverlay,
+    type_filter_state: TypeFilterPopoverState,
+    action_panel_state: ActionPanelState,
+    confirm_dialog_state: Option<ConfirmDialogState>,
+    settings_state: SettingsPanelState,
+    config: Config,
+    active_hotkey_backend: Option<HotkeyBackendKind>,
     active_target: Option<WindowTarget>,
     active_target_name: Option<String>,
     selected_item: Option<ClipItem>,
@@ -88,7 +149,8 @@ pub struct MainPopupView {
 impl MainPopupView {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        appearance: AppearanceConfig,
+        initial_config: Config,
+        active_hotkey_backend: Option<HotkeyBackendKind>,
         system_is_dark: bool,
         backdrop_active: bool,
         is_paused: bool,
@@ -99,9 +161,67 @@ impl MainPopupView {
     ) -> Self {
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search clipboard history..."));
+        let action_filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search actions..."));
+        let settings_state = SettingsPanelState::new(&initial_config, window, cx);
         window.focus(&search_input.focus_handle(cx));
 
-        let input_sub = cx.subscribe(&search_input, |this, input, event: &InputEvent, cx| {
+        let subscriptions = Self::bind_subscriptions(
+            &search_input,
+            &action_filter_input,
+            &settings_state,
+            window,
+            cx,
+        );
+
+        let appearance = initial_config.appearance;
+        let palette = ThemePalette::resolve(appearance.theme, system_is_dark);
+
+        Self {
+            search_input,
+            action_filter_input,
+            action_filter_query: String::new(),
+            list_state: ClipListState::default(),
+            list_scroll: UniformListScrollHandle::new(),
+            query: String::new(),
+            filter: TypeFilter::All,
+            total_items: 0,
+            is_paused,
+            popup_visible: false,
+            reset_selection_on_next_snapshot: true,
+            active_overlay: ActiveOverlay::None,
+            type_filter_state: TypeFilterPopoverState::default(),
+            action_panel_state: ActionPanelState::default(),
+            confirm_dialog_state: None,
+            settings_state,
+            config: initial_config,
+            active_hotkey_backend,
+            active_target: None,
+            active_target_name: None,
+            selected_item: None,
+            selection_request_id: 0,
+            image_preview: ImagePreviewState::Loading,
+            icon_cache: HashMap::new(),
+            notification: None,
+            appearance,
+            system_is_dark,
+            backdrop_active,
+            palette,
+            send_command,
+            hide_and_send,
+            window_controller: None,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn bind_subscriptions(
+        search_input: &Entity<InputState>,
+        action_filter_input: &Entity<InputState>,
+        settings_state: &SettingsPanelState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Subscription> {
+        let search_sub = cx.subscribe(search_input, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 let next_query = input.read(cx).value().to_string();
                 if next_query != this.query {
@@ -113,6 +233,50 @@ impl MainPopupView {
                 }
             }
         });
+
+        let action_filter_sub = cx.subscribe(
+            action_filter_input,
+            |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let next = input.read(cx).value().to_string();
+                    if next != this.action_filter_query {
+                        this.action_filter_query = next;
+                        this.action_panel_state.reset();
+                        cx.notify();
+                    }
+                }
+            },
+        );
+
+        let excluded_enter_sub = cx.subscribe_in(
+            &settings_state.excluded_app_input,
+            window,
+            |this, _input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_excluded_app(window, cx);
+                }
+            },
+        );
+
+        let max_items_enter_sub = cx.subscribe_in(
+            &settings_state.max_items_input,
+            window,
+            |this, _input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_max_items(window, cx);
+                }
+            },
+        );
+
+        let max_image_enter_sub = cx.subscribe_in(
+            &settings_state.max_image_mb_input,
+            window,
+            |this, _input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_max_image_mb(window, cx);
+                }
+            },
+        );
 
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active()
@@ -129,35 +293,14 @@ impl MainPopupView {
             }
         });
 
-        let palette = ThemePalette::resolve(appearance.theme, system_is_dark);
-
-        Self {
-            search_input,
-            list_state: ClipListState::default(),
-            list_scroll: UniformListScrollHandle::new(),
-            query: String::new(),
-            filter: TypeFilter::All,
-            total_items: 0,
-            is_paused,
-            popup_visible: false,
-            reset_selection_on_next_snapshot: true,
-            active_overlay: ActiveOverlay::None,
-            active_target: None,
-            active_target_name: None,
-            selected_item: None,
-            selection_request_id: 0,
-            image_preview: ImagePreviewState::Loading,
-            icon_cache: HashMap::new(),
-            notification: None,
-            appearance,
-            system_is_dark,
-            backdrop_active,
-            palette,
-            send_command,
-            hide_and_send,
-            window_controller: None,
-            _subscriptions: vec![input_sub, activation_sub],
-        }
+        vec![
+            search_sub,
+            action_filter_sub,
+            excluded_enter_sub,
+            max_items_enter_sub,
+            max_image_enter_sub,
+            activation_sub,
+        ]
     }
 
     pub fn attach_window_controller(&mut self, controller: Rc<WinWindowController>) {
@@ -189,6 +332,8 @@ impl MainPopupView {
         self.active_target = target;
         self.active_target_name = None;
         self.set_overlay(ActiveOverlay::None);
+        self.confirm_dialog_state = None;
+        self.settings_state.is_recording_hotkey = false;
         self.query.clear();
         self.filter = TypeFilter::All;
 
@@ -198,6 +343,14 @@ impl MainPopupView {
         self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
 
         (self.send_command)(UiCommand::PopupOpened { target });
+        cx.notify();
+    }
+
+    pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_state
+            .sync_from_config(&self.config, window, cx);
+        self.confirm_dialog_state = None;
+        self.set_overlay(ActiveOverlay::Settings);
         cx.notify();
     }
 
@@ -211,6 +364,8 @@ impl MainPopupView {
         }
         self.clear_preview_on_hide(window, cx);
         self.popup_visible = false;
+        self.confirm_dialog_state = None;
+        self.settings_state.is_recording_hotkey = false;
         self.set_overlay(ActiveOverlay::None);
         (self.send_command)(UiCommand::PopupHidden);
         cx.notify();
@@ -228,6 +383,16 @@ impl MainPopupView {
         match event {
             UiEvent::StateUpdated(snapshot) => {
                 self.apply_snapshot(snapshot, cx);
+            }
+            UiEvent::ConfigUpdated {
+                config,
+                active_hotkey_backend,
+            } => {
+                self.appearance = config.appearance;
+                self.palette = ThemePalette::resolve(self.appearance.theme, self.system_is_dark);
+                self.config = config;
+                self.active_hotkey_backend = active_hotkey_backend;
+                cx.notify();
             }
             UiEvent::SelectedItemLoaded {
                 request_id,
@@ -254,13 +419,7 @@ impl MainPopupView {
                 if !self.popup_visible || request_id != self.selection_request_id {
                     return;
                 }
-                let matches_selected = self.selected_item.as_ref().is_some_and(|item| {
-                    matches!(
-                        &item.payload,
-                        ClipPayload::Image { blob_id: cur, .. } if *cur == blob_id
-                    )
-                });
-                if !matches_selected {
+                if !self.selected_image_matches(&blob_id) {
                     return;
                 }
                 let next_preview = rgba_to_render_image(&image)
@@ -275,13 +434,7 @@ impl MainPopupView {
                 if !self.popup_visible || request_id != self.selection_request_id {
                     return;
                 }
-                let matches_selected = self.selected_item.as_ref().is_some_and(|item| {
-                    matches!(
-                        &item.payload,
-                        ClipPayload::Image { blob_id: cur, .. } if *cur == blob_id
-                    )
-                });
-                if matches_selected {
+                if self.selected_image_matches(&blob_id) {
                     self.replace_image_preview(ImagePreviewState::Failed, None, cx);
                     cx.notify();
                 }
@@ -317,9 +470,13 @@ impl MainPopupView {
         }
     }
 
-    pub fn set_notification(&mut self, notice: UiNotification, cx: &mut Context<Self>) {
-        self.notification = Some(notice);
-        cx.notify();
+    fn selected_image_matches(&self, blob_id: &raymob_core::domain::BlobId) -> bool {
+        self.selected_item.as_ref().is_some_and(|item| {
+            matches!(
+                &item.payload,
+                ClipPayload::Image { blob_id: cur, .. } if cur == blob_id
+            )
+        })
     }
 
     fn replace_image_preview(
@@ -439,6 +596,286 @@ impl MainPopupView {
         }
     }
 
+    fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_dialog_state = None;
+        self.settings_state.is_recording_hotkey = false;
+        self.settings_state.hotkey_error = None;
+        self.set_overlay(ActiveOverlay::None);
+        window.focus(&self.search_input.focus_handle(cx));
+        cx.notify();
+    }
+
+    fn toggle_type_filter_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_overlay == ActiveOverlay::TypeFilter {
+            self.close_overlay(window, cx);
+        } else {
+            self.type_filter_state = TypeFilterPopoverState::from_active(self.filter);
+            self.confirm_dialog_state = None;
+            self.set_overlay(ActiveOverlay::TypeFilter);
+            cx.notify();
+        }
+    }
+
+    fn apply_type_filter(
+        &mut self,
+        next_filter: TypeFilter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.filter != next_filter {
+            self.filter = next_filter;
+            (self.send_command)(UiCommand::QueryChanged {
+                query: self.query.clone(),
+                filter: self.filter,
+            });
+        }
+        self.close_overlay(window, cx);
+    }
+
+    fn toggle_action_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_overlay == ActiveOverlay::ActionPanel {
+            self.close_overlay(window, cx);
+        } else {
+            self.action_filter_query.clear();
+            self.action_panel_state.reset();
+            self.confirm_dialog_state = None;
+            self.action_filter_input
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            self.set_overlay(ActiveOverlay::ActionPanel);
+            window.focus(&self.action_filter_input.focus_handle(cx));
+            cx.notify();
+        }
+    }
+
+    fn open_confirm_dialog(&mut self, kind: ConfirmDialogKind, cx: &mut Context<Self>) {
+        let overlay = match kind {
+            ConfirmDialogKind::DeletePinned(id) => ActiveOverlay::ConfirmDeletePinned(id),
+            ConfirmDialogKind::DeleteAll => ActiveOverlay::ConfirmDeleteAll,
+        };
+        self.confirm_dialog_state = Some(ConfirmDialogState::new(kind));
+        self.set_overlay(overlay);
+        cx.notify();
+    }
+
+    fn current_filtered_actions(&self) -> Vec<ActionDescriptor> {
+        let base = if let Some(item) = self.selected_item.as_ref() {
+            build_context_actions(item, self.active_target_name.as_deref().unwrap_or(""))
+        } else {
+            build_empty_context_actions(self.total_items > 0)
+        };
+        filter_actions(&base, &self.action_filter_query)
+    }
+
+    fn execute_context_action(
+        &mut self,
+        kind: ActionKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match kind {
+            ActionKind::PasteDefault => {
+                self.set_overlay(ActiveOverlay::None);
+                self.paste_selected(PasteMode::Default, window, cx);
+            }
+            ActionKind::CopyToClipboard => {
+                self.set_overlay(ActiveOverlay::None);
+                self.copy_selected_only(window, cx);
+            }
+            ActionKind::PasteFilePaths => {
+                self.set_overlay(ActiveOverlay::None);
+                self.paste_selected(PasteMode::FilePaths, window, cx);
+            }
+            ActionKind::OpenInBrowser => {
+                if let Some(item) = self.selected_item.as_ref()
+                    && let ClipPayload::Link { url } = &item.payload
+                {
+                    (self.send_command)(UiCommand::OpenUrl { url: url.clone() });
+                }
+                self.close_overlay(window, cx);
+            }
+            ActionKind::RevealInExplorer => {
+                if let Some(item) = self.selected_item.as_ref()
+                    && let ClipPayload::File { paths, .. } = &item.payload
+                    && let Some(first) = paths.first()
+                {
+                    (self.send_command)(UiCommand::RevealInExplorer {
+                        path: first.clone(),
+                    });
+                }
+                self.close_overlay(window, cx);
+            }
+            ActionKind::TogglePin => {
+                self.toggle_pin_selected(cx);
+                self.close_overlay(window, cx);
+            }
+            ActionKind::DeleteEntry => {
+                self.set_overlay(ActiveOverlay::None);
+                self.trigger_delete_selected(window, cx);
+            }
+            ActionKind::DeleteAllEntries => {
+                self.open_confirm_dialog(ConfirmDialogKind::DeleteAll, cx);
+            }
+            ActionKind::OpenSettings => {
+                self.open_settings(window, cx);
+            }
+        }
+    }
+
+    fn execute_confirm_action(
+        &mut self,
+        action: ConfirmAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ConfirmAction::Cancel => {}
+            ConfirmAction::ConfirmDeletePinned(id) => {
+                (self.send_command)(UiCommand::DeleteItem { id });
+            }
+            ConfirmAction::ConfirmDeleteAll(scope) => {
+                (self.send_command)(UiCommand::DeleteAll { scope });
+            }
+        }
+        self.close_overlay(window, cx);
+    }
+
+    fn trigger_delete_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = self
+            .list_state
+            .selected_entry()
+            .map(|entry| (entry.id, entry.is_pinned));
+        match resolve_delete_shortcut(selected) {
+            DeleteTriggerOutcome::NoSelection => {}
+            DeleteTriggerOutcome::DeleteImmediately(id) => {
+                (self.send_command)(UiCommand::DeleteItem { id });
+                window.focus(&self.search_input.focus_handle(cx));
+                cx.notify();
+            }
+            DeleteTriggerOutcome::OpenOverlay(ActiveOverlay::ConfirmDeletePinned(id)) => {
+                self.open_confirm_dialog(ConfirmDialogKind::DeletePinned(id), cx);
+            }
+            DeleteTriggerOutcome::OpenOverlay(other) => {
+                self.set_overlay(other);
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_settings_action(
+        &mut self,
+        action: SettingsAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            SettingsAction::Back => self.close_overlay(window, cx),
+            SettingsAction::UpdateConfig(next) => {
+                self.settings_state
+                    .sync_numeric_inputs_from_config(&next, window, cx);
+                self.settings_state.max_items_error = None;
+                self.settings_state.max_image_mb_error = None;
+                self.dispatch_config_update(next, cx);
+            }
+            SettingsAction::ToggleRecordHotkey => {
+                self.settings_state.is_recording_hotkey = !self.settings_state.is_recording_hotkey;
+                self.settings_state.hotkey_error = None;
+                cx.notify();
+            }
+            SettingsAction::ResetHotkey => {
+                self.settings_state.is_recording_hotkey = false;
+                self.settings_state.hotkey_error = None;
+                let mut next = self.config.clone();
+                next.hotkey = default_win_v_chord();
+                self.dispatch_config_update(next, cx);
+            }
+            SettingsAction::AddExcludedApp => self.submit_excluded_app(window, cx),
+            SettingsAction::RemoveExcludedApp(idx) => {
+                let mut next = self.config.clone();
+                if idx < next.privacy.excluded_apps.len() {
+                    next.privacy.excluded_apps.remove(idx);
+                    self.settings_state.excluded_app_error = None;
+                    self.dispatch_config_update(next, cx);
+                }
+            }
+            SettingsAction::ApplyMaxItems => self.submit_max_items(window, cx),
+            SettingsAction::ApplyMaxImageMb => self.submit_max_image_mb(window, cx),
+            SettingsAction::OpenClearHistoryConfirm => {
+                self.open_confirm_dialog(ConfirmDialogKind::DeleteAll, cx);
+            }
+        }
+    }
+
+    fn submit_excluded_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self
+            .settings_state
+            .excluded_app_input
+            .read(cx)
+            .value()
+            .to_string();
+        match append_excluded_app(&self.config.privacy.excluded_apps, &raw) {
+            Ok(updated_apps) => {
+                self.settings_state.excluded_app_error = None;
+                self.settings_state
+                    .excluded_app_input
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                let mut next = self.config.clone();
+                next.privacy.excluded_apps = updated_apps;
+                self.dispatch_config_update(next, cx);
+            }
+            Err(message) => {
+                self.settings_state.excluded_app_error = Some(message);
+                cx.notify();
+            }
+        }
+    }
+
+    fn submit_max_items(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self
+            .settings_state
+            .max_items_input
+            .read(cx)
+            .value()
+            .to_string();
+        match parse_positive_setting(&raw, "Maximum items", MAX_ALLOWED_ITEMS) {
+            Ok(max_items) => {
+                self.settings_state.max_items_error = None;
+                let mut next = self.config.clone();
+                next.history.max_items = max_items;
+                self.dispatch_config_update(next, cx);
+            }
+            Err(message) => {
+                self.settings_state.max_items_error = Some(message);
+                cx.notify();
+            }
+        }
+    }
+
+    fn submit_max_image_mb(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self
+            .settings_state
+            .max_image_mb_input
+            .read(cx)
+            .value()
+            .to_string();
+        match parse_positive_setting(&raw, "Maximum image size", MAX_ALLOWED_IMAGE_MB) {
+            Ok(max_image_mb) => {
+                self.settings_state.max_image_mb_error = None;
+                let mut next = self.config.clone();
+                next.history.max_image_mb = max_image_mb;
+                self.dispatch_config_update(next, cx);
+            }
+            Err(message) => {
+                self.settings_state.max_image_mb_error = Some(message);
+                cx.notify();
+            }
+        }
+    }
+
+    fn dispatch_config_update(&mut self, next: Config, cx: &mut Context<Self>) {
+        (self.send_command)(UiCommand::UpdateConfig(next));
+        cx.notify();
+    }
+
     fn hide_popup(
         &mut self,
         after_hide: Option<UiCommand>,
@@ -447,6 +884,8 @@ impl MainPopupView {
     ) {
         self.clear_preview_on_hide(window, cx);
         self.popup_visible = false;
+        self.confirm_dialog_state = None;
+        self.settings_state.is_recording_hotkey = false;
         self.set_overlay(ActiveOverlay::None);
         let hide_cb = Rc::clone(&self.hide_and_send);
         hide_cb(after_hide, cx);
@@ -481,15 +920,6 @@ impl MainPopupView {
         }
         let id = self.list_state.selected_id();
         self.request_selected_detail(id, false, Some(window), cx);
-        cx.notify();
-    }
-
-    fn cycle_type_filter(&mut self, cx: &mut Context<Self>) {
-        self.filter = next_type_filter(self.filter);
-        (self.send_command)(UiCommand::QueryChanged {
-            query: self.query.clone(),
-            filter: self.filter,
-        });
         cx.notify();
     }
 
@@ -532,97 +962,274 @@ impl MainPopupView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ks = &event.keystroke;
-        let mods = &ks.modifiers;
-        let key = ks.key.as_str();
+        match self.active_overlay {
+            ActiveOverlay::Settings => self.handle_settings_key_down(event, window, cx),
+            ActiveOverlay::ConfirmDeletePinned(_) | ActiveOverlay::ConfirmDeleteAll => {
+                self.handle_confirm_key_down(event, window, cx);
+            }
+            ActiveOverlay::TypeFilter => self.handle_type_filter_key_down(event, window, cx),
+            ActiveOverlay::ActionPanel => self.handle_action_panel_key_down(event, window, cx),
+            ActiveOverlay::None => self.handle_main_list_key_down(event, window, cx),
+        }
+    }
+
+    fn handle_settings_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mods = &event.keystroke.modifiers;
+        let key = event.keystroke.key.as_str();
         let no_mods = !mods.control && !mods.alt && !mods.shift && !mods.platform;
         let ctrl_only = mods.control && !mods.alt && !mods.shift && !mods.platform;
-        let shift_only = mods.shift && !mods.control && !mods.alt && !mods.platform;
-        let ctrl_shift = mods.control && mods.shift && !mods.alt && !mods.platform;
 
-        // Preserve Windows text-editing keys inside Input (Ctrl+X/C/V/A, Home/End without Ctrl).
+        if self.settings_state.is_recording_hotkey {
+            cx.stop_propagation();
+            window.prevent_default();
+            if no_mods && key == "escape" {
+                self.settings_state.is_recording_hotkey = false;
+                self.settings_state.hotkey_error = None;
+                cx.notify();
+                return;
+            }
+            match gpui_keystroke_to_chord(&event.keystroke) {
+                Ok(chord) => {
+                    self.settings_state.is_recording_hotkey = false;
+                    self.settings_state.hotkey_error = None;
+                    let mut next = self.config.clone();
+                    next.hotkey = chord;
+                    self.dispatch_config_update(next, cx);
+                }
+                Err(message) => {
+                    self.settings_state.hotkey_error = Some(message.to_owned());
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
+        if (no_mods && key == "escape") || (ctrl_only && key.eq_ignore_ascii_case("w")) {
+            cx.stop_propagation();
+            window.prevent_default();
+            self.close_overlay(window, cx);
+        }
+    }
+
+    fn handle_confirm_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mods = &event.keystroke.modifiers;
+        let key = event.keystroke.key.as_str();
+        let no_mods = !mods.control && !mods.alt && !mods.shift && !mods.platform;
+        let shift_only = mods.shift && !mods.control && !mods.alt && !mods.platform;
+        let ctrl_only = mods.control && !mods.alt && !mods.shift && !mods.platform;
+
+        cx.stop_propagation();
+        window.prevent_default();
+
+        if (no_mods && key == "escape") || (ctrl_only && key.eq_ignore_ascii_case("w")) {
+            self.close_overlay(window, cx);
+            return;
+        }
+
+        let Some(state) = self.confirm_dialog_state.as_mut() else {
+            self.close_overlay(window, cx);
+            return;
+        };
+
+        if no_mods && matches!(key, "tab" | "right" | "down") {
+            state.move_next();
+            cx.notify();
+        } else if (shift_only && key == "tab") || (no_mods && matches!(key, "left" | "up")) {
+            state.move_prev();
+            cx.notify();
+        } else if no_mods && key == "enter" {
+            let action = state.selected_action();
+            self.execute_confirm_action(action, window, cx);
+        }
+    }
+
+    fn handle_type_filter_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mods = &event.keystroke.modifiers;
+        let key = event.keystroke.key.as_str();
+        let no_mods = !mods.control && !mods.alt && !mods.shift && !mods.platform;
+        let ctrl_only = mods.control && !mods.alt && !mods.shift && !mods.platform;
+
         if no_mods && key == "up" {
             cx.stop_propagation();
             window.prevent_default();
-            let moved = self.list_state.move_prev();
-            self.after_keyboard_navigation(moved, window, cx);
-            return;
-        }
-        if no_mods && key == "down" {
+            self.type_filter_state.move_prev();
+            cx.notify();
+        } else if no_mods && key == "down" {
             cx.stop_propagation();
             window.prevent_default();
-            let moved = self.list_state.move_next();
-            self.after_keyboard_navigation(moved, window, cx);
-            return;
-        }
-        if no_mods && key == "pageup" {
+            self.type_filter_state.move_next();
+            cx.notify();
+        } else if no_mods && key == "enter" {
             cx.stop_propagation();
             window.prevent_default();
-            let moved = self.list_state.page_up(PAGE_JUMP_ROWS);
-            self.after_keyboard_navigation(moved, window, cx);
-            return;
-        }
-        if no_mods && key == "pagedown" {
+            let chosen = self.type_filter_state.highlighted_filter();
+            self.apply_type_filter(chosen, window, cx);
+        } else if (no_mods && key == "escape")
+            || (ctrl_only && (key.eq_ignore_ascii_case("p") || key.eq_ignore_ascii_case("w")))
+        {
             cx.stop_propagation();
             window.prevent_default();
-            let moved = self.list_state.page_down(PAGE_JUMP_ROWS);
-            self.after_keyboard_navigation(moved, window, cx);
-            return;
+            self.close_overlay(window, cx);
         }
-        if ctrl_only && key == "home" {
+    }
+
+    fn handle_action_panel_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mods = &event.keystroke.modifiers;
+        let key = event.keystroke.key.as_str();
+        let no_mods = !mods.control && !mods.alt && !mods.shift && !mods.platform;
+        let ctrl_only = mods.control && !mods.alt && !mods.shift && !mods.platform;
+
+        if no_mods && key == "up" {
             cx.stop_propagation();
             window.prevent_default();
-            let moved = self.list_state.jump_first();
-            self.after_keyboard_navigation(moved, window, cx);
-            return;
-        }
-        if ctrl_only && key == "end" {
+            let len = self.current_filtered_actions().len();
+            self.action_panel_state.move_prev(len);
+            cx.notify();
+        } else if no_mods && key == "down" {
             cx.stop_propagation();
             window.prevent_default();
-            let moved = self.list_state.jump_last();
-            self.after_keyboard_navigation(moved, window, cx);
-            return;
-        }
-        if no_mods && key == "enter" {
+            let len = self.current_filtered_actions().len();
+            self.action_panel_state.move_next(len);
+            cx.notify();
+        } else if no_mods && key == "enter" {
             cx.stop_propagation();
             window.prevent_default();
-            self.paste_selected(PasteMode::Default, window, cx);
-            return;
-        }
-        if shift_only && key == "enter" {
+            let actions = self.current_filtered_actions();
+            self.action_panel_state.clamp(actions.len());
+            if let Some(selected) = actions.get(self.action_panel_state.highlighted_index()) {
+                self.execute_context_action(selected.kind, window, cx);
+            }
+        } else if (no_mods && key == "escape")
+            || (ctrl_only && (key.eq_ignore_ascii_case("k") || key.eq_ignore_ascii_case("w")))
+        {
             cx.stop_propagation();
             window.prevent_default();
-            self.paste_selected(PasteMode::FilePaths, window, cx);
+            self.close_overlay(window, cx);
+        }
+    }
+
+    fn handle_main_list_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mods = event.keystroke.modifiers;
+        let key = event.keystroke.key.as_str();
+        let no_mods = !mods.control && !mods.alt && !mods.shift && !mods.platform;
+        let ctrl_only = mods.control && !mods.alt && !mods.shift && !mods.platform;
+
+        if self.try_handle_list_navigation(key, no_mods, ctrl_only, window, cx) {
             return;
         }
-        if ctrl_only && key == "enter" {
-            cx.stop_propagation();
-            window.prevent_default();
-            self.copy_selected_only(window, cx);
-            return;
-        }
-        if ctrl_shift && key.eq_ignore_ascii_case("p") {
-            cx.stop_propagation();
-            window.prevent_default();
-            self.toggle_pin_selected(cx);
-            return;
-        }
-        if ctrl_only && key.eq_ignore_ascii_case("p") {
-            cx.stop_propagation();
-            window.prevent_default();
-            self.cycle_type_filter(cx);
+        if self.try_handle_item_action_shortcuts(key, mods, window, cx) {
             return;
         }
         if (no_mods && key == "escape") || (ctrl_only && key.eq_ignore_ascii_case("w")) {
             cx.stop_propagation();
             window.prevent_default();
-            if self.active_overlay == ActiveOverlay::None {
-                self.hide_popup(Some(UiCommand::PopupHidden), Some(window), cx);
-            } else {
-                self.set_overlay(ActiveOverlay::None);
-                cx.notify();
+            let (next_overlay, outcome) = resolve_escape_action(self.active_overlay);
+            match outcome {
+                EscapeOutcome::HideWindow => {
+                    self.hide_popup(Some(UiCommand::PopupHidden), Some(window), cx);
+                }
+                EscapeOutcome::CloseOverlay => {
+                    self.set_overlay(next_overlay);
+                    window.focus(&self.search_input.focus_handle(cx));
+                    cx.notify();
+                }
             }
         }
+    }
+
+    fn try_handle_list_navigation(
+        &mut self,
+        key: &str,
+        no_mods: bool,
+        ctrl_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // Preserve Windows text-editing keys inside Input (Ctrl+X/C/V/A, Home/End without Ctrl).
+        let moved = if no_mods && key == "up" {
+            self.list_state.move_prev()
+        } else if no_mods && key == "down" {
+            self.list_state.move_next()
+        } else if no_mods && key == "pageup" {
+            self.list_state.page_up(PAGE_JUMP_ROWS)
+        } else if no_mods && key == "pagedown" {
+            self.list_state.page_down(PAGE_JUMP_ROWS)
+        } else if ctrl_only && key == "home" {
+            self.list_state.jump_first()
+        } else if ctrl_only && key == "end" {
+            self.list_state.jump_last()
+        } else {
+            return false;
+        };
+
+        cx.stop_propagation();
+        window.prevent_default();
+        self.after_keyboard_navigation(moved, window, cx);
+        true
+    }
+
+    fn try_handle_item_action_shortcuts(
+        &mut self,
+        key: &str,
+        mods: Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let no_mods = !mods.control && !mods.alt && !mods.shift && !mods.platform;
+        let shift_only = mods.shift && !mods.control && !mods.alt && !mods.platform;
+        let ctrl_only = mods.control && !mods.alt && !mods.shift && !mods.platform;
+        let ctrl_shift = mods.control && mods.shift && !mods.alt && !mods.platform;
+
+        if no_mods && key == "enter" {
+            self.paste_selected(PasteMode::Default, window, cx);
+        } else if shift_only && key == "enter" {
+            self.paste_selected(PasteMode::FilePaths, window, cx);
+        } else if ctrl_only && key == "enter" {
+            self.copy_selected_only(window, cx);
+        } else if ctrl_shift && key.eq_ignore_ascii_case("p") {
+            self.toggle_pin_selected(cx);
+        } else if ctrl_only && key.eq_ignore_ascii_case("p") {
+            self.toggle_type_filter_overlay(window, cx);
+        } else if ctrl_only && key.eq_ignore_ascii_case("k") {
+            self.toggle_action_panel(window, cx);
+        } else if ctrl_only && key == "delete" {
+            self.trigger_delete_selected(window, cx);
+        } else if ctrl_shift && key == "delete" {
+            self.open_confirm_dialog(ConfirmDialogKind::DeleteAll, cx);
+        } else if ctrl_only && key == "," {
+            self.open_settings(window, cx);
+        } else {
+            return false;
+        }
+
+        cx.stop_propagation();
+        window.prevent_default();
+        true
     }
 
     fn render_left_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -728,6 +1335,88 @@ impl MainPopupView {
                 &palette,
             ))
     }
+
+    fn render_active_overlay(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let palette = self.palette;
+        let entity = cx.entity().downgrade();
+
+        match self.active_overlay {
+            ActiveOverlay::None | ActiveOverlay::Settings => None,
+            ActiveOverlay::TypeFilter => {
+                let on_select: crate::ui::components::type_filter_popover::FilterSelectCallback =
+                    Rc::new(
+                        move |filter: TypeFilter, window: &mut Window, cx: &mut App| {
+                            if let Some(view) = entity.upgrade() {
+                                view.update(cx, |this, cx| {
+                                    this.apply_type_filter(filter, window, cx);
+                                });
+                            }
+                        },
+                    );
+                Some(
+                    render_type_filter_popover(
+                        self.type_filter_state,
+                        self.filter,
+                        &palette,
+                        &on_select,
+                        cx.listener(|this, _event, window, cx| this.close_overlay(window, cx)),
+                    )
+                    .into_any_element(),
+                )
+            }
+            ActiveOverlay::ActionPanel => {
+                let actions = self.current_filtered_actions();
+                self.action_panel_state.clamp(actions.len());
+                let on_execute: crate::ui::components::action_panel::ActionExecuteCallback =
+                    Rc::new(move |kind: ActionKind, window: &mut Window, cx: &mut App| {
+                        if let Some(view) = entity.upgrade() {
+                            view.update(cx, |this, cx| {
+                                this.execute_context_action(kind, window, cx);
+                            });
+                        }
+                    });
+                Some(
+                    render_action_panel(
+                        &actions,
+                        self.action_panel_state,
+                        &self.action_filter_input,
+                        &palette,
+                        &on_execute,
+                        cx.listener(|this, _event, window, cx| this.close_overlay(window, cx)),
+                    )
+                    .into_any_element(),
+                )
+            }
+            ActiveOverlay::ConfirmDeletePinned(_) | ActiveOverlay::ConfirmDeleteAll => {
+                let fallback_kind = match self.active_overlay {
+                    ActiveOverlay::ConfirmDeletePinned(id) => ConfirmDialogKind::DeletePinned(id),
+                    _ => ConfirmDialogKind::DeleteAll,
+                };
+                let state = self
+                    .confirm_dialog_state
+                    .unwrap_or_else(|| ConfirmDialogState::new(fallback_kind));
+                let on_action: crate::ui::components::confirm_dialog::ConfirmActionCallback =
+                    Rc::new(
+                        move |action: ConfirmAction, window: &mut Window, cx: &mut App| {
+                            if let Some(view) = entity.upgrade() {
+                                view.update(cx, |this, cx| {
+                                    this.execute_confirm_action(action, window, cx);
+                                });
+                            }
+                        },
+                    );
+                Some(
+                    render_confirm_dialog(
+                        state,
+                        &palette,
+                        &on_action,
+                        cx.listener(|this, _event, window, cx| this.close_overlay(window, cx)),
+                    )
+                    .into_any_element(),
+                )
+            }
+        }
+    }
 }
 
 impl Render for MainPopupView {
@@ -736,8 +1425,68 @@ impl Render for MainPopupView {
         let surface_bg = palette.window_surface(self.backdrop_active);
         let has_selection = self.list_state.selected_id().is_some();
 
+        let body = if self.active_overlay == ActiveOverlay::Settings {
+            let entity = cx.entity().downgrade();
+            let on_action: crate::ui::views::settings::SettingsActionCallback = Rc::new(
+                move |action: SettingsAction, window: &mut Window, cx: &mut App| {
+                    if let Some(view) = entity.upgrade() {
+                        view.update(cx, |this, cx| {
+                            this.handle_settings_action(action, window, cx);
+                        });
+                    }
+                },
+            );
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .child(render_settings_view(
+                    &self.config,
+                    self.active_hotkey_backend,
+                    &self.settings_state,
+                    &palette,
+                    &on_action,
+                ))
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(render_search_bar(
+                    &self.search_input,
+                    self.filter,
+                    self.active_overlay == ActiveOverlay::TypeFilter,
+                    &palette,
+                    cx.listener(|this, _event, window, cx| {
+                        this.toggle_type_filter_overlay(window, cx);
+                    }),
+                ))
+                .child(div().h(px(1.0)).w_full().bg(palette.border))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .overflow_hidden()
+                        .child(self.render_left_pane(cx))
+                        .child(div().w(px(1.0)).h_full().bg(palette.border))
+                        .child(self.render_right_pane()),
+                )
+                .into_any_element()
+        };
+
+        let overlay = self.render_active_overlay(cx);
+
         div()
             .id("raymob-main-popup")
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -747,35 +1496,20 @@ impl Render for MainPopupView {
             .border_1()
             .border_color(palette.border)
             .capture_key_down(cx.listener(Self::handle_key_down))
-            .child(render_search_bar(
-                &self.search_input,
-                self.filter,
-                &palette,
-                cx.listener(|this, _event, _window, cx| {
-                    this.cycle_type_filter(cx);
-                }),
-            ))
-            .child(div().h(px(1.0)).w_full().bg(palette.border))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .overflow_hidden()
-                    .child(self.render_left_pane(cx))
-                    .child(div().w(px(1.0)).h_full().bg(palette.border))
-                    .child(self.render_right_pane()),
-            )
+            .child(body)
             .child(div().h(px(1.0)).w_full().bg(palette.border))
             .child(render_footer_bar(
                 self.active_target_name.as_deref(),
                 has_selection,
                 self.is_paused,
+                self.active_overlay == ActiveOverlay::ActionPanel,
                 self.notification.as_ref(),
                 &palette,
+                cx.listener(|this, _event, window, cx| {
+                    this.toggle_action_panel(window, cx);
+                }),
             ))
+            .children(overlay)
     }
 }
 
@@ -813,7 +1547,10 @@ mod tests {
         SourceAppInfo,
     };
 
-    use super::should_refresh_metadata_only;
+    use super::{
+        ActiveOverlay, DeleteTriggerOutcome, EscapeOutcome, resolve_delete_shortcut,
+        resolve_escape_action, should_refresh_metadata_only,
+    };
     use crate::ui::{components::preview_pane::ImagePreviewState, rgba_to_render_image};
 
     fn sample_image_item(id: i64) -> ClipItem {
@@ -852,8 +1589,6 @@ mod tests {
         let id = Some(img.id);
         let ready = ready_preview();
 
-        // Hide -> reopen resets selection (`was_reset = true`) and clears `selected_item` + preview:
-        // must force full detail + image decode (`refresh_metadata_only == false`).
         assert!(!should_refresh_metadata_only(
             true,
             id,
@@ -861,9 +1596,6 @@ mod tests {
             None,
             &ImagePreviewState::Loading,
         ));
-
-        // Even if `selected_item` still held the same image while preview was cleared to Loading,
-        // must force full image decode.
         assert!(!should_refresh_metadata_only(
             false,
             id,
@@ -871,8 +1603,6 @@ mod tests {
             Some(&img),
             &ImagePreviewState::Loading,
         ));
-
-        // Even on reopen with a Ready preview, `was_reset` forces full detail load.
         assert!(!should_refresh_metadata_only(
             true,
             id,
@@ -880,9 +1610,6 @@ mod tests {
             Some(&img),
             &ready,
         ));
-
-        // Live background snapshot while visible with the same Image already Ready:
-        // must keep `refresh_metadata_only == true` (no flicker or redundant decode).
         assert!(should_refresh_metadata_only(
             false,
             id,
@@ -891,7 +1618,6 @@ mod tests {
             &ready,
         ));
 
-        // Selection changed to another item: must force full detail + decode.
         let other = Some(ClipId::new(2).expect("positive id"));
         assert!(!should_refresh_metadata_only(
             false,
@@ -900,5 +1626,49 @@ mod tests {
             Some(&img),
             &ready,
         ));
+    }
+
+    #[test]
+    fn test_overlay_escape_and_delete_pinned_requires_confirm() {
+        let unpinned_id = ClipId::new(10).expect("positive id");
+        let pinned_id = ClipId::new(20).expect("positive id");
+
+        assert_eq!(
+            resolve_delete_shortcut(Some((unpinned_id, false))),
+            DeleteTriggerOutcome::DeleteImmediately(unpinned_id)
+        );
+        assert_eq!(
+            resolve_delete_shortcut(Some((pinned_id, true))),
+            DeleteTriggerOutcome::OpenOverlay(ActiveOverlay::ConfirmDeletePinned(pinned_id))
+        );
+        assert_eq!(
+            resolve_delete_shortcut(None),
+            DeleteTriggerOutcome::NoSelection
+        );
+
+        assert_eq!(
+            resolve_escape_action(ActiveOverlay::ConfirmDeletePinned(pinned_id)),
+            (ActiveOverlay::None, EscapeOutcome::CloseOverlay)
+        );
+        assert_eq!(
+            resolve_escape_action(ActiveOverlay::TypeFilter),
+            (ActiveOverlay::None, EscapeOutcome::CloseOverlay)
+        );
+        assert_eq!(
+            resolve_escape_action(ActiveOverlay::ActionPanel),
+            (ActiveOverlay::None, EscapeOutcome::CloseOverlay)
+        );
+        assert_eq!(
+            resolve_escape_action(ActiveOverlay::ConfirmDeleteAll),
+            (ActiveOverlay::None, EscapeOutcome::CloseOverlay)
+        );
+        assert_eq!(
+            resolve_escape_action(ActiveOverlay::Settings),
+            (ActiveOverlay::None, EscapeOutcome::CloseOverlay)
+        );
+        assert_eq!(
+            resolve_escape_action(ActiveOverlay::None),
+            (ActiveOverlay::None, EscapeOutcome::HideWindow)
+        );
     }
 }

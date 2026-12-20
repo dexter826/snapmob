@@ -12,7 +12,7 @@ mod desktop {
     use std::{
         path::PathBuf,
         rc::Rc,
-        sync::{Arc, atomic::AtomicBool},
+        sync::{Arc, Mutex, atomic::AtomicBool},
     };
 
     use anyhow::{Context as _, Result};
@@ -24,8 +24,8 @@ mod desktop {
     use gpui_component::Root;
     use raw_window_handle::HasWindowHandle;
     use raymob_core::{
-        config::{AppearanceConfig, ConfigSource, ConfigStore, ThemeMode},
-        ports::{HotkeyManager as _, WindowController as _},
+        config::{AppearanceConfig, Config, ConfigSource, ConfigStore, ThemeMode},
+        ports::{HotkeyBackendKind, HotkeyManager as _, WindowController as _},
     };
     use raymob_platform::{
         DEFAULT_POPUP_LOGICAL_SIZE, PlatformError, SelfWriteSuppressor, SingleInstanceGuard,
@@ -56,7 +56,7 @@ mod desktop {
         window_controller: Rc<WinWindowController>,
         tray: TrayController,
         coordinator: AppCoordinator,
-        hotkey: Option<WinHotkeyManager>,
+        hotkey: Arc<Mutex<Option<WinHotkeyManager>>>,
         _single_instance: SingleInstanceGuard,
         appearance: AppearanceConfig,
         system_is_dark: bool,
@@ -67,8 +67,11 @@ mod desktop {
     struct BootContext {
         single_instance: SingleInstanceGuard,
         coordinator: AppCoordinator,
-        hotkey: Option<WinHotkeyManager>,
-        appearance: AppearanceConfig,
+        hotkey: Arc<Mutex<Option<WinHotkeyManager>>>,
+        hotkey_events:
+            Option<crossbeam_channel::Receiver<raymob_core::ports::HotkeyEvent<WindowTarget>>>,
+        initial_hotkey_backend: Option<HotkeyBackendKind>,
+        initial_config: Config,
     }
 
     pub fn run() -> Result<()> {
@@ -120,7 +123,11 @@ mod desktop {
             }
         };
 
-        let initial_appearance = config.appearance;
+        let hotkey_events = hotkey.as_ref().map(|hk| hk.events().clone());
+        let initial_hotkey_backend = hotkey.as_ref().map(WinHotkeyManager::active_backend);
+        let shared_hotkey = Arc::new(Mutex::new(hotkey));
+
+        let initial_config = config.clone();
         let coordinator = AppCoordinator::start(CoordinatorInit {
             data_dir,
             config_path,
@@ -128,14 +135,17 @@ mod desktop {
             storage,
             suppressor,
             paused,
+            hotkey: Arc::clone(&shared_hotkey),
             initial_notifications,
         })?;
 
         let boot = BootContext {
             single_instance,
             coordinator,
-            hotkey,
-            appearance: initial_appearance,
+            hotkey: shared_hotkey,
+            hotkey_events,
+            initial_hotkey_backend,
+            initial_config,
         };
 
         Application::new().run(move |cx| {
@@ -174,7 +184,8 @@ mod desktop {
     }
 
     fn open_popup_window(
-        appearance: AppearanceConfig,
+        initial_config: Config,
+        initial_hotkey_backend: Option<HotkeyBackendKind>,
         is_paused: bool,
         cmd_tx: &Sender<UiCommand>,
         cx: &mut App,
@@ -224,7 +235,8 @@ mod desktop {
 
                 let view = cx.new(|cx| {
                     MainPopupView::new(
-                        appearance,
+                        initial_config,
+                        initial_hotkey_backend,
                         true,
                         false,
                         is_paused,
@@ -280,11 +292,20 @@ mod desktop {
         let cmd_tx = boot.coordinator.command_sender();
         let coordinator_events = boot.coordinator.events().clone();
         let wake_events = boot.single_instance.wake_events().clone();
-        let hotkey_events = boot.hotkey.as_ref().map(|hk| hk.events().clone());
-        let appearance = boot.appearance;
+        let hotkey_events = boot.hotkey_events;
+        let appearance = boot.initial_config.appearance;
+        let initial_config = boot.initial_config;
+        let initial_hotkey_backend = boot.initial_hotkey_backend;
 
-        let opened =
-            cx.update(|cx| open_popup_window(appearance, initial_paused, &cmd_tx, cx))??;
+        let opened = cx.update(|cx| {
+            open_popup_window(
+                initial_config,
+                initial_hotkey_backend,
+                initial_paused,
+                &cmd_tx,
+                cx,
+            )
+        })??;
 
         // Native DWM/style calls run outside cx.update to avoid re-entrant GPUI callbacks.
         let backdrop_active = opened
@@ -417,12 +438,18 @@ mod desktop {
     fn handle_coordinator_events(events: Vec<UiEvent>, cx: &mut App) {
         let popup_view = cx.global::<DesktopState>().popup_view.clone();
         let mut pause_update = None;
+        let mut appearance_update = None;
         let mut resurface_popup = false;
 
         for event in events {
             match &event {
                 UiEvent::PauseChanged { is_paused } => {
                     pause_update = Some(*is_paused);
+                }
+                UiEvent::ConfigUpdated { config, .. } => {
+                    if config.appearance != cx.global::<DesktopState>().appearance {
+                        appearance_update = Some(config.appearance);
+                    }
                 }
                 UiEvent::PasteCompleted {
                     surface_popup: true,
@@ -438,6 +465,10 @@ mod desktop {
         if let Some(is_paused) = pause_update {
             let tray = cx.global::<DesktopState>().tray.clone();
             tray.set_paused(is_paused, cx);
+        }
+
+        if let Some(appearance) = appearance_update {
+            apply_appearance_change(appearance, cx);
         }
 
         if resurface_popup {
@@ -505,22 +536,14 @@ mod desktop {
         .detach();
     }
 
-    fn apply_system_theme_change(is_dark: bool, cx: &mut App) {
-        let (appearance, controller, popup_window, popup_view) = {
-            let state = cx.global_mut::<DesktopState>();
-            state.system_is_dark = is_dark;
-            (
-                state.appearance,
-                Rc::clone(&state.window_controller),
-                state.popup_window,
-                state.popup_view.clone(),
-            )
-        };
-
-        if appearance.theme != ThemeMode::System {
-            return;
-        }
-
+    fn apply_appearance_to_window(
+        appearance: AppearanceConfig,
+        is_dark: bool,
+        controller: Rc<WinWindowController>,
+        popup_window: WindowHandle<Root>,
+        popup_view: Entity<MainPopupView>,
+        cx: &mut App,
+    ) {
         cx.spawn(async move |cx| {
             let backdrop_active = controller
                 .apply_theme_and_backdrop(appearance)
@@ -539,6 +562,53 @@ mod desktop {
         .detach();
     }
 
+    fn apply_appearance_change(appearance: AppearanceConfig, cx: &mut App) {
+        let (is_dark, controller, popup_window, popup_view) = {
+            let state = cx.global_mut::<DesktopState>();
+            state.appearance = appearance;
+            (
+                state.system_is_dark,
+                Rc::clone(&state.window_controller),
+                state.popup_window,
+                state.popup_view.clone(),
+            )
+        };
+        apply_appearance_to_window(
+            appearance,
+            is_dark,
+            controller,
+            popup_window,
+            popup_view,
+            cx,
+        );
+    }
+
+    fn apply_system_theme_change(is_dark: bool, cx: &mut App) {
+        let (appearance, controller, popup_window, popup_view) = {
+            let state = cx.global_mut::<DesktopState>();
+            state.system_is_dark = is_dark;
+            (
+                state.appearance,
+                Rc::clone(&state.window_controller),
+                state.popup_window,
+                state.popup_view.clone(),
+            )
+        };
+
+        if appearance.theme != ThemeMode::System {
+            return;
+        }
+
+        apply_appearance_to_window(
+            appearance,
+            is_dark,
+            controller,
+            popup_window,
+            popup_view,
+            cx,
+        );
+    }
+
     fn on_open_popup_action(_: &OpenPopup, cx: &mut App) {
         toggle_popup_with_target(None, cx);
     }
@@ -550,10 +620,22 @@ mod desktop {
     }
 
     fn on_open_settings_action(_: &OpenSettings, cx: &mut App) {
-        show_popup_with_target(None, cx);
-        let popup_view = cx.global::<DesktopState>().popup_view.clone();
-        popup_view.update(cx, |view, cx| {
-            view.set_notification(UiNotification::info("Settings shortcut: Ctrl+,"), cx);
+        let state = cx.global::<DesktopState>();
+        let controller = Rc::clone(&state.window_controller);
+        let popup_window = state.popup_window;
+        let popup_view = state.popup_view.clone();
+        let resolved_target = controller.capture_target();
+
+        show_popup_inner(
+            controller,
+            popup_window,
+            popup_view.clone(),
+            resolved_target,
+            cx,
+        );
+
+        let _ = popup_window.update(cx, |_, window, cx| {
+            popup_view.update(cx, |view, cx| view.open_settings(window, cx));
         });
     }
 
@@ -562,8 +644,11 @@ mod desktop {
         popup_view.update(cx, MainPopupView::release_all_gpu_images);
         let tray = {
             let desktop = cx.global_mut::<DesktopState>();
-            drop(desktop.hotkey.take());
+            // Shut down worker BEFORE releasing the shared WinHotkeyManager handle.
             desktop.coordinator.shutdown();
+            if let Ok(mut guard) = desktop.hotkey.lock() {
+                drop(guard.take());
+            }
             desktop.tray.clone()
         };
         tray.close(cx);
