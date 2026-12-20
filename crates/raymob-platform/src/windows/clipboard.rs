@@ -91,18 +91,11 @@ const EVENT_CHANNEL_CAPACITY: usize = 64;
 
 static CLASS_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Default)]
-struct SuppressorState {
-    pending_sequence: Option<u32>,
-    writing: usize,
-    suppressed_during_write: Option<u32>,
-}
-
 /// Coordinates self-write suppression between [`WinPasteEngine`](super::WinPasteEngine) and
 /// [`WinClipboardWatcher`] so `RayMOB`'s own clipboard writes are ignored exactly once.
 #[derive(Default)]
 pub struct SelfWriteSuppressor {
-    state: Mutex<SuppressorState>,
+    pending_sequence: Mutex<Option<u32>>,
 }
 
 impl SelfWriteSuppressor {
@@ -114,67 +107,19 @@ impl SelfWriteSuppressor {
     /// Registers `sequence` so the next `WM_CLIPBOARDUPDATE` observing that exact clipboard
     /// sequence number is ignored once.
     pub fn suppress_next(&self, sequence: u32) {
-        let mut state = self.state.lock();
-        state.pending_sequence = Some(sequence);
+        *self.pending_sequence.lock() = Some(sequence);
     }
 
-    /// Marks the start of a clipboard write window. If `WM_CLIPBOARDUPDATE` arrives on the
-    /// watcher thread before [`WriteSuppressionGuard::finish`] runs, it is still suppressed once.
-    pub(crate) fn begin_write(&self) -> WriteSuppressionGuard<'_> {
-        let mut state = self.state.lock();
-        state.writing = state.writing.saturating_add(1);
-        state.suppressed_during_write = None;
-        WriteSuppressionGuard {
-            suppressor: self,
-            finished: false,
-        }
-    }
-
-    /// Returns `true` at most once if `sequence` belongs to a suppressed self-write.
+    /// Returns `true` at most once if `sequence` matches the registered self-write sequence.
+    /// Non-matching (external) sequence numbers are never swallowed.
     #[must_use]
     pub fn should_ignore(&self, sequence: u32) -> bool {
-        let mut state = self.state.lock();
-        if state.writing > 0 {
-            if state.suppressed_during_write == Some(sequence) {
-                return false;
-            }
-            state.suppressed_during_write = Some(sequence);
-            return true;
-        }
-        if state.pending_sequence == Some(sequence) {
-            state.pending_sequence = None;
+        let mut pending = self.pending_sequence.lock();
+        if *pending == Some(sequence) {
+            *pending = None;
             return true;
         }
         false
-    }
-}
-
-/// RAII scope guard for an in-flight self-write to the system clipboard.
-pub(crate) struct WriteSuppressionGuard<'a> {
-    suppressor: &'a SelfWriteSuppressor,
-    finished: bool,
-}
-
-impl WriteSuppressionGuard<'_> {
-    pub(crate) fn finish(mut self, sequence: u32) {
-        let mut state = self.suppressor.state.lock();
-        state.writing = state.writing.saturating_sub(1);
-        if state.suppressed_during_write == Some(sequence) {
-            state.suppressed_during_write = None;
-        } else {
-            state.pending_sequence = Some(sequence);
-        }
-        self.finished = true;
-    }
-}
-
-impl Drop for WriteSuppressionGuard<'_> {
-    fn drop(&mut self) {
-        if !self.finished {
-            let mut state = self.suppressor.state.lock();
-            state.writing = state.writing.saturating_sub(1);
-            state.suppressed_during_write = None;
-        }
     }
 }
 
@@ -525,43 +470,75 @@ struct RawClipboardCapture {
     unicode_text: Option<String>,
 }
 
-fn handle_clipboard_update(hwnd: HWND, state: &WatcherState) {
-    if state.pause_flag.load(Ordering::Acquire) {
-        return;
+#[allow(
+    clippy::too_many_arguments,
+    reason = "injectable steps keep clipboard-lock ordering deterministically unit-testable"
+)]
+fn capture_clipboard_update_with<G, ResolveApp, OpenCb, ReadPrivacy, ReadCapture>(
+    pause_flag: &AtomicBool,
+    suppressor: &SelfWriteSuppressor,
+    excluded_apps: &[ExeName],
+    sequence: u32,
+    resolve_source_app: ResolveApp,
+    open_clipboard: OpenCb,
+    read_privacy: ReadPrivacy,
+    read_capture: ReadCapture,
+) -> Option<(SourceAppInfo, RawClipboardCapture)>
+where
+    ResolveApp: FnOnce() -> Option<SourceAppInfo>,
+    OpenCb: FnOnce() -> Option<G>,
+    ReadPrivacy: FnOnce(&G) -> PrivacyFormatFlags,
+    ReadCapture: FnOnce(&G) -> RawClipboardCapture,
+{
+    if pause_flag.load(Ordering::Acquire) {
+        return None;
+    }
+    if suppressor.should_ignore(sequence) {
+        return None;
     }
 
-    // SAFETY: GetClipboardSequenceNumber has no preconditions or pointer arguments.
-    let seq = unsafe { GetClipboardSequenceNumber() };
-    if state.suppressor.should_ignore(seq) {
-        return;
-    }
-
-    let Ok(clipboard) = open_clipboard_with_retry(Some(hwnd)) else {
-        return;
-    };
-
-    // Check privacy markers BEFORE reading any content payload.
-    let privacy = read_privacy_flags(state.formats, &clipboard);
-    if is_privacy_excluded(privacy) {
-        return;
-    }
-
-    // Resolve source app and check excluded_apps BEFORE reading any content payload.
-    let source_app = if let Ok(Some(info)) = state.app_info.source_app(None) {
-        if is_app_excluded(&info.exe_name, &state.excluded_apps.read()) {
-            return;
+    // Resolve source_app (which may read PE version resources from disk) and check excluded_apps
+    // strictly BEFORE acquiring the global Win32 clipboard lock.
+    let source_app = if let Some(info) = resolve_source_app() {
+        if is_app_excluded(&info.exe_name, excluded_apps) {
+            return None;
         }
         info
     } else {
-        let Some(fallback) = unknown_source_app() else {
-            return;
-        };
-        fallback
+        unknown_source_app()?
     };
 
-    let capture = read_raw_capture(state.formats, &clipboard);
-    // Release the system clipboard lock before decoding PNG/DIB payloads.
+    let clipboard = open_clipboard()?;
+
+    // Check privacy markers strictly BEFORE reading any content payload.
+    let privacy = read_privacy(&clipboard);
+    if is_privacy_excluded(privacy) {
+        return None;
+    }
+
+    let capture = read_capture(&clipboard);
+    // Release the global clipboard lock before decoding PNG/DIB payloads.
     drop(clipboard);
+    Some((source_app, capture))
+}
+
+fn handle_clipboard_update(hwnd: HWND, state: &WatcherState) {
+    // SAFETY: GetClipboardSequenceNumber has no preconditions or pointer arguments.
+    let seq = unsafe { GetClipboardSequenceNumber() };
+
+    let excluded_snapshot = state.excluded_apps.read().clone();
+    let Some((source_app, capture)) = capture_clipboard_update_with(
+        &state.pause_flag,
+        &state.suppressor,
+        &excluded_snapshot,
+        seq,
+        || state.app_info.source_app(None).ok().flatten(),
+        || open_clipboard_with_retry(Some(hwnd)).ok(),
+        |clipboard| read_privacy_flags(state.formats, clipboard),
+        |clipboard| read_raw_capture(state.formats, clipboard),
+    ) else {
+        return;
+    };
 
     let png = capture
         .raw_png
@@ -743,15 +720,15 @@ fn read_raw_capture(
 fn read_clipboard_bytes(
     format: u32,
     max_bytes: usize,
-    _clipboard: &ClipboardGuard,
+    clipboard: &ClipboardGuard,
 ) -> Option<Vec<u8>> {
-    // SAFETY: `_clipboard` proves the clipboard is open on this thread.
+    // SAFETY: `clipboard` proves the clipboard is open on this thread.
     let handle = unsafe { GetClipboardData(format) }.ok()?;
     if handle.0.is_null() {
         return None;
     }
-    // SAFETY: `handle` is an HGLOBAL owned by the open clipboard for the duration of `_clipboard`.
-    let lock = unsafe { GlobalLockGuard::lock(HGLOBAL(handle.0)) }.ok()?;
+    // SAFETY: `handle` is an HGLOBAL owned by the open clipboard guarded by `clipboard`.
+    let lock = unsafe { GlobalLockGuard::lock(HGLOBAL(handle.0), clipboard) }.ok()?;
     let slice = lock.as_bytes();
     if slice.is_empty() || slice.len() > max_bytes {
         return None;
@@ -759,14 +736,14 @@ fn read_clipboard_bytes(
     Some(slice.to_vec())
 }
 
-fn read_unicode_text(_clipboard: &ClipboardGuard) -> Option<String> {
-    // SAFETY: `_clipboard` proves the clipboard is open on this thread.
+fn read_unicode_text(clipboard: &ClipboardGuard) -> Option<String> {
+    // SAFETY: `clipboard` proves the clipboard is open on this thread.
     let handle = unsafe { GetClipboardData(CF_UNICODETEXT) }.ok()?;
     if handle.0.is_null() {
         return None;
     }
-    // SAFETY: `handle` is a live clipboard HGLOBAL for the duration of `_clipboard`.
-    let lock = unsafe { GlobalLockGuard::lock(HGLOBAL(handle.0)) }.ok()?;
+    // SAFETY: `handle` is a live clipboard HGLOBAL guarded by `clipboard`.
+    let lock = unsafe { GlobalLockGuard::lock(HGLOBAL(handle.0), clipboard) }.ok()?;
     let bytes = lock.as_bytes();
     if bytes.is_empty() || bytes.len() > MAX_TEXT_BYTES {
         return None;
@@ -1101,22 +1078,13 @@ mod tests {
     fn test_self_write_suppressor_ignores_own_sequence_once() {
         let suppressor = SelfWriteSuppressor::new();
         suppressor.suppress_next(42);
+        // Non-matching external sequences are never swallowed and do not consume our pending slot.
+        assert!(!suppressor.should_ignore(41));
+        assert!(!suppressor.should_ignore(43));
+        // Exact sequence is ignored once, then cleared.
         assert!(suppressor.should_ignore(42));
         assert!(!suppressor.should_ignore(42));
         assert!(!suppressor.should_ignore(43));
-
-        // Verify the begin_write/finish window when WM_CLIPBOARDUPDATE arrives before finish().
-        let guard = suppressor.begin_write();
-        assert!(suppressor.should_ignore(100));
-        assert!(!suppressor.should_ignore(100));
-        guard.finish(100);
-        assert!(!suppressor.should_ignore(100));
-
-        // Verify the begin_write/finish window when WM_CLIPBOARDUPDATE arrives after finish().
-        let guard = suppressor.begin_write();
-        guard.finish(200);
-        assert!(suppressor.should_ignore(200));
-        assert!(!suppressor.should_ignore(200));
     }
 
     #[test]
@@ -1281,5 +1249,89 @@ mod tests {
         watcher.set_excluded_apps(vec![ExeName::parse("1Password.exe").expect("valid exe")]);
         assert!(watcher.events().try_recv().is_err());
         drop(watcher);
+    }
+
+    #[test]
+    fn test_excluded_app_short_circuits_before_opening_clipboard() {
+        let pause = AtomicBool::new(false);
+        let suppressor = SelfWriteSuppressor::new();
+        let excluded = vec![ExeName::parse("1Password.exe").expect("valid exe")];
+        let mut open_calls = 0usize;
+        let result = capture_clipboard_update_with(
+            &pause,
+            &suppressor,
+            &excluded,
+            77,
+            || {
+                Some(SourceAppInfo {
+                    exe_name: ExeName::parse("1password.exe").expect("valid exe"),
+                    display_name: "1Password".to_owned(),
+                    exe_path: None,
+                    icon_key: None,
+                })
+            },
+            || {
+                open_calls += 1;
+                Some(())
+            },
+            |()| unreachable!("privacy flags must not run for excluded app"),
+            |()| unreachable!("payload capture must not run for excluded app"),
+        );
+        assert!(result.is_none());
+        assert_eq!(
+            open_calls, 0,
+            "OpenClipboard must not be called for excluded apps"
+        );
+
+        // Also verify strict step ordering for non-excluded apps:
+        // source_app -> open_clipboard -> privacy_flags -> read_capture.
+        let order = std::cell::RefCell::new(Vec::new());
+        let captured = capture_clipboard_update_with(
+            &pause,
+            &suppressor,
+            &excluded,
+            78,
+            || {
+                order.borrow_mut().push("source_app");
+                Some(SourceAppInfo {
+                    exe_name: ExeName::parse("notepad.exe").expect("valid exe"),
+                    display_name: "Notepad".to_owned(),
+                    exe_path: None,
+                    icon_key: None,
+                })
+            },
+            || {
+                order.borrow_mut().push("open_clipboard");
+                Some(())
+            },
+            |()| {
+                order.borrow_mut().push("privacy_flags");
+                PrivacyFormatFlags::default()
+            },
+            |()| {
+                order.borrow_mut().push("read_capture");
+                RawClipboardCapture {
+                    has_hdrop: false,
+                    has_png: false,
+                    has_dib: false,
+                    has_unicode_text: true,
+                    has_office_or_rich_text_formats: false,
+                    hdrop_paths: Vec::new(),
+                    raw_png: None,
+                    raw_dib: None,
+                    unicode_text: Some("hello".to_owned()),
+                }
+            },
+        );
+        assert!(captured.is_some());
+        assert_eq!(
+            order.into_inner(),
+            vec![
+                "source_app",
+                "open_clipboard",
+                "privacy_flags",
+                "read_capture"
+            ]
+        );
     }
 }

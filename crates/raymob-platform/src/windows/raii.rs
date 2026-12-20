@@ -207,22 +207,22 @@ impl Drop for ClipboardListenerGuard {
     }
 }
 
-/// RAII lock guard for reading a borrowed `HGLOBAL` while an owning resource (such as an open
-/// clipboard session) remains alive.
+/// RAII lock guard for reading a borrowed `HGLOBAL` while the open [`ClipboardGuard`] session
+/// remains alive.
 pub(super) struct GlobalLockGuard<'a> {
     handle: HGLOBAL,
     ptr: *mut c_void,
     size: usize,
-    _owner: PhantomData<&'a ()>,
+    _owner: PhantomData<&'a ClipboardGuard>,
     _not_send_sync: PhantomData<*mut ()>,
 }
 
-impl GlobalLockGuard<'_> {
+impl<'a> GlobalLockGuard<'a> {
     /// # Safety
-    /// `handle` must be a valid `HGLOBAL` that remains alive for `'a` (for example, returned by
-    /// `GetClipboardData` while `ClipboardGuard` is held).
-    pub(super) unsafe fn lock(handle: HGLOBAL) -> Result<Self> {
-        // SAFETY: Caller guarantees `handle` is a live HGLOBAL for `'a`.
+    /// `handle` must be a valid `HGLOBAL` returned from the open clipboard session guarded by
+    /// `_clipboard`.
+    pub(super) unsafe fn lock(handle: HGLOBAL, _clipboard: &'a ClipboardGuard) -> Result<Self> {
+        // SAFETY: Caller guarantees `handle` is a live HGLOBAL tied to `_clipboard`.
         let size = unsafe { GlobalSize(handle) };
         // SAFETY: Caller guarantees `handle` is a live HGLOBAL; Drop unlocks it once.
         let ptr = unsafe { GlobalLock(handle) };
@@ -546,5 +546,21 @@ mod tests {
         assert_eq!(empty.as_slice(), &[] as &[u8]);
         drop(empty);
         Ok(())
+    }
+
+    #[test]
+    fn test_global_lock_guard_binds_lifetime_to_clipboard_guard() {
+        fn assert_bound(
+            handle: HGLOBAL,
+            clipboard: &ClipboardGuard,
+        ) -> windows::core::Result<GlobalLockGuard<'_>> {
+            // SAFETY: Compile-time lifetime check only; this helper is not invoked at runtime.
+            unsafe { GlobalLockGuard::lock(handle, clipboard) }
+        }
+
+        let check: fn(HGLOBAL, &ClipboardGuard) -> windows::core::Result<GlobalLockGuard<'_>> =
+            assert_bound;
+        let _ = check;
+        assert!(std::mem::needs_drop::<GlobalLockGuard<'_>>());
     }
 }

@@ -207,6 +207,33 @@ enum PreparedPayload {
     Image { png: Vec<u8>, dib: Vec<u8> },
 }
 
+fn execute_clipboard_write_with<G, OpenCb, EmptyCb, WriteCb, SeqFn>(
+    suppressor: &SelfWriteSuppressor,
+    open_clipboard: OpenCb,
+    empty_clipboard: EmptyCb,
+    write_payload: WriteCb,
+    get_sequence: SeqFn,
+) -> Result<(), PlatformError>
+where
+    OpenCb: FnOnce() -> Result<G, PlatformError>,
+    EmptyCb: FnOnce(&G) -> Result<(), PlatformError>,
+    WriteCb: FnOnce(&G) -> Result<(), PlatformError>,
+    SeqFn: FnOnce() -> u32,
+{
+    let clipboard = open_clipboard()?;
+    empty_clipboard(&clipboard)?;
+    let write_result = write_payload(&clipboard);
+    // Once `empty_clipboard` succeeds, Windows has mutated the clipboard and will post
+    // WM_CLIPBOARDUPDATE when `clipboard` drops (CloseClipboard) — even if a subsequent
+    // SetClipboardData call failed partway through. Record and arm the exact sequence number
+    // while `clipboard` is STILL locked so no external update is ever swallowed and no
+    // self-capture can slip through.
+    let sequence = get_sequence();
+    suppressor.suppress_next(sequence);
+    drop(clipboard);
+    write_result
+}
+
 pub(crate) fn execute_paste_to<IsValid, IsElevated, Focus, WaitMods, SendPaste>(
     target: Option<WindowTarget>,
     is_window_valid: IsValid,
@@ -277,30 +304,33 @@ impl PasteEngine for WinPasteEngine {
             }
         };
 
-        let write_guard = self.suppressor.begin_write();
-        let clipboard = open_clipboard_with_retry(None)?;
-        // SAFETY: `clipboard` proves the clipboard is open on this thread.
-        unsafe { EmptyClipboard() }?;
-
-        match prepared {
-            PreparedPayload::Single(format, bytes) => {
-                OwnedGlobalMem::from_bytes(&bytes)?.set_clipboard_data(format, &clipboard)?;
-            }
-            PreparedPayload::Image { png, dib } => {
-                let png_format = register_clipboard_format("PNG");
-                if png_format != 0 {
-                    OwnedGlobalMem::from_bytes(&png)?.set_clipboard_data(png_format, &clipboard)?;
+        execute_clipboard_write_with(
+            &self.suppressor,
+            || open_clipboard_with_retry(None),
+            |_clipboard| {
+                // SAFETY: `_clipboard` proves the clipboard is open on this thread.
+                unsafe { EmptyClipboard() }.map_err(PlatformError::from)
+            },
+            |clipboard| match prepared {
+                PreparedPayload::Single(format, bytes) => OwnedGlobalMem::from_bytes(&bytes)?
+                    .set_clipboard_data(format, clipboard)
+                    .map_err(PlatformError::from),
+                PreparedPayload::Image { png, dib } => {
+                    let png_format = register_clipboard_format("PNG");
+                    if png_format != 0 {
+                        OwnedGlobalMem::from_bytes(&png)?
+                            .set_clipboard_data(png_format, clipboard)?;
+                    }
+                    OwnedGlobalMem::from_bytes(&dib)?
+                        .set_clipboard_data(CF_DIB, clipboard)
+                        .map_err(PlatformError::from)
                 }
-                OwnedGlobalMem::from_bytes(&dib)?.set_clipboard_data(CF_DIB, &clipboard)?;
-            }
-        }
-
-        // Read the exact clipboard sequence number while we still own the clipboard lock.
-        // SAFETY: GetClipboardSequenceNumber has no preconditions or pointer arguments.
-        let sequence = unsafe { GetClipboardSequenceNumber() };
-        drop(clipboard);
-        write_guard.finish(sequence);
-        Ok(())
+            },
+            || {
+                // SAFETY: GetClipboardSequenceNumber has no preconditions or pointer arguments.
+                unsafe { GetClipboardSequenceNumber() }
+            },
+        )
     }
 
     fn paste_to(&self, target: Option<&Self::Target>) -> Result<PasteOutcome, Self::Error> {
@@ -533,5 +563,71 @@ mod tests {
         let dib = rgba_to_dib(&src).expect("encode DIB");
         let decoded = dib_to_rgba(&dib).expect("decode DIB");
         assert_eq!(decoded, src);
+    }
+
+    #[test]
+    fn test_write_clipboard_does_not_swallow_external_updates_during_contention_or_after_write() {
+        struct CloseWitness<'a> {
+            suppressor: &'a SelfWriteSuppressor,
+            armed_before_close: &'a mut bool,
+        }
+        impl Drop for CloseWitness<'_> {
+            fn drop(&mut self) {
+                // Simulates WM_CLIPBOARDUPDATE firing immediately inside CloseClipboard:
+                // suppression for 501 must ALREADY be armed before drop runs, and external 502
+                // must NOT be swallowed.
+                assert!(!self.suppressor.should_ignore(502));
+                *self.armed_before_close = self.suppressor.should_ignore(501);
+            }
+        }
+
+        let suppressor = SelfWriteSuppressor::new();
+        let mut observed_external_during_open = false;
+        let mut armed_before_close = false;
+
+        let res = execute_clipboard_write_with(
+            &suppressor,
+            || {
+                // External clipboard update arrives while OpenClipboard is retrying/contending.
+                observed_external_during_open = !suppressor.should_ignore(500);
+                Ok(CloseWitness {
+                    suppressor: &suppressor,
+                    armed_before_close: &mut armed_before_close,
+                })
+            },
+            |_| Ok(()),
+            |_| Ok(()),
+            || 501,
+        );
+        assert!(res.is_ok());
+        assert!(
+            observed_external_during_open,
+            "external clipboard updates during OpenClipboard retry must NOT be swallowed"
+        );
+        assert!(
+            armed_before_close,
+            "suppression must be armed before CloseClipboard drops the clipboard lock"
+        );
+        // Already consumed once during CloseClipboard; must not suppress again or external 502.
+        assert!(!suppressor.should_ignore(501));
+        assert!(!suppressor.should_ignore(502));
+    }
+
+    #[test]
+    fn test_partial_write_after_empty_clipboard_still_suppresses_mutated_sequence_once() {
+        let suppressor = SelfWriteSuppressor::new();
+        let res = execute_clipboard_write_with(
+            &suppressor,
+            || Ok(()),
+            |()| Ok(()), // EmptyClipboard succeeded and mutated clipboard!
+            |()| Err(PlatformError::InvalidImageData), // Subsequent SetClipboardData failed!
+            || 777,
+        );
+        assert!(matches!(res, Err(PlatformError::InvalidImageData)));
+        // Even though SetClipboardData failed, EmptyClipboard mutated the clipboard and
+        // CloseClipboard fires WM_CLIPBOARDUPDATE for sequence 777 -> must be suppressed once.
+        assert!(suppressor.should_ignore(777));
+        assert!(!suppressor.should_ignore(777));
+        assert!(!suppressor.should_ignore(778));
     }
 }
