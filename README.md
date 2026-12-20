@@ -4,11 +4,11 @@
 
 # SnapMOB
 
-**Ứng dụng quản lý lịch sử clipboard cục bộ cho Windows 10 / 11 (x64).**
+**Ứng dụng quản lý lịch sử clipboard cục bộ cho Windows.**
 
 [![CI](https://github.com/dexter826/snapmob/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/dexter826/snapmob/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg?style=flat-square)](LICENSE)
-[![Platform: Windows 10 / 11 x64](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6.svg?style=flat-square)](Cargo.toml)
+[![Platform: Windows](https://img.shields.io/badge/Platform-Windows-0078D6.svg?style=flat-square)](Cargo.toml)
 
 </div>
 
