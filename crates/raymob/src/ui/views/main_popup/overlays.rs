@@ -12,6 +12,7 @@ use crate::{
             ActionDescriptor, ActionKind, build_context_actions, build_empty_context_actions,
             filter_actions,
         },
+        app_menu::AppMenuAction,
         confirm_dialog::{ConfirmAction, ConfirmDialogKind, ConfirmDialogState},
         type_filter_popover::TypeFilterPopoverState,
     },
@@ -22,6 +23,7 @@ use crate::{
 pub enum ActiveOverlay {
     #[default]
     None,
+    AppMenu,
     TypeFilter,
     ActionPanel,
     ConfirmDeletePinned(ClipId),
@@ -66,7 +68,8 @@ pub const fn resolve_overlay_dismiss(
         ActiveOverlay::ConfirmDeleteAll if confirm_return_to_settings => {
             (ActiveOverlay::Settings, EscapeOutcome::CloseOverlay)
         }
-        ActiveOverlay::TypeFilter
+        ActiveOverlay::AppMenu
+        | ActiveOverlay::TypeFilter
         | ActiveOverlay::ActionPanel
         | ActiveOverlay::ConfirmDeletePinned(_)
         | ActiveOverlay::ConfirmDeleteAll
@@ -132,6 +135,45 @@ impl MainPopupView {
             window.focus(&self.search_input.focus_handle(cx));
         }
         cx.notify();
+    }
+
+    pub(super) fn toggle_app_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(
+            self.overlay.active,
+            ActiveOverlay::ConfirmDeletePinned(_) | ActiveOverlay::ConfirmDeleteAll
+        ) {
+            return;
+        }
+        if self.overlay.active == ActiveOverlay::AppMenu {
+            self.close_overlay(window, cx);
+        } else {
+            self.overlay.app_menu.reset();
+            self.clear_transient_overlay_state();
+            self.set_overlay(ActiveOverlay::AppMenu);
+            window.focus(&self.focus_handle);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn execute_app_menu_action(
+        &mut self,
+        action: AppMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            AppMenuAction::TogglePause => {
+                self.close_overlay(window, cx);
+                (self.send_command)(UiCommand::TogglePause);
+            }
+            AppMenuAction::OpenSettings => {
+                self.open_settings(window, cx);
+            }
+            AppMenuAction::Quit => {
+                self.close_overlay(window, cx);
+                window.dispatch_action(Box::new(crate::tray::QuitApp), cx);
+            }
+        }
     }
 
     pub(super) fn toggle_type_filter_overlay(

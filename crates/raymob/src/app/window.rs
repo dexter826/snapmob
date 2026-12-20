@@ -207,6 +207,7 @@ pub(super) fn show_popup_inner(
 fn apply_appearance_to_window(
     appearance: AppearanceConfig,
     is_dark: bool,
+    mono_font: &'static str,
     controller: Rc<WinWindowController>,
     popup_window: WindowHandle<Root>,
     popup_view: Entity<MainPopupView>,
@@ -217,7 +218,8 @@ fn apply_appearance_to_window(
             .apply_theme_and_backdrop(appearance)
             .unwrap_or_else(|_| controller.backdrop_active());
         let _ = cx.update(|cx| {
-            let palette = ThemePalette::resolve(appearance.theme, is_dark);
+            let palette =
+                ThemePalette::resolve(appearance.theme, is_dark).with_mono_font(mono_font);
             palette.apply_to_gpui_theme(backdrop_active, cx);
             let _ = popup_window.update(cx, |_, window, cx| {
                 popup_view.update(cx, |view, cx| {
@@ -231,11 +233,12 @@ fn apply_appearance_to_window(
 }
 
 pub(super) fn apply_appearance_change(appearance: AppearanceConfig, cx: &mut App) {
-    let (is_dark, controller, popup_window, popup_view) = {
+    let (is_dark, mono_font, controller, popup_window, popup_view) = {
         let state = cx.global_mut::<DesktopState>();
         state.appearance = appearance;
         (
             state.system_is_dark,
+            state.mono_font,
             Rc::clone(&state.window_controller),
             state.popup_window,
             state.popup_view.clone(),
@@ -244,6 +247,7 @@ pub(super) fn apply_appearance_change(appearance: AppearanceConfig, cx: &mut App
     apply_appearance_to_window(
         appearance,
         is_dark,
+        mono_font,
         controller,
         popup_window,
         popup_view,
@@ -252,11 +256,12 @@ pub(super) fn apply_appearance_change(appearance: AppearanceConfig, cx: &mut App
 }
 
 pub(super) fn apply_system_theme_change(is_dark: bool, cx: &mut App) {
-    let (appearance, controller, popup_window, popup_view) = {
+    let (appearance, mono_font, controller, popup_window, popup_view) = {
         let state = cx.global_mut::<DesktopState>();
         state.system_is_dark = is_dark;
         (
             state.appearance,
+            state.mono_font,
             Rc::clone(&state.window_controller),
             state.popup_window,
             state.popup_view.clone(),
@@ -270,6 +275,7 @@ pub(super) fn apply_system_theme_change(is_dark: bool, cx: &mut App) {
     apply_appearance_to_window(
         appearance,
         is_dark,
+        mono_font,
         controller,
         popup_window,
         popup_view,

@@ -39,11 +39,11 @@ use crate::{
     ui::{
         assets::load_brand_icon_render_image,
         components::{
-            action_panel::ActionPanelState, clip_list::ClipListState,
+            action_panel::ActionPanelState, app_menu::AppMenuState, clip_list::ClipListState,
             confirm_dialog::ConfirmDialogState, preview_pane::ImagePreviewState,
             type_filter_popover::TypeFilterPopoverState,
         },
-        theme::ThemePalette,
+        theme::{ThemePalette, detect_mono_font},
         views::settings::SettingsPanelState,
     },
 };
@@ -64,6 +64,7 @@ pub struct MainPopupInit {
 #[derive(Default)]
 pub(super) struct OverlayState {
     pub(super) active: ActiveOverlay,
+    pub(super) app_menu: AppMenuState,
     pub(super) type_filter: TypeFilterPopoverState,
     pub(super) action_panel: ActionPanelState,
     pub(super) confirm_dialog: Option<ConfirmDialogState>,
@@ -110,22 +111,30 @@ pub(super) struct AppearanceState {
     pub(super) config: AppearanceConfig,
     pub(super) system_is_dark: bool,
     pub(super) backdrop_active: bool,
+    pub(super) mono_font: &'static str,
     pub(super) palette: ThemePalette,
 }
 
 impl AppearanceState {
-    fn new(config: AppearanceConfig, system_is_dark: bool, backdrop_active: bool) -> Self {
+    fn new(
+        config: AppearanceConfig,
+        system_is_dark: bool,
+        backdrop_active: bool,
+        mono_font: &'static str,
+    ) -> Self {
         Self {
             config,
             system_is_dark,
             backdrop_active,
-            palette: ThemePalette::resolve(config.theme, system_is_dark),
+            mono_font,
+            palette: ThemePalette::resolve(config.theme, system_is_dark).with_mono_font(mono_font),
         }
     }
 
     pub(super) fn update_config(&mut self, config: AppearanceConfig) {
         self.config = config;
-        self.palette = ThemePalette::resolve(config.theme, self.system_is_dark);
+        self.palette =
+            ThemePalette::resolve(config.theme, self.system_is_dark).with_mono_font(self.mono_font);
     }
 
     pub(super) fn set_all(
@@ -137,13 +146,16 @@ impl AppearanceState {
         self.config = config;
         self.system_is_dark = system_is_dark;
         self.backdrop_active = backdrop_active;
-        self.palette = ThemePalette::resolve(config.theme, system_is_dark);
+        self.palette =
+            ThemePalette::resolve(config.theme, system_is_dark).with_mono_font(self.mono_font);
     }
 }
 
 pub struct MainPopupView {
     pub(super) focus_handle: FocusHandle,
     pub(super) search_input: Entity<InputState>,
+    pub(super) preview_input: Entity<InputState>,
+    pub(super) last_preview_input_text: String,
     pub(super) action_filter_input: Entity<InputState>,
     pub(super) action_filter_query: String,
     pub(super) list_state: ClipListState,
@@ -176,6 +188,8 @@ impl MainPopupView {
         let focus_handle = cx.focus_handle();
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search clipboard history..."));
+        let preview_input =
+            cx.new(|cx| InputState::new(window, cx).multi_line(true).soft_wrap(true));
         let action_filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search actions..."));
         let settings_state = SettingsPanelState::new(&init.config, window, cx);
@@ -189,15 +203,19 @@ impl MainPopupView {
             cx,
         );
 
+        let mono_font = detect_mono_font(cx);
         let appearance = AppearanceState::new(
             init.config.appearance,
             init.system_is_dark,
             init.backdrop_active,
+            mono_font,
         );
 
         Self {
             focus_handle,
             search_input,
+            preview_input,
+            last_preview_input_text: String::new(),
             action_filter_input,
             action_filter_query: String::new(),
             list_state: ClipListState::default(),
@@ -358,6 +376,7 @@ impl MainPopupView {
 
         self.search_input
             .update(cx, |state, cx| state.set_value("", window, cx));
+        self.sync_preview_input(Some(window), cx);
         window.focus(&self.search_input.focus_handle(cx));
         self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.request_missing_list_media();

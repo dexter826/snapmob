@@ -28,10 +28,13 @@ pub enum UiIcon {
     Folder,
     Trash,
     Settings,
+    Pause,
+    Play,
+    Power,
 }
 
 impl UiIcon {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 20] = [
         Self::AllTypes,
         Self::Text,
         Self::Image,
@@ -49,6 +52,9 @@ impl UiIcon {
         Self::Folder,
         Self::Trash,
         Self::Settings,
+        Self::Pause,
+        Self::Play,
+        Self::Power,
     ];
 
     #[must_use]
@@ -71,6 +77,9 @@ impl UiIcon {
             Self::Folder => "icons/ui/folder.svg",
             Self::Trash => "icons/ui/trash.svg",
             Self::Settings => "icons/ui/settings.svg",
+            Self::Pause => "icons/ui/pause.svg",
+            Self::Play => "icons/ui/play.svg",
+            Self::Power => "icons/ui/power.svg",
         }
     }
 
@@ -94,6 +103,9 @@ impl UiIcon {
             Self::Folder => include_bytes!("../../../../assets/icons/ui/folder.svg"),
             Self::Trash => include_bytes!("../../../../assets/icons/ui/trash.svg"),
             Self::Settings => include_bytes!("../../../../assets/icons/ui/settings.svg"),
+            Self::Pause => include_bytes!("../../../../assets/icons/ui/pause.svg"),
+            Self::Play => include_bytes!("../../../../assets/icons/ui/play.svg"),
+            Self::Power => include_bytes!("../../../../assets/icons/ui/power.svg"),
         }
     }
 }
@@ -207,7 +219,7 @@ mod tests {
                 .is_none()
         );
         assert_eq!(assets.list("icons/types").expect("list types").len(), 6);
-        assert_eq!(assets.list("icons/ui").expect("list ui").len(), 11);
+        assert_eq!(assets.list("icons/ui").expect("list ui").len(), 14);
         assert_eq!(assets.list("").expect("list all").len(), UiIcon::ALL.len());
     }
 

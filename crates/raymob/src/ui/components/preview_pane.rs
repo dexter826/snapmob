@@ -1,15 +1,18 @@
-use std::sync::Arc;
+use std::{rc::Rc, sync::Arc};
 
 use gpui::{
-    FontWeight, IntoElement, ObjectFit, ParentElement, RenderImage, Styled, StyledImage, div, img,
-    prelude::*, px, rgba,
+    AnyElement, App, Div, Entity, FontWeight, Hsla, IntoElement, ObjectFit, ParentElement, Pixels,
+    RenderImage, Styled, StyledImage, Window, div, img, prelude::*, px, rgba,
 };
+use gpui_component::input::{Input, InputState};
 use raymob_core::domain::{ClipItem, ClipPayload};
 
 use crate::{coordinator::LinkPreviewRender, ui::theme::ThemePalette};
 
-const MAX_TEXT_PREVIEW_BYTES: usize = 32 * 1024;
+pub const MAX_TEXT_PREVIEW_BYTES: usize = 32 * 1024;
 const MAX_VISIBLE_FILE_ROWS: usize = 200;
+
+pub type CopyTextCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ColorFormats {
@@ -22,21 +25,20 @@ impl ColorFormats {
     #[must_use]
     pub fn from_rgba(rgba: [u8; 4]) -> Self {
         let [r, g, b, a] = rgba;
-        let rf = f64::from(r) / 255.0;
-        let gf = f64::from(g) / 255.0;
-        let bf = f64::from(b) / 255.0;
-
+        let (rf, gf, bf) = (
+            f64::from(r) / 255.0,
+            f64::from(g) / 255.0,
+            f64::from(b) / 255.0,
+        );
         let max = rf.max(gf).max(bf);
         let min = rf.min(gf).min(bf);
         let delta = max - min;
         let lightness = f64::midpoint(max, min);
-
         let saturation = if delta == 0.0 {
             0.0
         } else {
             delta / (1.0 - 2.0f64.mul_add(lightness, -1.0).abs())
         };
-
         let hue = if delta == 0.0 {
             0.0
         } else if (max - rf).abs() < f64::EPSILON {
@@ -48,11 +50,11 @@ impl ColorFormats {
         };
 
         #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-        let h_deg = (hue.round() as u32) % 360;
-        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-        let s_pct = (saturation * 100.0).round().clamp(0.0, 100.0) as u32;
-        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-        let l_pct = (lightness * 100.0).round().clamp(0.0, 100.0) as u32;
+        let (h_deg, s_pct, l_pct) = (
+            (hue.round() as u32) % 360,
+            (saturation * 100.0).round().clamp(0.0, 100.0) as u32,
+            (lightness * 100.0).round().clamp(0.0, 100.0) as u32,
+        );
 
         if a == 255 {
             Self {
@@ -83,8 +85,10 @@ pub fn render_preview_pane(
     item: Option<&ClipItem>,
     image_preview: &ImagePreviewState,
     link_preview: Option<&LinkPreviewRender>,
+    preview_input: &Entity<InputState>,
+    on_copy_text: &CopyTextCallback,
     palette: &ThemePalette,
-) -> impl IntoElement {
+) -> AnyElement {
     let Some(item) = item else {
         return div()
             .id("preview-pane-empty")
@@ -99,19 +103,28 @@ pub fn render_preview_pane(
                     .text_sm()
                     .text_color(palette.text_muted)
                     .child("Select a clipboard item to preview"),
-            );
+            )
+            .into_any_element();
     };
 
     let body = match &item.payload {
-        ClipPayload::Text { text, .. } => render_text_preview(text, palette).into_any_element(),
+        ClipPayload::Text { text, .. } => {
+            return render_text_preview(
+                text.len() > MAX_TEXT_PREVIEW_BYTES,
+                preview_input,
+                palette,
+            )
+            .into_any_element();
+        }
         ClipPayload::Link { url } => {
-            render_link_preview(url.as_str(), link_preview, palette).into_any_element()
+            render_link_preview(url.as_str(), link_preview, preview_input, palette)
+                .into_any_element()
         }
         ClipPayload::Email { address } => {
-            render_email_preview(address.as_str(), palette).into_any_element()
+            render_email_preview(address.as_str(), preview_input, palette).into_any_element()
         }
         ClipPayload::Color { raw, rgba } => {
-            render_color_preview(raw, *rgba, palette).into_any_element()
+            render_color_preview(raw, *rgba, on_copy_text, palette).into_any_element()
         }
         ClipPayload::Image { width, height, .. } => {
             render_image_preview(*width, *height, image_preview, palette).into_any_element()
@@ -127,26 +140,85 @@ pub fn render_preview_pane(
         .overflow_y_scroll()
         .p_4()
         .child(body)
+        .into_any_element()
 }
 
-fn render_text_preview(text: &str, palette: &ThemePalette) -> impl IntoElement {
-    let (display, truncated) = truncate_utf8_preview(text, MAX_TEXT_PREVIEW_BYTES);
+fn elevated_card(palette: &ThemePalette) -> Div {
     div()
+        .w_full()
+        .rounded(px(8.0))
+        .bg(palette.surface_elevated)
+        .border_1()
+        .border_color(palette.border)
+}
+
+fn media_frame(palette: &ThemePalette) -> Div {
+    elevated_card(palette)
+        .p_2()
+        .flex()
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+}
+
+fn truncated_line(size_px: f32, color: Hsla, text: String) -> Div {
+    div()
+        .text_size(px(size_px))
+        .text_color(color)
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis()
+        .child(text)
+}
+
+fn selectable_preview_input(preview_input: &Entity<InputState>, palette: &ThemePalette) -> Input {
+    Input::new(preview_input)
+        .appearance(false)
+        .bordered(false)
+        .disabled(true)
+        .w_full()
+        .p_0()
+        .font_family(palette.mono_font)
+}
+
+fn selectable_input_height(
+    text_len: usize,
+    chars_per_line: usize,
+    max_lines: u16,
+    line_px: f32,
+) -> Pixels {
+    let lines = u16::try_from(text_len.max(1).div_ceil(chars_per_line))
+        .unwrap_or(max_lines)
+        .clamp(1, max_lines);
+    px(f32::from(lines) * line_px + 4.0)
+}
+
+fn render_text_preview(
+    truncated: bool,
+    preview_input: &Entity<InputState>,
+    palette: &ThemePalette,
+) -> impl IntoElement {
+    div()
+        .id("preview-pane-text")
+        .flex_1()
+        .min_h_0()
         .w_full()
         .flex()
         .flex_col()
+        .p_4()
         .gap_2()
         .child(
-            div()
-                .w_full()
-                .text_size(px(13.0))
-                .line_height(px(20.0))
-                .text_color(palette.text_primary)
-                .child(display.to_owned()),
+            div().flex_1().min_h_0().w_full().child(
+                selectable_preview_input(preview_input, palette)
+                    .h_full()
+                    .text_size(px(12.5))
+                    .text_color(palette.text_primary),
+            ),
         )
         .when(truncated, |el| {
             el.child(
                 div()
+                    .flex_shrink_0()
                     .text_xs()
                     .text_color(palette.text_muted)
                     .child("Preview truncated — full text will be pasted"),
@@ -157,121 +229,106 @@ fn render_text_preview(text: &str, palette: &ThemePalette) -> impl IntoElement {
 fn render_link_preview(
     url: &str,
     link_preview: Option<&LinkPreviewRender>,
+    preview_input: &Entity<InputState>,
     palette: &ThemePalette,
 ) -> impl IntoElement {
     if let Some(og) = link_preview.and_then(|lp| lp.og_image.as_ref()) {
-        return div()
-            .w_full()
-            .min_h(px(230.0))
-            .rounded(px(8.0))
-            .bg(palette.surface_elevated)
-            .border_1()
-            .border_color(palette.border)
-            .p_2()
-            .flex()
-            .items_center()
-            .justify_center()
-            .overflow_hidden()
-            .child(
-                img(Arc::clone(og))
-                    .max_w_full()
-                    .max_h(px(214.0))
-                    .rounded(px(6.0))
-                    .object_fit(ObjectFit::Contain),
-            );
+        return media_frame(palette).min_h(px(230.0)).child(
+            img(Arc::clone(og))
+                .max_w_full()
+                .max_h(px(214.0))
+                .rounded(px(6.0))
+                .object_fit(ObjectFit::Contain),
+        );
     }
 
-    if let Some(title) = link_preview.and_then(|lp| lp.title.as_deref()) {
-        return div()
-            .w_full()
-            .px_3()
-            .py(px(10.0))
-            .rounded(px(8.0))
-            .bg(palette.surface_elevated)
-            .border_1()
-            .border_color(palette.border)
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(
+    let title = link_preview.and_then(|lp| lp.title.as_deref());
+    let (font_px, line_px, max_lines, weight) = if title.is_some() {
+        (12.0, 18.0, 6, FontWeight::NORMAL)
+    } else {
+        (12.5, 19.0, 8, FontWeight::MEDIUM)
+    };
+
+    elevated_card(palette)
+        .px_3()
+        .py(px(10.0))
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .when_some(title, |el, heading| {
+            el.child(
                 div()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette.text_primary)
-                    .child(title.to_owned()),
+                    .child(heading.to_owned()),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .line_height(px(16.0))
-                    .text_color(palette.badge_link)
-                    .child(url.to_owned()),
-            );
-    }
-
-    div()
-        .w_full()
-        .px_3()
-        .py(px(10.0))
-        .rounded(px(8.0))
-        .bg(palette.surface_elevated)
-        .border_1()
-        .border_color(palette.border)
+        })
         .child(
-            div()
-                .text_size(px(13.5))
-                .line_height(px(20.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette.badge_link)
-                .child(url.to_owned()),
+            selectable_preview_input(preview_input, palette)
+                .h(selectable_input_height(url.len(), 42, max_lines, line_px))
+                .text_size(px(font_px))
+                .line_height(px(line_px))
+                .font_weight(weight)
+                .text_color(palette.badge_link),
         )
 }
 
-fn render_email_preview(address: &str, palette: &ThemePalette) -> impl IntoElement {
-    div().w_full().flex().flex_col().gap_3().child(
-        div()
-            .px_3()
-            .py(px(12.0))
-            .rounded(px(8.0))
-            .bg(palette.surface_elevated)
-            .border_1()
-            .border_color(palette.border)
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .w(px(26.0))
-                    .h(px(26.0))
-                    .rounded(px(6.0))
-                    .bg(palette.badge_email.opacity(0.18))
-                    .flex()
-                    .items_center()
-                    .justify_center()
+fn render_email_preview(
+    address: &str,
+    preview_input: &Entity<InputState>,
+    palette: &ThemePalette,
+) -> impl IntoElement {
+    elevated_card(palette)
+        .px_3()
+        .py(px(12.0))
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .w(px(26.0))
+                .h(px(26.0))
+                .flex_shrink_0()
+                .rounded(px(6.0))
+                .bg(palette.badge_email.opacity(0.18))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(palette.badge_email)
+                .child("@"),
+        )
+        .child(
+            div().flex_1().min_w_0().child(
+                selectable_preview_input(preview_input, palette)
+                    .h(selectable_input_height(address.len(), 36, 3, 20.0))
                     .text_size(px(13.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(palette.badge_email)
-                    .child("@"),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(14.0))
+                    .line_height(px(20.0))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette.text_primary)
-                    .child(address.to_owned()),
+                    .text_color(palette.text_primary),
             ),
-    )
+        )
 }
 
 fn render_color_preview(
     raw: &str,
     rgba_bytes: [u8; 4],
+    on_copy_text: &CopyTextCallback,
     palette: &ThemePalette,
 ) -> impl IntoElement {
     let formats = ColorFormats::from_rgba(rgba_bytes);
-    let swatch_color = rgba(u32::from_be_bytes(rgba_bytes));
+    let rows = [
+        ("color-row-hex", "HEX", formats.hex),
+        ("color-row-rgb", "RGB", formats.rgb),
+        ("color-row-hsl", "HSL", formats.hsl),
+        ("color-row-raw", "Raw", raw.trim().to_owned()),
+    ];
+    let mut table = elevated_card(palette).p_2().flex().flex_col().gap(px(2.0));
+    for (id, label, value) in rows {
+        table = table.child(color_value_row(id, label, value, on_copy_text, palette));
+    }
 
     div()
         .w_full()
@@ -283,35 +340,33 @@ fn render_color_preview(
                 .w_full()
                 .h(px(104.0))
                 .rounded(px(10.0))
-                .bg(swatch_color)
+                .bg(rgba(u32::from_be_bytes(rgba_bytes)))
                 .border_1()
                 .border_color(palette.border),
         )
-        .child(
-            div()
-                .w_full()
-                .rounded(px(8.0))
-                .bg(palette.surface_elevated)
-                .border_1()
-                .border_color(palette.border)
-                .p_3()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(color_value_row("HEX", formats.hex, palette))
-                .child(color_value_row("RGB", formats.rgb, palette))
-                .child(color_value_row("HSL", formats.hsl, palette))
-                .child(color_value_row("Raw", raw.trim().to_owned(), palette)),
-        )
+        .child(table)
 }
 
 fn color_value_row(
+    id: &'static str,
     label: &'static str,
-    value: impl IntoElement,
+    value: String,
+    on_copy_text: &CopyTextCallback,
     palette: &ThemePalette,
 ) -> impl IntoElement {
+    let copy_cb = Rc::clone(on_copy_text);
+    let copy_value = value.clone();
+    let hover_bg = palette.hover_bg;
+
     div()
+        .id(id)
         .w_full()
+        .px(px(6.0))
+        .py(px(4.0))
+        .rounded(px(5.0))
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover_bg))
+        .on_click(move |_event, window, cx| copy_cb(copy_value.clone(), window, cx))
         .flex()
         .items_center()
         .justify_between()
@@ -325,6 +380,7 @@ fn color_value_row(
         )
         .child(
             div()
+                .font_family(palette.mono_font)
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.text_primary)
@@ -338,44 +394,28 @@ fn render_image_preview(
     state: &ImagePreviewState,
     palette: &ThemePalette,
 ) -> impl IntoElement {
-    div()
-        .w_full()
-        .h(px(230.0))
-        .rounded(px(8.0))
-        .bg(palette.surface_elevated)
-        .border_1()
-        .border_color(palette.border)
-        .p_2()
-        .flex()
-        .items_center()
-        .justify_center()
-        .overflow_hidden()
-        .child(match state {
-            ImagePreviewState::Ready(render_image) => img(Arc::clone(render_image))
-                .max_w_full()
-                .max_h(px(214.0))
-                .object_fit(ObjectFit::Contain)
-                .into_any_element(),
-            ImagePreviewState::Loading => div()
-                .text_xs()
-                .text_color(palette.text_muted)
-                .child(format!("Loading preview ({width} × {height})..."))
-                .into_any_element(),
-            ImagePreviewState::Failed => div()
-                .text_xs()
-                .text_color(palette.warning)
-                .child("Image preview unavailable")
-                .into_any_element(),
-        })
+    media_frame(palette).h(px(230.0)).child(match state {
+        ImagePreviewState::Ready(render_image) => img(Arc::clone(render_image))
+            .max_w_full()
+            .max_h(px(214.0))
+            .object_fit(ObjectFit::Contain)
+            .into_any_element(),
+        ImagePreviewState::Loading => div()
+            .text_xs()
+            .text_color(palette.text_muted)
+            .child(format!("Loading preview ({width} × {height})..."))
+            .into_any_element(),
+        ImagePreviewState::Failed => div()
+            .text_xs()
+            .text_color(palette.warning)
+            .child("Image preview unavailable")
+            .into_any_element(),
+    })
 }
 
 fn render_file_preview(paths: &[std::path::PathBuf], palette: &ThemePalette) -> impl IntoElement {
     let total = paths.len();
-    let header = if total == 1 {
-        "1 File".to_owned()
-    } else {
-        format!("{total} Files")
-    };
+    let header = format!("{total} {}", if total == 1 { "File" } else { "Files" });
 
     let mut list = div().w_full().flex().flex_col().gap(px(6.0));
     for path in paths.iter().take(MAX_VISIBLE_FILE_ROWS) {
@@ -386,35 +426,19 @@ fn render_file_preview(paths: &[std::path::PathBuf], palette: &ThemePalette) -> 
             .into_owned();
         let full = path.to_string_lossy().into_owned();
         list = list.child(
-            div()
-                .w_full()
+            elevated_card(palette)
                 .px(px(10.0))
                 .py(px(6.0))
                 .rounded(px(6.0))
-                .bg(palette.surface_elevated)
-                .border_1()
-                .border_color(palette.border)
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
                 .child(
-                    div()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.text_primary)
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(name),
+                    truncated_line(12.5, palette.text_primary, name)
+                        .font_weight(FontWeight::MEDIUM),
                 )
                 .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(palette.text_muted)
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(full),
+                    truncated_line(11.0, palette.text_muted, full).font_family(palette.mono_font),
                 ),
         );
     }
@@ -456,17 +480,6 @@ fn render_file_preview(paths: &[std::path::PathBuf], palette: &ThemePalette) -> 
                 ),
         )
         .child(list)
-}
-
-fn truncate_utf8_preview(text: &str, max_bytes: usize) -> (&str, bool) {
-    if text.len() <= max_bytes {
-        return (text, false);
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    (&text[..end], true)
 }
 
 #[cfg(test)]

@@ -119,18 +119,25 @@ pub fn render_metadata_pane(
     rows = rows.child(metadata_kv_row(
         "Content Type",
         content_type_label(item.content_type),
+        false,
         palette,
     ));
 
     // Row 3: Type-specific details
     if let Some((label, value)) = type_specific_row(&item.payload) {
-        rows = rows.child(metadata_kv_row(label, value, palette));
+        rows = rows.child(metadata_kv_row(
+            label,
+            value,
+            type_specific_uses_mono(&item.payload),
+            palette,
+        ));
     }
 
     // Row 4: Times Copied
     rows = rows.child(metadata_kv_row(
         "Times Copied",
         item.times_copied.to_string(),
+        true,
         palette,
     ));
 
@@ -138,11 +145,13 @@ pub fn render_metadata_pane(
     rows = rows.child(metadata_kv_row(
         "Last Copied",
         format_relative_timestamp(item.last_copied_at),
+        true,
         palette,
     ));
     rows = rows.child(metadata_kv_row(
         "First Copied",
         format_relative_timestamp(item.first_copied_at),
+        true,
         palette,
     ));
 
@@ -235,9 +244,20 @@ fn type_specific_row(payload: &ClipPayload) -> Option<(&'static str, String)> {
     }
 }
 
+const fn type_specific_uses_mono(payload: &ClipPayload) -> bool {
+    matches!(
+        payload,
+        ClipPayload::Text { .. }
+            | ClipPayload::Image { .. }
+            | ClipPayload::File { .. }
+            | ClipPayload::Color { .. }
+    )
+}
+
 fn metadata_kv_row(
     label: &'static str,
     value: impl IntoElement,
+    use_mono: bool,
     palette: &ThemePalette,
 ) -> impl IntoElement {
     div()
@@ -259,6 +279,7 @@ fn metadata_kv_row(
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
+                .when(use_mono, |el| el.font_family(palette.mono_font))
                 .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.text_secondary)

@@ -13,12 +13,22 @@ use crate::{
 const PAGE_JUMP_ROWS: usize = 10;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ModifierChord {
+pub(super) enum ModifierChord {
     None,
     Shift,
     Ctrl,
     CtrlShift,
     Other,
+}
+
+pub(super) fn should_bypass_list_navigation(
+    preview_focused: bool,
+    key: &str,
+    chord: ModifierChord,
+) -> bool {
+    preview_focused
+        && chord == ModifierChord::None
+        && matches!(key, "up" | "down" | "pageup" | "pagedown")
 }
 
 impl ModifierChord {
@@ -128,6 +138,7 @@ impl MainPopupView {
             ActiveOverlay::ConfirmDeletePinned(_) | ActiveOverlay::ConfirmDeleteAll => {
                 self.handle_confirm_key_down(event, window, cx);
             }
+            ActiveOverlay::AppMenu => self.handle_app_menu_key_down(event, window, cx),
             ActiveOverlay::TypeFilter => self.handle_type_filter_key_down(event, window, cx),
             ActiveOverlay::ActionPanel => self.handle_action_panel_key_down(event, window, cx),
             ActiveOverlay::None => self.handle_main_list_key_down(event, window, cx),
@@ -206,6 +217,41 @@ impl MainPopupView {
         } else if chord == ModifierChord::None && key == "enter" {
             let action = state.selected_action();
             self.execute_confirm_action(action, window, cx);
+        }
+    }
+
+    fn handle_app_menu_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let chord = ModifierChord::from_modifiers(event.keystroke.modifiers);
+        let key = event.keystroke.key.as_str();
+
+        if chord == ModifierChord::None && key == "up" {
+            cx.stop_propagation();
+            window.prevent_default();
+            self.overlay.app_menu.move_prev();
+            cx.notify();
+        } else if chord == ModifierChord::None && key == "down" {
+            cx.stop_propagation();
+            window.prevent_default();
+            self.overlay.app_menu.move_next();
+            cx.notify();
+        } else if chord == ModifierChord::None && key == "enter" {
+            cx.stop_propagation();
+            window.prevent_default();
+            let action = self.overlay.app_menu.highlighted_action();
+            self.execute_app_menu_action(action, window, cx);
+        } else if chord == ModifierChord::Ctrl && key == "," {
+            cx.stop_propagation();
+            window.prevent_default();
+            self.open_settings(window, cx);
+        } else if chord.is_close_chord(key) {
+            cx.stop_propagation();
+            window.prevent_default();
+            self.close_overlay(window, cx);
         }
     }
 
@@ -319,6 +365,13 @@ impl MainPopupView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if should_bypass_list_navigation(
+            self.preview_input.focus_handle(cx).is_focused(window),
+            key,
+            chord,
+        ) {
+            return false;
+        }
         // Preserve Windows text-editing keys inside Input (Ctrl+X/C/V/A, Home/End without Ctrl).
         let moved = match (chord, key) {
             (ModifierChord::None, "up") => self.list_state.move_prev(),

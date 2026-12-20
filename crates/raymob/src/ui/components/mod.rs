@@ -1,4 +1,5 @@
 pub mod action_panel;
+pub mod app_menu;
 pub mod clip_list;
 pub mod confirm_dialog;
 pub mod footer_bar;

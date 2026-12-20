@@ -1,8 +1,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, ClickEvent, Context, Entity, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    Render, Styled, Window, div, prelude::*, px, relative, uniform_list,
+    App, ClickEvent, Context, Entity, Focusable, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, Render, Styled, Window, div, prelude::*, px, relative, uniform_list,
 };
 use raymob_core::{
     domain::{ClipPayload, TypeFilter},
@@ -14,6 +14,7 @@ use crate::ui::theme::ThemePalette;
 use crate::ui::{
     components::{
         action_panel::{ActionExecuteCallback, ActionKind, render_action_panel},
+        app_menu::{AppMenuAction, AppMenuCallback, render_app_menu},
         clip_list::{
             ClipListEntry, ListMediaMaps, ListRow, render_entry_row, render_section_header,
         },
@@ -23,7 +24,7 @@ use crate::ui::{
         },
         footer_bar::{FooterActionsMode, FooterBarProps, render_footer_bar},
         metadata_pane::render_metadata_pane,
-        preview_pane::render_preview_pane,
+        preview_pane::{CopyTextCallback, render_preview_pane},
         search_bar::render_search_bar,
         type_filter_popover::{FilterSelectCallback, render_type_filter_popover},
     },
@@ -46,6 +47,7 @@ fn render_interactive_entry_row(
                 return;
             };
             entity.update(cx, |this, cx| {
+                window.focus(&this.search_input.focus_handle(cx));
                 this.select_row_index(row_index, window, cx);
                 if event.click_count() >= 2 {
                     this.paste_selected(PasteMode::Default, window, cx);
@@ -150,7 +152,7 @@ impl MainPopupView {
             .child(content)
     }
 
-    fn render_right_pane(&self) -> impl IntoElement {
+    fn render_right_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.appearance.palette;
         let source_icon = self
             .selected_item
@@ -164,6 +166,13 @@ impl MainPopupView {
                 ClipPayload::Link { url } => self.media.link_previews.get(url.as_str()),
                 _ => None,
             });
+        let entity = cx.entity().downgrade();
+        let on_copy_text: CopyTextCallback =
+            Rc::new(move |value: String, _window: &mut Window, cx: &mut App| {
+                if let Some(view) = entity.upgrade() {
+                    view.update(cx, |this, cx| this.copy_preview_text(value, cx));
+                }
+            });
 
         div()
             .flex_1()
@@ -176,6 +185,8 @@ impl MainPopupView {
                 self.selected_item.as_ref(),
                 &self.media.image_preview,
                 link_preview,
+                &self.preview_input,
+                &on_copy_text,
                 &palette,
             ))
             .child(div().h(px(1.0)).w_full().bg(palette.border))
@@ -192,6 +203,27 @@ impl MainPopupView {
 
         match self.overlay.active {
             ActiveOverlay::None | ActiveOverlay::Settings => None,
+            ActiveOverlay::AppMenu => {
+                let on_select: AppMenuCallback = Rc::new(
+                    move |action: AppMenuAction, window: &mut Window, cx: &mut App| {
+                        if let Some(view) = entity.upgrade() {
+                            view.update(cx, |this, cx| {
+                                this.execute_app_menu_action(action, window, cx);
+                            });
+                        }
+                    },
+                );
+                Some(
+                    render_app_menu(
+                        self.overlay.app_menu,
+                        self.is_paused,
+                        &palette,
+                        &on_select,
+                        cx.listener(|this, _event, window, cx| this.close_overlay(window, cx)),
+                    )
+                    .into_any_element(),
+                )
+            }
             ActiveOverlay::TypeFilter => {
                 let on_select: FilterSelectCallback = Rc::new(
                     move |filter: TypeFilter, window: &mut Window, cx: &mut App| {
@@ -323,7 +355,7 @@ impl MainPopupView {
                     .overflow_hidden()
                     .child(self.render_left_pane(cx))
                     .child(div().w(px(1.0)).h_full().bg(palette.border))
-                    .child(self.render_right_pane()),
+                    .child(self.render_right_pane(cx)),
             )
             .into_any_element()
     }
@@ -352,6 +384,7 @@ impl Render for MainPopupView {
         let footer_props = FooterBarProps {
             active_target_name: self.active_target_name.as_deref(),
             is_paused: self.is_paused,
+            is_app_menu_open: self.overlay.active == ActiveOverlay::AppMenu,
             actions_mode: if show_actions {
                 FooterActionsMode::Actions {
                     has_selection,
@@ -382,6 +415,9 @@ impl Render for MainPopupView {
             .child(render_footer_bar(
                 &footer_props,
                 &palette,
+                cx.listener(|this, _event, window, cx| {
+                    this.toggle_app_menu(window, cx);
+                }),
                 cx.listener(|this, _event, window, cx| {
                     this.toggle_action_panel(window, cx);
                 }),

@@ -24,7 +24,11 @@ use raymob_storage::{StorageRecovery, open_or_recover_storage};
 use crate::{
     coordinator::{AppCoordinator, CoordinatorInit, UiCommand, UiNotification},
     tray::{OpenPopup, OpenSettings, QuitApp, TogglePause, TogglePopup, TrayController},
-    ui::{assets::EmbeddedAssets, theme::ThemePalette, views::main_popup::MainPopupView},
+    ui::{
+        assets::EmbeddedAssets,
+        theme::{ThemePalette, detect_mono_font},
+        views::main_popup::MainPopupView,
+    },
 };
 
 pub(super) struct DesktopState {
@@ -36,6 +40,7 @@ pub(super) struct DesktopState {
     _single_instance: SingleInstanceGuard,
     pub(super) appearance: AppearanceConfig,
     pub(super) system_is_dark: bool,
+    pub(super) mono_font: &'static str,
 }
 
 impl Global for DesktopState {}
@@ -198,7 +203,9 @@ fn setup(boot: BootContext, cx: &mut AsyncApp) -> Result<()> {
 
     let theme_changes = opened.controller.system_theme_changes().clone();
     cx.update(|cx| -> Result<()> {
-        let palette = ThemePalette::resolve(appearance.theme, opened.system_is_dark);
+        let mono_font = detect_mono_font(cx);
+        let palette = ThemePalette::resolve(appearance.theme, opened.system_is_dark)
+            .with_mono_font(mono_font);
         palette.apply_to_gpui_theme(backdrop_active, cx);
 
         let _ = opened.window.update(cx, |_, window, cx| {
@@ -220,6 +227,7 @@ fn setup(boot: BootContext, cx: &mut AsyncApp) -> Result<()> {
             _single_instance: boot.single_instance,
             appearance,
             system_is_dark: opened.system_is_dark,
+            mono_font,
         });
 
         cx.on_action(on_toggle_popup_action);

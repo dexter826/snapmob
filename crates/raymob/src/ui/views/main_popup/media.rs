@@ -251,6 +251,7 @@ impl MainPopupView {
             return;
         }
         self.cache_link_preview(url, preview, Some(window), cx);
+        self.sync_preview_input(Some(window), cx);
         cx.notify();
     }
 

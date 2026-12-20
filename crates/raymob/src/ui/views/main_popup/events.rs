@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use gpui::{Context, ScrollStrategy, Window};
+use gpui::{ClipboardItem, Context, ScrollStrategy, Window};
 use raymob_core::{
     config::Config,
     domain::{BlobId, ClipId, ClipItem, ClipPayload},
@@ -9,9 +9,47 @@ use raymob_core::{
 
 use super::MainPopupView;
 use crate::{
-    coordinator::{AppStateSnapshot, NotificationKind, UiCommand, UiEvent, UiNotification},
-    ui::components::{clip_list::scroll_target_for_row, preview_pane::ImagePreviewState},
+    coordinator::{
+        AppStateSnapshot, LinkPreviewRender, NotificationKind, UiCommand, UiEvent, UiNotification,
+    },
+    ui::components::{
+        clip_list::scroll_target_for_row,
+        preview_pane::{ImagePreviewState, MAX_TEXT_PREVIEW_BYTES},
+    },
 };
+
+fn truncate_utf8_preview(text: &str, max_bytes: usize) -> (&str, bool) {
+    if text.len() <= max_bytes {
+        return (text, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&text[..end], true)
+}
+
+pub(super) fn preview_text_for_item(
+    item: Option<&ClipItem>,
+    link_preview: Option<&LinkPreviewRender>,
+) -> Option<(String, bool)> {
+    let item = item?;
+    match &item.payload {
+        ClipPayload::Text { text, .. } => {
+            let (display, truncated) = truncate_utf8_preview(text, MAX_TEXT_PREVIEW_BYTES);
+            Some((display.to_owned(), truncated))
+        }
+        ClipPayload::Link { url } => {
+            if link_preview.and_then(|lp| lp.og_image.as_ref()).is_some() {
+                None
+            } else {
+                Some((url.as_str().to_owned(), false))
+            }
+        }
+        ClipPayload::Email { address } => Some((address.as_str().to_owned(), false)),
+        ClipPayload::Color { .. } | ClipPayload::Image { .. } | ClipPayload::File { .. } => None,
+    }
+}
 
 /// Returns how long a transient footer notification stays visible before auto-dismissing.
 #[must_use]
@@ -83,6 +121,7 @@ impl MainPopupView {
                 if should_clear_preview {
                     self.replace_image_preview(ImagePreviewState::Loading, Some(window), cx);
                 }
+                self.sync_preview_input(Some(window), cx);
                 cx.notify();
             }
             UiEvent::PreviewDecoded {
@@ -172,6 +211,7 @@ impl MainPopupView {
             .sync_numeric_inputs_from_config(&self.config, window, cx);
         if prev_link_previews && !self.config.privacy.fetch_link_previews {
             self.clear_link_media(Some(window), cx);
+            self.sync_preview_input(Some(window), cx);
         } else if !prev_link_previews && self.config.privacy.fetch_link_previews {
             self.media.requested_favicon_hosts.clear();
             self.request_missing_list_media();
@@ -254,6 +294,7 @@ impl MainPopupView {
         } else {
             self.selected_item = None;
             self.replace_image_preview(ImagePreviewState::Loading, Some(window), cx);
+            self.sync_preview_input(Some(window), cx);
         }
 
         if was_reset {
@@ -277,16 +318,17 @@ impl MainPopupView {
         &mut self,
         id: Option<ClipId>,
         refresh_metadata_only: bool,
-        window: Option<&mut Window>,
+        mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         self.selection_request_id = self.selection_request_id.wrapping_add(1);
         if !refresh_metadata_only {
-            self.replace_image_preview(ImagePreviewState::Loading, window, cx);
+            self.replace_image_preview(ImagePreviewState::Loading, window.as_deref_mut(), cx);
         }
 
         let Some(id) = id else {
             self.selected_item = None;
+            self.sync_preview_input(window, cx);
             return;
         };
 
@@ -297,6 +339,38 @@ impl MainPopupView {
         });
     }
 
+    pub(super) fn sync_preview_input(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let link_preview = self
+            .selected_item
+            .as_ref()
+            .and_then(|item| match &item.payload {
+                ClipPayload::Link { url } => self.media.link_previews.get(url.as_str()),
+                _ => None,
+            });
+        let next_text = preview_text_for_item(self.selected_item.as_ref(), link_preview)
+            .map(|(text, _)| text)
+            .unwrap_or_default();
+        if next_text == self.last_preview_input_text {
+            return;
+        }
+        let Some(window) = window else {
+            return;
+        };
+        self.last_preview_input_text.clone_from(&next_text);
+        self.preview_input
+            .update(cx, |state, cx| state.set_value(next_text, window, cx));
+    }
+
+    pub(super) fn copy_preview_text(&mut self, value: String, cx: &mut Context<Self>) {
+        let notice = UiNotification::info(format!("Copied {value}"));
+        cx.write_to_clipboard(ClipboardItem::new_string(value));
+        self.set_notification(notice, cx);
+    }
+
     pub(super) fn clear_preview_on_hide(
         &mut self,
         mut window: Option<&mut Window>,
@@ -305,7 +379,8 @@ impl MainPopupView {
         self.selection_request_id = self.selection_request_id.wrapping_add(1);
         self.selected_item = None;
         self.replace_image_preview(ImagePreviewState::Loading, window.as_deref_mut(), cx);
-        self.clear_link_previews(window, cx);
+        self.clear_link_previews(window.as_deref_mut(), cx);
+        self.sync_preview_input(window, cx);
     }
 
     pub(super) fn clear_notification(&mut self) {
@@ -314,7 +389,7 @@ impl MainPopupView {
         self.notification.generation = self.notification.generation.wrapping_add(1);
     }
 
-    fn set_notification(&mut self, notice: UiNotification, cx: &mut Context<Self>) {
+    pub(super) fn set_notification(&mut self, notice: UiNotification, cx: &mut Context<Self>) {
         let duration = notification_dismiss_duration(notice.kind);
         self.notification.current = Some(notice);
         self.notification.generation = self.notification.generation.wrapping_add(1);

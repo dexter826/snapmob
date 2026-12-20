@@ -2,9 +2,30 @@ use gpui::{App, Hsla, hsla};
 use gpui_component::{Theme, ThemeMode as GpuiThemeMode};
 use raymob_core::config::ThemeMode;
 
+pub const MONO_FONT_PRIMARY: &str = "Cascadia Mono";
+pub const MONO_FONT_FALLBACK: &str = "Consolas";
+
+#[must_use]
+pub fn resolve_mono_font(available_fonts: &[String]) -> &'static str {
+    if available_fonts
+        .iter()
+        .any(|font| font.eq_ignore_ascii_case(MONO_FONT_PRIMARY))
+    {
+        MONO_FONT_PRIMARY
+    } else {
+        MONO_FONT_FALLBACK
+    }
+}
+
+#[must_use]
+pub fn detect_mono_font(cx: &App) -> &'static str {
+    resolve_mono_font(&cx.text_system().all_font_names())
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ThemePalette {
     pub is_dark: bool,
+    pub mono_font: &'static str,
     pub surface: Hsla,
     pub surface_elevated: Hsla,
     pub surface_subtle: Hsla,
@@ -38,9 +59,16 @@ impl ThemePalette {
     }
 
     #[must_use]
+    pub const fn with_mono_font(mut self, mono_font: &'static str) -> Self {
+        self.mono_font = mono_font;
+        self
+    }
+
+    #[must_use]
     pub fn dark() -> Self {
         Self {
             is_dark: true,
+            mono_font: MONO_FONT_FALLBACK,
             surface: hsla(225.0 / 360.0, 0.14, 0.11, 1.0),
             surface_elevated: hsla(225.0 / 360.0, 0.14, 0.145, 1.0),
             surface_subtle: hsla(225.0 / 360.0, 0.12, 0.18, 0.65),
@@ -63,6 +91,7 @@ impl ThemePalette {
     pub fn light() -> Self {
         Self {
             is_dark: false,
+            mono_font: MONO_FONT_FALLBACK,
             surface: hsla(220.0 / 360.0, 0.20, 0.97, 1.0),
             surface_elevated: hsla(220.0 / 360.0, 0.18, 0.935, 1.0),
             surface_subtle: hsla(220.0 / 360.0, 0.14, 0.89, 0.70),
@@ -104,6 +133,8 @@ impl ThemePalette {
         theme.muted_foreground = self.text_muted;
         theme.border = self.border;
         theme.accent = self.accent;
+        theme.selection = self.accent.opacity(0.32);
+        theme.mono_font_family = self.mono_font.into();
     }
 }
 
@@ -111,7 +142,7 @@ impl ThemePalette {
 mod tests {
     use raymob_core::config::ThemeMode;
 
-    use super::ThemePalette;
+    use super::{MONO_FONT_FALLBACK, MONO_FONT_PRIMARY, ThemePalette, resolve_mono_font};
 
     #[test]
     fn test_theme_resolution_dark_light_system() {
@@ -132,5 +163,23 @@ mod tests {
         let sys_light = ThemePalette::resolve(ThemeMode::System, false);
         assert!(!sys_light.is_dark);
         assert_eq!(sys_light.surface, light.surface);
+    }
+
+    #[test]
+    fn test_resolve_mono_font_prefers_cascadia_mono_with_consolas_fallback() {
+        let with_cascadia = vec![
+            "Segoe UI Variable".to_owned(),
+            "Cascadia Mono".to_owned(),
+            "Consolas".to_owned(),
+        ];
+        assert_eq!(resolve_mono_font(&with_cascadia), MONO_FONT_PRIMARY);
+
+        let case_insensitive = vec!["cascadia mono".to_owned()];
+        assert_eq!(resolve_mono_font(&case_insensitive), MONO_FONT_PRIMARY);
+
+        let without_cascadia = vec!["Segoe UI".to_owned(), "Consolas".to_owned()];
+        assert_eq!(resolve_mono_font(&without_cascadia), MONO_FONT_FALLBACK);
+
+        assert_eq!(resolve_mono_font(&[]), MONO_FONT_FALLBACK);
     }
 }

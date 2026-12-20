@@ -19,6 +19,7 @@ pub enum FooterActionsMode {
 pub struct FooterBarProps<'a> {
     pub active_target_name: Option<&'a str>,
     pub is_paused: bool,
+    pub is_app_menu_open: bool,
     pub actions_mode: FooterActionsMode,
     pub notification: Option<&'a UiNotification>,
     pub brand_icon: Option<&'a Arc<RenderImage>>,
@@ -27,13 +28,25 @@ pub struct FooterBarProps<'a> {
 pub fn render_footer_bar(
     props: &FooterBarProps<'_>,
     palette: &ThemePalette,
+    on_brand_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_actions_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let left_status = if let Some(notice) = props.notification {
-        render_notification_pill(notice, palette).into_any_element()
-    } else {
-        render_brand_status(props.brand_icon, props.is_paused, palette).into_any_element()
-    };
+    let left_status = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(render_brand_status(
+            props.brand_icon,
+            props.is_paused,
+            props.is_app_menu_open,
+            palette,
+            on_brand_click,
+        ))
+        .when_some(props.notification, |el, notice| {
+            el.child(render_notification_pill(notice, palette))
+        });
 
     let right_hints = match props.actions_mode {
         FooterActionsMode::Actions {
@@ -120,8 +133,11 @@ fn render_notification_pill(notice: &UiNotification, palette: &ThemePalette) -> 
 fn render_brand_status(
     brand_icon: Option<&Arc<RenderImage>>,
     is_paused: bool,
+    is_app_menu_open: bool,
     palette: &ThemePalette,
+    on_brand_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let hover = palette.hover_bg;
     let brand_mark = if let Some(brand_img) = brand_icon {
         img(Arc::clone(brand_img))
             .w(px(16.0))
@@ -144,6 +160,19 @@ fn render_brand_status(
     };
 
     div()
+        .id("footer-brand-btn")
+        .flex_shrink_0()
+        .px(px(6.0))
+        .py(px(3.0))
+        .rounded(px(5.0))
+        .bg(if is_app_menu_open {
+            palette.selection_bg
+        } else {
+            gpui::transparent_black()
+        })
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .on_click(on_brand_click)
         .flex()
         .items_center()
         .gap_2()
@@ -152,7 +181,11 @@ fn render_brand_status(
             div()
                 .text_size(px(11.5))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(palette.text_secondary)
+                .text_color(if is_app_menu_open {
+                    palette.text_primary
+                } else {
+                    palette.text_secondary
+                })
                 .child("RayMOB"),
         )
         .when(is_paused, |el| {
@@ -248,6 +281,7 @@ pub(crate) fn keycap(label: &'static str, palette: &ThemePalette) -> impl IntoEl
         .bg(palette.keycap_bg)
         .border_1()
         .border_color(palette.border)
+        .font_family(palette.mono_font)
         .text_size(px(10.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(palette.text_secondary)

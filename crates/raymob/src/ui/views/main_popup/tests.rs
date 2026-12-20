@@ -7,14 +7,15 @@ use raymob_core::domain::{
 
 use super::{
     ActiveOverlay, DeleteTriggerOutcome, EscapeOutcome,
-    events::should_refresh_metadata_only,
+    events::{preview_text_for_item, should_refresh_metadata_only},
     footer_shows_actions,
+    keymap::{ModifierChord, should_bypass_list_navigation},
     media::{BoundedImageCache, BoundedKeySet, compute_media_request_window},
     notification_dismiss_duration, resolve_delete_shortcut, resolve_escape_action,
     resolve_overlay_dismiss, should_clear_notification_on_hide, should_render_settings_body,
 };
 use crate::{
-    coordinator::NotificationKind,
+    coordinator::{LinkPreviewRender, NotificationKind},
     ui::{components::preview_pane::ImagePreviewState, rgba_to_render_image},
 };
 
@@ -116,6 +117,10 @@ fn test_overlay_escape_and_delete_pinned_requires_confirm() {
         (ActiveOverlay::None, EscapeOutcome::CloseOverlay)
     );
     assert_eq!(
+        resolve_escape_action(ActiveOverlay::AppMenu),
+        (ActiveOverlay::None, EscapeOutcome::CloseOverlay)
+    );
+    assert_eq!(
         resolve_escape_action(ActiveOverlay::TypeFilter),
         (ActiveOverlay::None, EscapeOutcome::CloseOverlay)
     );
@@ -165,6 +170,7 @@ fn test_footer_shows_actions_hides_for_settings_and_confirm() {
     let pinned_id = ClipId::new(7).expect("positive id");
     assert!(footer_shows_actions(ActiveOverlay::None, false));
     assert!(footer_shows_actions(ActiveOverlay::ActionPanel, false));
+    assert!(!footer_shows_actions(ActiveOverlay::AppMenu, false));
     assert!(!footer_shows_actions(ActiveOverlay::TypeFilter, false));
     assert!(!footer_shows_actions(ActiveOverlay::Settings, false));
     assert!(!footer_shows_actions(
@@ -247,4 +253,81 @@ fn test_compute_media_request_window_tracks_scroll_and_deferred_target() {
         compute_media_request_window(200, 0, 16, Some(195)),
         187..200
     );
+}
+
+#[test]
+fn test_preview_text_for_item_handles_selectable_and_non_text_variants() {
+    use raymob_core::domain::{EmailAddress, HttpUrl};
+
+    let mut item = sample_image_item(2);
+    assert_eq!(preview_text_for_item(None, None), None);
+    assert_eq!(preview_text_for_item(Some(&item), None), None);
+
+    item.content_type = ContentType::Text;
+    item.payload = ClipPayload::Text {
+        text: "hello world".to_owned(),
+        char_count: 11,
+        word_count: 2,
+    };
+    assert_eq!(
+        preview_text_for_item(Some(&item), None),
+        Some(("hello world".to_owned(), false))
+    );
+
+    item.content_type = ContentType::Email;
+    item.payload = ClipPayload::Email {
+        address: EmailAddress::parse("dev@example.com").expect("valid email"),
+    };
+    assert_eq!(
+        preview_text_for_item(Some(&item), None),
+        Some(("dev@example.com".to_owned(), false))
+    );
+
+    item.content_type = ContentType::Link;
+    item.payload = ClipPayload::Link {
+        url: HttpUrl::parse("https://example.com/docs").expect("valid url"),
+    };
+    let title_only = LinkPreviewRender {
+        title: Some("Docs".to_owned()),
+        og_image: None,
+    };
+    assert_eq!(
+        preview_text_for_item(Some(&item), Some(&title_only)),
+        Some(("https://example.com/docs".to_owned(), false))
+    );
+
+    let ImagePreviewState::Ready(og_img) = ready_preview() else {
+        panic!("ready preview must produce Ready image");
+    };
+    let with_og = LinkPreviewRender {
+        title: Some("Docs".to_owned()),
+        og_image: Some(og_img),
+    };
+    assert_eq!(preview_text_for_item(Some(&item), Some(&with_og)), None);
+}
+
+#[test]
+fn test_preview_focus_bypasses_list_navigation_only_for_unmodified_vertical_keys() {
+    for key in ["up", "down", "pageup", "pagedown"] {
+        assert!(should_bypass_list_navigation(
+            true,
+            key,
+            ModifierChord::None
+        ));
+        assert!(!should_bypass_list_navigation(
+            false,
+            key,
+            ModifierChord::None
+        ));
+    }
+    assert!(!should_bypass_list_navigation(
+        true,
+        "home",
+        ModifierChord::Ctrl
+    ));
+    assert!(!should_bypass_list_navigation(
+        true,
+        "enter",
+        ModifierChord::None
+    ));
 }
