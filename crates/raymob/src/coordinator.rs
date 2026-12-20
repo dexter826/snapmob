@@ -584,6 +584,7 @@ impl WorkerState<'_> {
             watcher.set_excluded_apps(candidate.privacy.excluded_apps.clone());
         }
 
+        let config_changed = candidate != prev;
         let retention_changed = candidate.history.retention_days != prev.history.retention_days
             || candidate.history.max_items != prev.history.max_items;
         self.config = candidate;
@@ -594,16 +595,21 @@ impl WorkerState<'_> {
         }
 
         self.publish_config();
-        self.publish_state();
+        if config_changed {
+            self.publish_state();
+        }
 
-        let notice = if !errors.is_empty() {
-            UiNotification::error(errors.join("; "))
+        if !errors.is_empty() {
+            self.emit(UiEvent::Notification(UiNotification::error(
+                errors.join("; "),
+            )));
         } else if let Some(msg) = warning {
-            UiNotification::warning(msg)
-        } else {
-            UiNotification::info("Settings saved")
-        };
-        self.emit(UiEvent::Notification(notice));
+            self.emit(UiEvent::Notification(UiNotification::warning(msg)));
+        } else if config_changed {
+            self.emit(UiEvent::Notification(UiNotification::info(
+                "Settings saved",
+            )));
+        }
     }
 
     fn rollback_config_side_effects(
@@ -957,6 +963,13 @@ impl WorkerState<'_> {
         };
         match service.delete_item(id) {
             Ok(outcome) => {
+                for failure in &outcome.cleanup_failures {
+                    tracing::warn!(
+                        blob_id = failure.blob_id.as_str(),
+                        error = %failure.error,
+                        "blob cleanup failed during delete_item"
+                    );
+                }
                 for deleted_id in outcome.deleted {
                     self.catalog.remove(deleted_id);
                 }
@@ -979,6 +992,13 @@ impl WorkerState<'_> {
         };
         match service.delete_all(scope) {
             Ok(outcome) => {
+                for failure in &outcome.cleanup_failures {
+                    tracing::warn!(
+                        blob_id = failure.blob_id.as_str(),
+                        error = %failure.error,
+                        "blob cleanup failed during delete_all"
+                    );
+                }
                 for deleted_id in outcome.deleted {
                     self.catalog.remove(deleted_id);
                 }
@@ -1124,10 +1144,18 @@ impl WorkerBackend for WorkerState<'_> {
                 ..
             }) => {
                 tracing::warn!("clip insert commit state unknown: {storage_err}; refreshing state");
-                if !self.handle_storage_error(storage_err)
-                    && self.rebuild_index_and_collect_blobs().is_ok()
-                {
-                    self.publish_state();
+                if !self.handle_storage_error(storage_err) {
+                    match self.rebuild_index_and_collect_blobs() {
+                        Ok(_) => self.publish_state(),
+                        Err(rebuild_err) => {
+                            tracing::error!(
+                                "failed to refresh clipboard index after unknown insert outcome: {rebuild_err}"
+                            );
+                            self.emit(UiEvent::Notification(UiNotification::error(
+                                "Could not refresh clipboard history after storage error",
+                            )));
+                        }
+                    }
                 }
             }
             Err(IngestError::Insert {
@@ -1218,7 +1246,7 @@ fn run_worker_thread(
             {
                 tracing::warn!("startup orphan blob sweep failed: {err}");
             }
-            state.flush_retention(true);
+            state.flush_retention(false);
             state.publish_config();
             state.publish_state();
         }
@@ -2172,6 +2200,56 @@ mod tests {
             msg.contains("rollback warning")
                 && msg.contains("could not restore previous global hotkey"),
             "rollback failure must be surfaced in error message, got: {msg}"
+        );
+
+        drop(worker);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_noop_update_config_emits_no_saved_notification_or_state_refresh() {
+        use raymob_core::config::{Config, ConfigStore};
+
+        let unique = format!("raymob-noop-cfg-{}-{}", std::process::id(), now_unix_ms());
+        let root = std::env::temp_dir().join(unique);
+        let data_dir = root.join("data");
+        let config_path = root.join("config.toml");
+        std::fs::create_dir_all(&data_dir).expect("create temp data dir");
+
+        let config = Config::default();
+        ConfigStore::save_atomic(&config_path, &config).expect("save initial config");
+
+        let (events_tx, events_rx) = bounded(64);
+        let (_shutdown_tx, shutdown_rx) = bounded(1);
+        let shutdown_flag = AtomicBool::new(false);
+        let mut worker = build_temp_worker_state(
+            data_dir,
+            config_path,
+            config.clone(),
+            &events_tx,
+            &shutdown_rx,
+            &shutdown_flag,
+        );
+        while events_rx.try_recv().is_ok() {}
+
+        worker.on_command(UiCommand::UpdateConfig(config));
+
+        let mut saw_config_updated = false;
+        while let Ok(event) = events_rx.try_recv() {
+            match event {
+                UiEvent::ConfigUpdated { .. } => saw_config_updated = true,
+                UiEvent::Notification(notice) => {
+                    panic!("no-op UpdateConfig must not emit notification: {notice:?}");
+                }
+                UiEvent::StateUpdated(_) => {
+                    panic!("no-op UpdateConfig must not emit redundant StateUpdated snapshot");
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_config_updated,
+            "no-op UpdateConfig still emits ConfigUpdated to keep Settings inputs synced"
         );
 
         drop(worker);

@@ -12,7 +12,10 @@ const APP_NAME: &str = "RayMOB";
 const TRAY_NORMAL_PNG: &[u8] = include_bytes!("../../../assets/icons/tray_normal.png");
 const TRAY_PAUSED_PNG: &[u8] = include_bytes!("../../../assets/icons/tray_paused.png");
 
-actions!(raymob_tray, [OpenPopup, TogglePause, OpenSettings, QuitApp]);
+actions!(
+    raymob_tray,
+    [TogglePopup, OpenPopup, TogglePause, OpenSettings, QuitApp]
+);
 
 #[derive(Clone)]
 pub struct TrayController {
@@ -42,7 +45,7 @@ impl TrayController {
             .icon(initial_icon)
             .title(APP_NAME)
             .tooltip(tooltip_for_state(initial_paused))
-            .on_activate(OpenPopup)
+            .on_activate(TogglePopup)
             .menu(move |_| build_tray_menu(menu_paused.load(Ordering::Acquire)))
             .build(cx)
             .context("could not build system tray")?;

@@ -2,7 +2,6 @@
 #![allow(unsafe_code)]
 
 use std::{
-    marker::PhantomData,
     panic::catch_unwind,
     sync::{
         Arc,
@@ -53,8 +52,8 @@ use windows::{
                 GetWindowThreadProcessId, IsWindow, IsWindowVisible, MB_ICONERROR, MB_OK, MSG,
                 MWMO_INPUTAVAILABLE, MessageBoxW, MsgWaitForMultipleObjectsEx, PM_REMOVE,
                 PeekMessageW, QS_ALLINPUT, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-                SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW,
-                SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_STYLE, WM_QUIT,
+                SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongW,
+                SetWindowPos, ShowWindow, TranslateMessage, WINDOW_STYLE, WM_QUIT,
                 WM_SETTINGCHANGE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
             },
         },
@@ -64,7 +63,7 @@ use windows::{
 
 use super::{
     PlatformError, WindowTarget,
-    raii::{OwnedHandle, OwnedHkey, OwnedHwnd, OwnedWindowClass},
+    raii::{OwnedHandle, OwnedHkey, OwnedHwnd, OwnedWindowClass, WindowUserDataGuard},
 };
 
 /// Default logical size (in 96-DPI logical pixels) for the `RayMOB` popup window.
@@ -179,128 +178,6 @@ fn apply_tool_window_style(hwnd: HWND) -> Result<(), PlatformError> {
         )?;
     }
     Ok(())
-}
-
-/// Phase 1 non-owning, UI-thread-only reference to a window managed by the caller.
-#[derive(Clone, Copy)]
-pub struct WindowController {
-    hwnd: HWND,
-}
-
-impl WindowController {
-    /// # Errors
-    /// Returns an error if the handle does not name a Win32 window on this thread.
-    pub fn new(handle: WindowHandle<'_>) -> Result<Self, PlatformError> {
-        let RawWindowHandle::Win32(raw) = handle.as_raw() else {
-            return Err(PlatformError::InvalidWindowHandle);
-        };
-        let controller = Self {
-            hwnd: HWND(raw.hwnd.get() as *mut _),
-        };
-        controller.live_hwnd()?;
-        Ok(controller)
-    }
-
-    fn live_hwnd(self) -> Result<HWND, PlatformError> {
-        // SAFETY: Win32 validates the window value, and no process ID output is requested.
-        if unsafe { GetWindowThreadProcessId(self.hwnd, None) == GetCurrentThreadId() } {
-            Ok(self.hwnd)
-        } else {
-            Err(PlatformError::InvalidWindowHandle)
-        }
-    }
-
-    /// Configures the initially hidden window and returns whether Mica was enabled.
-    ///
-    /// # Errors
-    /// Returns an error if the taskbar/window style could not be applied.
-    pub fn configure(&self) -> Result<bool, PlatformError> {
-        let hwnd = self.live_hwnd()?;
-        apply_tool_window_style(hwnd)?;
-
-        let dark = BOOL(1);
-        let corners = DWMWCP_ROUND;
-        let backdrop = DWMSBT_MAINWINDOW;
-        let margins = MARGINS {
-            cxLeftWidth: -1,
-            ..Default::default()
-        };
-        // SAFETY: The HWND is live and all attributes point to their documented 4-byte types.
-        unsafe {
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                (&raw const dark).cast(),
-                DWM_ATTRIBUTE_SIZE,
-            );
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&raw const corners).cast(),
-                DWM_ATTRIBUTE_SIZE,
-            );
-            Ok(
-                DwmExtendFrameIntoClientArea(hwnd, &raw const margins).is_ok()
-                    && DwmSetWindowAttribute(
-                        hwnd,
-                        DWMWA_SYSTEMBACKDROP_TYPE,
-                        (&raw const backdrop).cast(),
-                        DWM_ATTRIBUTE_SIZE,
-                    )
-                    .is_ok(),
-            )
-        }
-    }
-
-    #[must_use]
-    pub fn is_visible(&self) -> bool {
-        self.live_hwnd().is_ok_and(|hwnd| {
-            // SAFETY: Win32 has just validated the HWND on this thread.
-            unsafe { IsWindowVisible(hwnd) }.as_bool()
-        })
-    }
-
-    /// Centers on the foreground window's monitor, falling back to the pointer monitor.
-    ///
-    /// # Errors
-    /// Returns an error if Windows cannot position the window or refuses keyboard focus.
-    pub fn show_centered(&self, width: i32, height: i32) -> Result<(), PlatformError> {
-        let hwnd = self.live_hwnd()?;
-        // SAFETY: GetForegroundWindow takes no parameters.
-        let foreground = unsafe { GetForegroundWindow() };
-        let target = (!foreground.0.is_null() && foreground != hwnd)
-            .then(|| WindowTarget::from_hwnd(foreground))
-            .flatten();
-        let (work_area, dpi_x, dpi_y) = query_target_monitor(hwnd, target.as_ref())?;
-        let rect = compute_centered_rect_xy(work_area, dpi_x, dpi_y, (width, height));
-
-        // SAFETY: The HWND is live on this thread and the dimensions fit the selected work area.
-        let focused = unsafe {
-            SetWindowPos(
-                hwnd,
-                None,
-                rect.left,
-                rect.top,
-                rect.width(),
-                rect.height(),
-                SWP_NOACTIVATE | SWP_NOZORDER,
-            )?;
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
-            if GetForegroundWindow() == hwnd {
-                let _ = SetFocus(Some(hwnd));
-            }
-            GetForegroundWindow() == hwnd && GetFocus() == hwnd
-        };
-        confirm_foreground(focused, || self.hide())
-    }
-
-    pub fn hide(&self) {
-        if let Ok(hwnd) = self.live_hwnd() {
-            // SAFETY: Win32 has just validated the HWND on this thread.
-            let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
-        }
-    }
 }
 
 fn query_target_monitor(
@@ -432,18 +309,9 @@ struct ThemeWatcherState {
     changes_tx: Sender<bool>,
 }
 
-struct ThemeUserDataGuard<'a>(HWND, PhantomData<&'a ThemeWatcherState>);
-
-impl Drop for ThemeUserDataGuard<'_> {
-    fn drop(&mut self) {
-        // SAFETY: Clears GWLP_USERDATA on the window's owning thread before state or HWND drops.
-        let _ = unsafe { SetWindowLongPtrW(self.0, GWLP_USERDATA, 0) };
-    }
-}
-
 struct ThemeWindowResources<'a> {
     // Drop order: clear GWLP_USERDATA first (`dropck` enforces `'a`), then DestroyWindow, then UnregisterClassW.
-    _user_data: ThemeUserDataGuard<'a>,
+    _user_data: WindowUserDataGuard<'a, ThemeWatcherState>,
     _hwnd: OwnedHwnd,
     _class: OwnedWindowClass,
 }
@@ -573,17 +441,7 @@ fn create_theme_listener_window(
         )
     }?;
     let owned_hwnd = OwnedHwnd::new(hwnd).ok_or(PlatformError::InvalidWindowHandle)?;
-
-    // SAFETY: Clears thread error before SetWindowLongPtrW.
-    unsafe { SetLastError(ERROR_SUCCESS) };
-    let state_ptr = std::ptr::from_ref(state) as isize;
-    // SAFETY: `owned_hwnd` is live on this thread; `ThemeUserDataGuard` clears GWLP_USERDATA before drop.
-    let prev = unsafe { SetWindowLongPtrW(owned_hwnd.raw(), GWLP_USERDATA, state_ptr) };
-    // SAFETY: Reads the Win32 error status recorded by SetWindowLongPtrW.
-    if prev == 0 && unsafe { GetLastError() } != ERROR_SUCCESS {
-        return Err(Error::from_win32().into());
-    }
-    let user_data = ThemeUserDataGuard(owned_hwnd.raw(), PhantomData);
+    let user_data = WindowUserDataGuard::install(owned_hwnd.raw(), state)?;
 
     Ok(ThemeWindowResources {
         _user_data: user_data,
@@ -625,7 +483,7 @@ unsafe extern "system" fn theme_wnd_proc(
         // SAFETY: `hwnd` is a live window owned by this thread.
         let raw_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ThemeWatcherState;
         // SAFETY: GWLP_USERDATA is either null or points to `ThemeWatcherState` owned by
-        // `run_theme_watcher_thread`; `ThemeUserDataGuard<'a>` clears it before drop.
+        // `run_theme_watcher_thread`; `WindowUserDataGuard<'a, ThemeWatcherState>` clears it before drop.
         let Some(state) = (unsafe { raw_ptr.as_ref() }) else {
             return;
         };

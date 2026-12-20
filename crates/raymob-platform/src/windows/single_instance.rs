@@ -2,7 +2,6 @@
 #![allow(unsafe_code)]
 
 use std::{
-    marker::PhantomData,
     panic::catch_unwind,
     sync::Arc,
     thread::{self, JoinHandle},
@@ -12,25 +11,21 @@ use std::{
 use crossbeam_channel::{Receiver, Sender, bounded};
 use windows::{
     Win32::{
-        Foundation::{
-            ERROR_SUCCESS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, SetLastError,
-            WAIT_EVENT, WPARAM,
-        },
+        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WAIT_EVENT, WPARAM},
         System::{LibraryLoader::GetModuleHandleW, Threading::INFINITE},
         UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, GWLP_USERDATA,
             GetWindowLongPtrW, HWND_MESSAGE, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
-            PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT, RegisterClassExW,
-            SetWindowLongPtrW, TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE,
-            WM_APP, WM_QUIT, WNDCLASSEXW,
+            PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT, TranslateMessage, WINDOW_EX_STYLE,
+            WINDOW_STYLE, WM_APP, WM_QUIT,
         },
     },
-    core::{Error as WinError, HSTRING, PCWSTR},
+    core::HSTRING,
 };
 
 use super::{
     PlatformError,
-    raii::{OwnedHandle, OwnedHwnd, OwnedMutex},
+    raii::{OwnedHandle, OwnedHwnd, OwnedMutex, OwnedWindowClass, WindowUserDataGuard},
 };
 
 pub const DEFAULT_MUTEX_NAME: &str = r"Local\MOB.RayMOB.SingleInstance";
@@ -42,27 +37,6 @@ const WAKE_FIND_DELAY: Duration = Duration::from_millis(10);
 
 struct WakeWindowState {
     wake_tx: Sender<()>,
-}
-
-struct OwnedWindowClass {
-    class_name: HSTRING,
-    instance: HINSTANCE,
-}
-
-impl Drop for OwnedWindowClass {
-    fn drop(&mut self) {
-        // SAFETY: All windows using this class were destroyed before this guard drops.
-        let _ = unsafe { UnregisterClassW(&self.class_name, Some(self.instance)) };
-    }
-}
-
-struct UserDataGuard<'a>(HWND, PhantomData<&'a WakeWindowState>);
-
-impl Drop for UserDataGuard<'_> {
-    fn drop(&mut self) {
-        // SAFETY: Clears GWLP_USERDATA on the window's owning thread before state or HWND drops.
-        let _ = unsafe { SetWindowLongPtrW(self.0, GWLP_USERDATA, 0) };
-    }
 }
 
 /// Guards single-instance ownership and delivers wake signals from secondary launches.
@@ -178,9 +152,10 @@ fn notify_existing_instance(class_name: &HSTRING, window_title: &HSTRING) {
 struct WakeWindowResources<'a> {
     // Struct fields drop in declaration order:
     // 1. Clear GWLP_USERDATA while both HWND and WakeWindowState are live.
-    //    `UserDataGuard<'a>` implements `Drop` and carries `PhantomData<&'a WakeWindowState>`,
-    //    so Rust's `dropck` requires `'a` to strictly outlive `WakeWindowResources<'a>`'s drop.
-    _user_data: UserDataGuard<'a>,
+    //    `WindowUserDataGuard<'a, WakeWindowState>` implements `Drop` and carries
+    //    `PhantomData<&'a WakeWindowState>`, so Rust's `dropck` requires `'a` to strictly
+    //    outlive `WakeWindowResources<'a>`'s drop.
+    _user_data: WindowUserDataGuard<'a, WakeWindowState>,
     // 2. Destroy the HWND before unregistering its window class.
     _hwnd: OwnedHwnd,
     // 3. Unregister the window class once no windows remain.
@@ -241,28 +216,14 @@ fn create_wake_window<'a>(
     let module = unsafe { GetModuleHandleW(None) }?;
     let instance = HINSTANCE(module.0);
 
-    let wc = WNDCLASSEXW {
-        cbSize: u32::try_from(size_of::<WNDCLASSEXW>()).unwrap_or(0),
-        lpfnWndProc: Some(wake_wnd_proc),
-        hInstance: instance,
-        lpszClassName: PCWSTR(class_name.as_ptr()),
-        ..Default::default()
-    };
-    // SAFETY: `wc` is properly initialized and `class_name` stays live through RegisterClassExW.
-    let atom = unsafe { RegisterClassExW(&raw const wc) };
-    if atom == 0 {
-        return Err(WinError::from_win32().into());
-    }
-    let owned_class = OwnedWindowClass {
-        class_name: class_name.clone(),
-        instance,
-    };
+    let owned_class =
+        OwnedWindowClass::register(class_name.clone(), instance, Some(wake_wnd_proc))?;
 
     // SAFETY: Creates a hidden message-only window with the class just registered on this thread.
     let hwnd = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
-            class_name,
+            owned_class.class_name(),
             window_title,
             WINDOW_STYLE(0),
             0,
@@ -271,22 +232,12 @@ fn create_wake_window<'a>(
             0,
             Some(HWND_MESSAGE),
             None,
-            Some(instance),
+            Some(owned_class.instance()),
             None,
         )
     }?;
     let owned_hwnd = OwnedHwnd::new(hwnd).ok_or(PlatformError::InvalidWindowHandle)?;
-
-    // SAFETY: Clears thread error before SetWindowLongPtrW, which returns 0 on both prior-zero and error.
-    unsafe { SetLastError(ERROR_SUCCESS) };
-    let state_ptr = std::ptr::from_ref(state) as isize;
-    // SAFETY: `owned_hwnd` is live on this thread; `UserDataGuard` clears this pointer before `state` drops.
-    let prev = unsafe { SetWindowLongPtrW(owned_hwnd.raw(), GWLP_USERDATA, state_ptr) };
-    // SAFETY: Reads the Win32 error status from SetWindowLongPtrW on this thread.
-    if prev == 0 && unsafe { GetLastError() } != ERROR_SUCCESS {
-        return Err(WinError::from_win32().into());
-    }
-    let user_data = UserDataGuard(owned_hwnd.raw(), PhantomData);
+    let user_data = WindowUserDataGuard::install(owned_hwnd.raw(), state)?;
 
     Ok(WakeWindowResources {
         _user_data: user_data,
@@ -309,9 +260,9 @@ unsafe extern "system" fn wake_wnd_proc(
         let raw_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WakeWindowState;
         // SAFETY: GWLP_USERDATA is either null or points to the heap-allocated `WakeWindowState`
         // (`Box<WakeWindowState>`) owned by `run_wake_thread` on this thread;
-        // `UserDataGuard<'a>` implements `Drop` with `PhantomData<&'a WakeWindowState>`, so Rust's
-        // drop checker enforces that `UserDataGuard` clears GWLP_USERDATA to 0 before HWND
-        // destruction or `state` drop.
+        // `WindowUserDataGuard<'a, WakeWindowState>` implements `Drop` with
+        // `PhantomData<&'a WakeWindowState>`, so Rust's drop checker enforces that
+        // `WindowUserDataGuard` clears GWLP_USERDATA to 0 before HWND destruction or `state` drop.
         if let Some(state) = unsafe { raw_ptr.as_ref() } {
             let _ = state.wake_tx.try_send(());
         }
@@ -382,7 +333,9 @@ mod tests {
             create_wake_window(class_name, window_title, state)
         }
 
-        assert!(std::mem::needs_drop::<UserDataGuard<'_>>());
+        assert!(std::mem::needs_drop::<
+            WindowUserDataGuard<'_, WakeWindowState>,
+        >());
 
         let (wake_tx, _wake_rx) = bounded(1);
         let state = Box::new(WakeWindowState { wake_tx });

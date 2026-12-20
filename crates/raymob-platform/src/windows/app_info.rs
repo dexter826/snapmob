@@ -824,25 +824,28 @@ fn resolve_appx_logo_variant_in_dir(parent_dir: &Path, stem: &str, ext: &str) ->
 fn score_appx_logo_qualifiers(qualifiers: &str) -> i32 {
     let mut penalty = 0i32;
     if qualifiers.contains("contrast-") {
-        penalty += 10_000;
+        penalty = penalty.saturating_add(10_000);
     }
     if !qualifiers.contains("altform-unplated") {
-        penalty += 20;
+        penalty = penalty.saturating_add(20);
     }
 
     if let Some(size) = parse_qualifier_number(qualifiers, "targetsize-") {
-        let diff = (size - 32).abs();
+        let diff = i32::try_from(size.abs_diff(32)).unwrap_or(i32::MAX);
         let upscale_penalty = if size < 32 { 200 } else { 0 };
-        return penalty + diff + upscale_penalty;
+        return penalty.saturating_add(diff).saturating_add(upscale_penalty);
     }
     if let Some(scale) = parse_qualifier_number(qualifiers, "scale-") {
         // Base Square44x44Logo at scale-100 is 44px; prefer scale-100..200 closest to 100.
-        let approx_px = (44 * scale) / 100;
-        let diff = (approx_px - 32).abs();
+        let approx_px = scale.saturating_mul(44) / 100;
+        let diff = i32::try_from(approx_px.abs_diff(32)).unwrap_or(i32::MAX);
         let upscale_penalty = if approx_px < 32 { 200 } else { 0 };
-        return penalty + 50 + diff + upscale_penalty;
+        return penalty
+            .saturating_add(50)
+            .saturating_add(diff)
+            .saturating_add(upscale_penalty);
     }
-    penalty + 500
+    penalty.saturating_add(500)
 }
 
 fn parse_qualifier_number(qualifiers: &str, key: &str) -> Option<i32> {
@@ -965,6 +968,30 @@ mod tests {
         assert_eq!(
             resolve_appx_logo_variant_in_dir(only_exact.path(), "Logo", "png"),
             None
+        );
+    }
+
+    #[test]
+    fn test_score_appx_logo_qualifiers_saturates_large_values() {
+        let huge_scale = score_appx_logo_qualifiers("scale-100000000");
+        let normal_scale = score_appx_logo_qualifiers("scale-100");
+        assert!(
+            normal_scale < huge_scale,
+            "normal scale-100 ({normal_scale}) must rank better than huge scale ({huge_scale})"
+        );
+
+        let huge_target = score_appx_logo_qualifiers("targetsize-2147483647");
+        let exact_target = score_appx_logo_qualifiers("targetsize-32_altform-unplated");
+        assert!(exact_target < huge_target);
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        fs::write(temp.path().join("Logo.scale-100000000.png"), b"a").expect("write huge scale");
+        fs::write(temp.path().join("Logo.scale-100.png"), b"b").expect("write normal scale");
+        let chosen = resolve_appx_logo_variant_in_dir(temp.path(), "Logo", "png")
+            .expect("selects variant without overflowing");
+        assert_eq!(
+            chosen.file_name().and_then(OsStr::to_str),
+            Some("Logo.scale-100.png")
         );
     }
 

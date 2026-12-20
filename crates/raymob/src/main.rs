@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
@@ -36,7 +37,7 @@ mod desktop {
 
     use crate::{
         coordinator::{AppCoordinator, CoordinatorInit, UiCommand, UiEvent, UiNotification},
-        tray::{OpenPopup, OpenSettings, QuitApp, TogglePause, TrayController},
+        tray::{OpenPopup, OpenSettings, QuitApp, TogglePause, TogglePopup, TrayController},
         ui::{
             theme::ThemePalette,
             views::main_popup::{CommandSender, HideCallback, MainPopupView},
@@ -340,6 +341,7 @@ mod desktop {
                 system_is_dark: opened.system_is_dark,
             });
 
+            cx.on_action(on_toggle_popup_action);
             cx.on_action(on_open_popup_action);
             cx.on_action(on_toggle_pause_action);
             cx.on_action(on_open_settings_action);
@@ -522,12 +524,12 @@ mod desktop {
                 Ok(()) => {}
                 Err(PlatformError::ForegroundDenied) => {
                     let _ = cx.update(|cx| {
-                        view_on_fail.update(cx, |view, cx| view.on_popup_hidden_external(None, cx));
+                        view_on_fail.update(cx, MainPopupView::on_popup_show_failed);
                     });
                 }
                 Err(error) => {
                     let _ = cx.update(|cx| {
-                        view_on_fail.update(cx, |view, cx| view.on_popup_hidden_external(None, cx));
+                        view_on_fail.update(cx, MainPopupView::on_popup_show_failed);
                     });
                     show_error(&format!("Could not show RayMOB:\n{error:#}"));
                 }
@@ -609,8 +611,12 @@ mod desktop {
         );
     }
 
-    fn on_open_popup_action(_: &OpenPopup, cx: &mut App) {
+    fn on_toggle_popup_action(_: &TogglePopup, cx: &mut App) {
         toggle_popup_with_target(None, cx);
+    }
+
+    fn on_open_popup_action(_: &OpenPopup, cx: &mut App) {
+        show_popup_with_target(None, cx);
     }
 
     fn on_toggle_pause_action(_: &TogglePause, cx: &mut App) {

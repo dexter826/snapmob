@@ -224,7 +224,7 @@ fn type_specific_row(payload: &ClipPayload) -> Option<(&'static str, String)> {
                 .as_str()
                 .split_once("://")
                 .map_or(url.as_str(), |(_, rest)| {
-                    rest.split('/').next().unwrap_or(rest)
+                    rest.split(['/', '?', '#']).next().unwrap_or(rest)
                 });
             Some(("Domain", host.to_owned()))
         }
@@ -306,5 +306,28 @@ mod tests {
         );
         assert_eq!(format_byte_size(412 * 1024), "412 KB");
         assert_eq!(format_byte_size(2 * 1024 * 1024), "2.0 MB");
+    }
+
+    #[test]
+    fn test_link_domain_extraction_strips_path_query_and_fragment() {
+        use raymob_core::domain::{ClipPayload, HttpUrl};
+
+        use super::type_specific_row;
+
+        for raw in [
+            "https://example.com",
+            "https://example.com/docs/guide?ref=1#top",
+            "https://example.com?ref=1",
+            "https://example.com#section",
+        ] {
+            let payload = ClipPayload::Link {
+                url: HttpUrl::parse(raw).expect("valid http url"),
+            };
+            assert_eq!(
+                type_specific_row(&payload),
+                Some(("Domain", "example.com".to_owned())),
+                "unexpected domain extracted from {raw}"
+            );
+        }
     }
 }

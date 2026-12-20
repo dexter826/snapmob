@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<!-- Post-link manifest for the Phase 1 test executable and the MSI payload. -->
+<!-- Post-link application manifest embedded into raymob.exe for PerMonitorV2 DPI and Common Controls v6. -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
     <assemblyIdentity type="win32" name="MOB.RayMOB" version="0.1.0.0" processorArchitecture="amd64" />
     <dependency>

@@ -1,4 +1,4 @@
-use std::{collections::HashMap, rc::Rc, sync::Arc};
+use std::{collections::HashMap, rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{
     App, ClickEvent, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent, Modifiers,
@@ -14,7 +14,7 @@ use raymob_core::{
 use raymob_platform::{WinWindowController, WindowTarget};
 
 use crate::{
-    coordinator::{AppStateSnapshot, UiCommand, UiEvent, UiNotification},
+    coordinator::{AppStateSnapshot, NotificationKind, UiCommand, UiEvent, UiNotification},
     ui::{
         components::{
             action_panel::{
@@ -116,6 +116,35 @@ pub const fn should_render_settings_body(
         || (matches!(active_overlay, ActiveOverlay::ConfirmDeleteAll) && confirm_return_to_settings)
 }
 
+/// Returns whether the footer should show the paste hint and clickable `Actions [^K]` button.
+#[must_use]
+pub const fn footer_shows_actions(
+    active_overlay: ActiveOverlay,
+    confirm_return_to_settings: bool,
+) -> bool {
+    !should_render_settings_body(active_overlay, confirm_return_to_settings)
+        && matches!(
+            active_overlay,
+            ActiveOverlay::None | ActiveOverlay::ActionPanel
+        )
+}
+
+/// Returns how long a transient footer notification stays visible before auto-dismissing.
+#[must_use]
+pub const fn notification_dismiss_duration(kind: NotificationKind) -> Duration {
+    match kind {
+        NotificationKind::Info => Duration::from_secs(4),
+        NotificationKind::Warning | NotificationKind::Error => Duration::from_secs(7),
+    }
+}
+
+/// Returns whether hiding the popup should clear the current notification.
+/// Notifications that arrived while hidden stay preserved until the user opens the popup.
+#[must_use]
+pub const fn should_clear_notification_on_hide(seen_while_visible: bool) -> bool {
+    seen_while_visible
+}
+
 /// Resolves `Esc` / `Ctrl+W`: closes any active overlay without hiding the main window,
 /// and hides the window only when already on the base view.
 #[must_use]
@@ -161,6 +190,8 @@ pub struct MainPopupView {
     image_preview: ImagePreviewState,
     icon_cache: HashMap<String, Arc<RenderImage>>,
     notification: Option<UiNotification>,
+    notification_generation: u64,
+    notification_seen_while_visible: bool,
     appearance: AppearanceConfig,
     system_is_dark: bool,
     backdrop_active: bool,
@@ -232,6 +263,8 @@ impl MainPopupView {
             image_preview: ImagePreviewState::Loading,
             icon_cache: HashMap::new(),
             notification: None,
+            notification_generation: 0,
+            notification_seen_while_visible: false,
             appearance,
             system_is_dark,
             backdrop_active,
@@ -361,12 +394,21 @@ impl MainPopupView {
         self.active_target = target;
         self.active_target_name = None;
         self.set_overlay(ActiveOverlay::None);
-        self.confirm_dialog_state = None;
-        self.confirm_return_to_settings = false;
-        self.settings_state.is_recording_hotkey = false;
-        self.settings_state.hotkey_error = None;
+        self.clear_transient_overlay_state();
         self.query.clear();
         self.filter = TypeFilter::All;
+
+        if let Some(kind) = self.notification.as_ref().map(|notice| notice.kind)
+            && !self.notification_seen_while_visible
+        {
+            self.notification_seen_while_visible = true;
+            self.notification_generation = self.notification_generation.wrapping_add(1);
+            Self::schedule_notification_dismiss(
+                self.notification_generation,
+                notification_dismiss_duration(kind),
+                cx,
+            );
+        }
 
         self.search_input
             .update(cx, |state, cx| state.set_value("", window, cx));
@@ -381,11 +423,20 @@ impl MainPopupView {
         self.settings_state
             .sync_from_config(&self.config, window, cx);
         self.pending_settings_input_sync = false;
-        self.confirm_dialog_state = None;
-        self.confirm_return_to_settings = false;
+        self.clear_transient_overlay_state();
         self.set_overlay(ActiveOverlay::Settings);
         window.focus(&self.focus_handle);
         cx.notify();
+    }
+
+    /// Reverts visibility when Win32 `show()` fails (e.g. `ForegroundDenied`) without discarding
+    /// a pending notification that the user never got to see.
+    pub fn on_popup_show_failed(&mut self, cx: &mut Context<Self>) {
+        if self.notification.is_some() {
+            self.notification_seen_while_visible = false;
+            self.notification_generation = self.notification_generation.wrapping_add(1);
+        }
+        self.on_popup_hidden_external(None, cx);
     }
 
     pub fn on_popup_hidden_external(
@@ -398,10 +449,10 @@ impl MainPopupView {
         }
         self.clear_preview_on_hide(window, cx);
         self.popup_visible = false;
-        self.confirm_dialog_state = None;
-        self.confirm_return_to_settings = false;
-        self.settings_state.is_recording_hotkey = false;
-        self.settings_state.hotkey_error = None;
+        if should_clear_notification_on_hide(self.notification_seen_while_visible) {
+            self.clear_notification();
+        }
+        self.clear_transient_overlay_state();
         self.set_overlay(ActiveOverlay::None);
         (self.send_command)(UiCommand::PopupHidden);
         cx.notify();
@@ -492,8 +543,7 @@ impl MainPopupView {
             }
             UiEvent::PasteCompleted { notification, .. } => {
                 if let Some(notice) = notification {
-                    self.notification = Some(notice);
-                    cx.notify();
+                    self.set_notification(notice, cx);
                 }
             }
             UiEvent::PauseChanged { is_paused } => {
@@ -501,8 +551,7 @@ impl MainPopupView {
                 cx.notify();
             }
             UiEvent::Notification(notice) => {
-                self.notification = Some(notice);
-                cx.notify();
+                self.set_notification(notice, cx);
             }
         }
     }
@@ -626,6 +675,45 @@ impl MainPopupView {
         self.replace_image_preview(ImagePreviewState::Loading, window, cx);
     }
 
+    fn clear_notification(&mut self) {
+        self.notification = None;
+        self.notification_seen_while_visible = false;
+        self.notification_generation = self.notification_generation.wrapping_add(1);
+    }
+
+    fn set_notification(&mut self, notice: UiNotification, cx: &mut Context<Self>) {
+        let duration = notification_dismiss_duration(notice.kind);
+        self.notification = Some(notice);
+        self.notification_generation = self.notification_generation.wrapping_add(1);
+        if self.popup_visible {
+            self.notification_seen_while_visible = true;
+            Self::schedule_notification_dismiss(self.notification_generation, duration, cx);
+        } else {
+            self.notification_seen_while_visible = false;
+        }
+        cx.notify();
+    }
+
+    fn schedule_notification_dismiss(generation: u64, duration: Duration, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(duration).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.notification_generation == generation {
+                    view.clear_notification();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn clear_transient_overlay_state(&mut self) {
+        self.confirm_dialog_state = None;
+        self.confirm_return_to_settings = false;
+        self.settings_state.is_recording_hotkey = false;
+        self.settings_state.hotkey_error = None;
+    }
+
     fn set_overlay(&mut self, overlay: ActiveOverlay) {
         self.active_overlay = overlay;
         if let Some(controller) = &self.window_controller {
@@ -636,10 +724,7 @@ impl MainPopupView {
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (next_overlay, _) =
             resolve_overlay_dismiss(self.active_overlay, self.confirm_return_to_settings);
-        self.confirm_dialog_state = None;
-        self.confirm_return_to_settings = false;
-        self.settings_state.is_recording_hotkey = false;
-        self.settings_state.hotkey_error = None;
+        self.clear_transient_overlay_state();
         self.set_overlay(next_overlay);
         if next_overlay == ActiveOverlay::Settings {
             window.focus(&self.focus_handle);
@@ -654,10 +739,7 @@ impl MainPopupView {
             self.close_overlay(window, cx);
         } else {
             self.type_filter_state = TypeFilterPopoverState::from_active(self.filter);
-            self.confirm_dialog_state = None;
-            self.confirm_return_to_settings = false;
-            self.settings_state.is_recording_hotkey = false;
-            self.settings_state.hotkey_error = None;
+            self.clear_transient_overlay_state();
             self.set_overlay(ActiveOverlay::TypeFilter);
             window.focus(&self.focus_handle);
             cx.notify();
@@ -681,15 +763,20 @@ impl MainPopupView {
     }
 
     fn toggle_action_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(
+            self.active_overlay,
+            ActiveOverlay::Settings
+                | ActiveOverlay::ConfirmDeletePinned(_)
+                | ActiveOverlay::ConfirmDeleteAll
+        ) {
+            return;
+        }
         if self.active_overlay == ActiveOverlay::ActionPanel {
             self.close_overlay(window, cx);
         } else {
             self.action_filter_query.clear();
             self.action_panel_state.reset();
-            self.confirm_dialog_state = None;
-            self.confirm_return_to_settings = false;
-            self.settings_state.is_recording_hotkey = false;
-            self.settings_state.hotkey_error = None;
+            self.clear_transient_overlay_state();
             self.action_filter_input
                 .update(cx, |state, cx| state.set_value("", window, cx));
             self.set_overlay(ActiveOverlay::ActionPanel);
@@ -709,9 +796,8 @@ impl MainPopupView {
             ConfirmDialogKind::DeletePinned(id) => ActiveOverlay::ConfirmDeletePinned(id),
             ConfirmDialogKind::DeleteAll => ActiveOverlay::ConfirmDeleteAll,
         };
+        self.clear_transient_overlay_state();
         self.confirm_return_to_settings = return_to_settings;
-        self.settings_state.is_recording_hotkey = false;
-        self.settings_state.hotkey_error = None;
         self.confirm_dialog_state = Some(ConfirmDialogState::new(kind));
         self.set_overlay(overlay);
         window.focus(&self.focus_handle);
@@ -946,10 +1032,10 @@ impl MainPopupView {
     ) {
         self.clear_preview_on_hide(window, cx);
         self.popup_visible = false;
-        self.confirm_dialog_state = None;
-        self.confirm_return_to_settings = false;
-        self.settings_state.is_recording_hotkey = false;
-        self.settings_state.hotkey_error = None;
+        if should_clear_notification_on_hide(self.notification_seen_while_visible) {
+            self.clear_notification();
+        }
+        self.clear_transient_overlay_state();
         self.set_overlay(ActiveOverlay::None);
         let hide_cb = Rc::clone(&self.hide_and_send);
         hide_cb(after_hide, cx);
@@ -996,7 +1082,7 @@ impl MainPopupView {
         }
         let id = entry.id;
         let target = self.active_target;
-        self.notification = None;
+        self.clear_notification();
         self.hide_popup(
             Some(UiCommand::Paste { id, mode, target }),
             Some(window),
@@ -1008,7 +1094,7 @@ impl MainPopupView {
         let Some(id) = self.list_state.selected_id() else {
             return;
         };
-        self.notification = None;
+        self.clear_notification();
         self.hide_popup(Some(UiCommand::CopyOnly { id }), Some(window), cx);
     }
 
@@ -1556,6 +1642,8 @@ impl Render for MainPopupView {
         let palette = self.palette;
         let surface_bg = palette.window_surface(self.backdrop_active);
         let has_selection = self.list_state.selected_id().is_some();
+        let show_actions =
+            footer_shows_actions(self.active_overlay, self.confirm_return_to_settings);
 
         let body = if show_settings {
             self.render_settings_body(cx)
@@ -1585,6 +1673,7 @@ impl Render for MainPopupView {
                 has_selection,
                 self.is_paused,
                 self.active_overlay == ActiveOverlay::ActionPanel,
+                show_actions,
                 self.notification.as_ref(),
                 &palette,
                 cx.listener(|this, _event, window, cx| {
@@ -1777,5 +1866,48 @@ mod tests {
             resolve_overlay_dismiss(ActiveOverlay::ConfirmDeleteAll, false),
             (ActiveOverlay::None, EscapeOutcome::CloseOverlay)
         );
+    }
+
+    #[test]
+    fn test_footer_shows_actions_hides_for_settings_and_confirm() {
+        use super::footer_shows_actions;
+
+        let pinned_id = ClipId::new(7).expect("positive id");
+        assert!(footer_shows_actions(ActiveOverlay::None, false));
+        assert!(footer_shows_actions(ActiveOverlay::ActionPanel, false));
+        assert!(!footer_shows_actions(ActiveOverlay::TypeFilter, false));
+        assert!(!footer_shows_actions(ActiveOverlay::Settings, false));
+        assert!(!footer_shows_actions(
+            ActiveOverlay::ConfirmDeletePinned(pinned_id),
+            false
+        ));
+        assert!(!footer_shows_actions(
+            ActiveOverlay::ConfirmDeleteAll,
+            false
+        ));
+        assert!(!footer_shows_actions(ActiveOverlay::ConfirmDeleteAll, true));
+    }
+
+    #[test]
+    fn test_notification_dismiss_duration_and_hide_policy() {
+        use std::time::Duration;
+
+        use super::{notification_dismiss_duration, should_clear_notification_on_hide};
+        use crate::coordinator::NotificationKind;
+
+        assert_eq!(
+            notification_dismiss_duration(NotificationKind::Info),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            notification_dismiss_duration(NotificationKind::Warning),
+            Duration::from_secs(7)
+        );
+        assert_eq!(
+            notification_dismiss_duration(NotificationKind::Error),
+            Duration::from_secs(7)
+        );
+        assert!(!should_clear_notification_on_hide(false));
+        assert!(should_clear_notification_on_hide(true));
     }
 }

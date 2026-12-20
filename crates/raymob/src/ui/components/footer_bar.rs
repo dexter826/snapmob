@@ -7,11 +7,13 @@ use crate::{
     ui::theme::ThemePalette,
 };
 
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 pub fn render_footer_bar(
     active_target_name: Option<&str>,
     has_selection: bool,
     is_paused: bool,
     is_actions_open: bool,
+    show_actions: bool,
     notification: Option<&UiNotification>,
     palette: &ThemePalette,
     on_actions_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -27,6 +29,19 @@ pub fn render_footer_bar(
         render_brand_status(is_paused, palette).into_any_element()
     };
 
+    let right_hints = if show_actions {
+        render_action_hints(
+            &paste_label,
+            has_selection,
+            is_actions_open,
+            palette,
+            on_actions_click,
+        )
+        .into_any_element()
+    } else {
+        render_close_hint(palette).into_any_element()
+    };
+
     div()
         .h(px(36.0))
         .w_full()
@@ -37,13 +52,22 @@ pub fn render_footer_bar(
         .justify_between()
         .gap_3()
         .child(left_status)
-        .child(render_action_hints(
-            &paste_label,
-            has_selection,
-            is_actions_open,
-            palette,
-            on_actions_click,
-        ))
+        .child(right_hints)
+}
+
+fn render_close_hint(palette: &ThemePalette) -> impl IntoElement {
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .child(keycap("Esc", palette))
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(palette.text_muted)
+                .child("to close"),
+        )
 }
 
 fn render_notification_pill(notice: &UiNotification, palette: &ThemePalette) -> impl IntoElement {

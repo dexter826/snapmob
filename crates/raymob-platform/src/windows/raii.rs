@@ -23,8 +23,9 @@ use windows::{
         UI::{
             Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey},
             WindowsAndMessaging::{
-                DestroyIcon, DestroyWindow, GetIconInfo, HHOOK, HICON, ICONINFO, RegisterClassExW,
-                UnhookWindowsHookEx, UnregisterClassW, WNDCLASSEXW, WNDPROC,
+                DestroyIcon, DestroyWindow, GWLP_USERDATA, GetIconInfo, HHOOK, HICON, ICONINFO,
+                RegisterClassExW, SetWindowLongPtrW, UnhookWindowsHookEx, UnregisterClassW,
+                WNDCLASSEXW, WNDPROC,
             },
         },
     },
@@ -180,6 +181,43 @@ impl Drop for OwnedWindowClass {
     fn drop(&mut self) {
         // SAFETY: All windows using this class are destroyed before this guard drops.
         let _ = unsafe { UnregisterClassW(&self.class_name, Some(self.instance)) };
+    }
+}
+
+/// RAII guard binding `GWLP_USERDATA` on `hwnd` to `&'a T` and clearing it to `0` on drop.
+///
+/// Deliberately omits `#[may_dangle]` so Rust's drop checker (`dropck_outlives`) enforces that
+/// `T` strictly outlives this guard's drop.
+pub(super) struct WindowUserDataGuard<'a, T> {
+    hwnd: HWND,
+    _state: PhantomData<&'a T>,
+    _not_send_sync: PhantomData<*mut ()>,
+}
+
+impl<'a, T> WindowUserDataGuard<'a, T> {
+    pub(super) fn install(hwnd: HWND, state: &'a T) -> Result<Self> {
+        // SAFETY: Clears thread error before SetWindowLongPtrW, which returns 0 on both
+        // prior-zero and error.
+        unsafe { SetLastError(ERROR_SUCCESS) };
+        let state_ptr = std::ptr::from_ref(state) as isize;
+        // SAFETY: `hwnd` is live on this thread; Drop clears GWLP_USERDATA before `state` drops.
+        let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr) };
+        // SAFETY: Reads the Win32 error status recorded by SetWindowLongPtrW on this thread.
+        if prev == 0 && unsafe { GetLastError() } != ERROR_SUCCESS {
+            return Err(Error::from_win32());
+        }
+        Ok(Self {
+            hwnd,
+            _state: PhantomData,
+            _not_send_sync: PhantomData,
+        })
+    }
+}
+
+impl<T> Drop for WindowUserDataGuard<'_, T> {
+    fn drop(&mut self) {
+        // SAFETY: Clears GWLP_USERDATA on the window's owning thread before state or HWND drops.
+        let _ = unsafe { SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0) };
     }
 }
 

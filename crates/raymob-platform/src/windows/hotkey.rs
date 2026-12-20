@@ -35,28 +35,28 @@ use windows::{
                 VK_UP, VK_V,
             },
             WindowsAndMessaging::{
-                CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-                GetForegroundWindow, HC_ACTION, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
-                LLKHF_INJECTED, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
-                PeekMessageW, PostMessageW, QS_ALLINPUT, SetWindowsHookExW, TranslateMessage,
-                WH_KEYBOARD_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_HOTKEY, WM_KEYDOWN,
-                WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+                CallNextHookEx, CreateWindowExW, DispatchMessageW, GetForegroundWindow, HC_ACTION,
+                HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, MSG,
+                MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
+                PostMessageW, QS_ALLINPUT, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL,
+                WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_QUIT,
+                WM_SYSKEYDOWN, WM_SYSKEYUP,
             },
         },
     },
-    core::{HSTRING, w},
+    core::w,
 };
 
 use super::{
     PlatformError, WindowTarget,
-    raii::{OwnedHandle, OwnedHhook, OwnedHotKey, OwnedHwnd, OwnedWindowClass},
+    raii::{OwnedHandle, OwnedHhook, OwnedHotKey, OwnedHwnd},
 };
 
 const HOTKEY_ID: i32 = 1;
 const WM_REBIND: u32 = WM_APP + 1;
 const REBIND_TIMEOUT: Duration = Duration::from_secs(5);
 
-static HOTKEY_CLASS_COUNTER: AtomicU64 = AtomicU64::new(1);
+static REBIND_CMD_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy)]
 #[allow(
@@ -182,15 +182,9 @@ pub(crate) fn hotkey_modifiers_to_win32(modifiers: &[HotkeyModifier]) -> HOT_KEY
     flags
 }
 
-#[derive(Clone)]
-enum HookAction {
-    LegacyToggle(Sender<()>),
-    ManagedEvent(Sender<HotkeyEvent<WindowTarget>>),
-}
-
 struct HookState {
     shortcut: ShortcutState,
-    action: HookAction,
+    events_tx: Sender<HotkeyEvent<WindowTarget>>,
 }
 
 struct ShortcutState {
@@ -315,60 +309,8 @@ fn key_down(vk: u32) -> bool {
     })
 }
 
-/// Phase 1 legacy low-level `Win+V` hook worker. Dropping it wakes and joins the worker.
-pub struct Hotkey {
-    stop: Arc<OwnedHandle>,
-    worker: Option<JoinHandle<()>>,
-}
-
-impl Hotkey {
-    /// Installs the `Win+V` shortcut and returns a receiver of toggle notifications.
-    ///
-    /// # Errors
-    /// Returns an error if the worker, shutdown event, or hook cannot be created.
-    pub fn start() -> Result<(Self, Receiver<()>), PlatformError> {
-        let stop = Arc::new(OwnedHandle::event()?);
-        let worker_stop = Arc::clone(&stop);
-        let (toggle, receiver) = unbounded();
-        let (ready, started) = bounded(1);
-        let worker = thread::Builder::new()
-            .name("raymob-hotkey".into())
-            .spawn(move || {
-                match install_ll_hook(RawKeyChord::WIN_V, HookAction::LegacyToggle(toggle)) {
-                    Ok((_registration, _hook)) => {
-                        if ready.send(Ok(())).is_ok() {
-                            run_legacy_message_loop(&worker_stop);
-                        }
-                    }
-                    Err(error) => {
-                        let _ = ready.send(Err(error));
-                    }
-                }
-            })
-            .map_err(PlatformError::HotkeyThread)?;
-        let hotkey = Self {
-            stop,
-            worker: Some(worker),
-        };
-        started
-            .recv()
-            .map_err(|_| PlatformError::HotkeyThreadStopped)??;
-        Ok((hotkey, receiver))
-    }
-}
-
-impl Drop for Hotkey {
-    fn drop(&mut self) {
-        let Some(worker) = self.worker.take() else {
-            return;
-        };
-        if self.stop.signal().is_ok() {
-            let _ = worker.join();
-        }
-    }
-}
-
 struct RebindCommand {
+    id: u64,
     chord: HotkeyChord,
     reply: Sender<Result<HotkeyBackendKind, PlatformError>>,
 }
@@ -466,19 +408,24 @@ impl HotkeyManager for WinHotkeyManager {
     fn rebind(&self, chord: &HotkeyChord) -> Result<HotkeyBackendKind, Self::Error> {
         let _ = RawKeyChord::try_from_chord(chord)?;
         let (reply_tx, reply_rx) = bounded(1);
+        let cmd_id = REBIND_CMD_COUNTER.fetch_add(1, Ordering::Relaxed);
         self.commands.lock().push_back(RebindCommand {
+            id: cmd_id,
             chord: chord.clone(),
             reply: reply_tx,
         });
         // SAFETY: `command_hwnd` is the live message-only window owned by the hotkey worker thread.
-        unsafe {
+        if let Err(err) = unsafe {
             PostMessageW(
                 Some(self.command_hwnd.as_hwnd()),
                 WM_REBIND,
                 WPARAM(0),
                 LPARAM(0),
             )
-        }?;
+        } {
+            self.commands.lock().retain(|cmd| cmd.id != cmd_id);
+            return Err(err.into());
+        }
         reply_rx
             .recv_timeout(REBIND_TIMEOUT)
             .map_err(|_| PlatformError::HotkeyThreadStopped)?
@@ -496,26 +443,17 @@ impl Drop for WinHotkeyManager {
     }
 }
 
-struct HotkeyWindowResources {
-    // Drop order: destroy HWND before unregistering its window class.
-    hwnd: OwnedHwnd,
-    _class: OwnedWindowClass,
-}
-
-fn create_hotkey_message_window() -> Result<HotkeyWindowResources, PlatformError> {
+fn create_hotkey_message_window() -> Result<OwnedHwnd, PlatformError> {
     // SAFETY: Passing None returns the HMODULE of the current executable, valid until process exit.
     let module = unsafe { GetModuleHandleW(None) }?;
     let instance = HINSTANCE(module.0);
-    let seq = HOTKEY_CLASS_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let class_name = HSTRING::from(format!("RayMOB.Hotkey.{}.{seq}", std::process::id()));
-    let owned_class =
-        OwnedWindowClass::register(class_name, instance, Some(hotkey_message_wnd_proc))?;
 
-    // SAFETY: Creates a hidden message-only window for WM_HOTKEY and WM_REBIND on this thread.
+    // SAFETY: Creates a hidden message-only window using the built-in STATIC class for WM_HOTKEY
+    // and WM_REBIND on this thread without registering a custom WndProc.
     let hwnd = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
-            owned_class.class_name(),
+            w!("STATIC"),
             w!("RayMOB.HotkeyWindow"),
             WINDOW_STYLE(0),
             0,
@@ -524,25 +462,11 @@ fn create_hotkey_message_window() -> Result<HotkeyWindowResources, PlatformError
             0,
             Some(HWND_MESSAGE),
             None,
-            Some(owned_class.instance()),
+            Some(instance),
             None,
         )
     }?;
-    let owned_hwnd = OwnedHwnd::new(hwnd).ok_or(PlatformError::InvalidWindowHandle)?;
-    Ok(HotkeyWindowResources {
-        hwnd: owned_hwnd,
-        _class: owned_class,
-    })
-}
-
-unsafe extern "system" fn hotkey_message_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    // SAFETY: Default window procedure safely handles all messages for our message-only window.
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    OwnedHwnd::new(hwnd).ok_or(PlatformError::InvalidWindowHandle)
 }
 
 fn install_binding(
@@ -554,8 +478,7 @@ fn install_binding(
     let kind = select_backend(chord);
     match kind {
         HotkeyBackendKind::LowLevelHook => {
-            let (registration, hook) =
-                install_ll_hook(raw, HookAction::ManagedEvent(events_tx.clone()))?;
+            let (registration, hook) = install_ll_hook(raw, events_tx.clone())?;
             Ok((
                 ActiveBinding::LowLevelHook {
                     _hook: hook,
@@ -594,13 +517,13 @@ fn run_managed_hotkey_thread(
             return;
         }
     };
-    let Some(command_target) = WindowTarget::from_hwnd(window.hwnd.raw()) else {
+    let Some(command_target) = WindowTarget::from_hwnd(window.raw()) else {
         let _ = ready_tx.send(Err(PlatformError::InvalidWindowHandle));
         return;
     };
 
     let (initial_binding, initial_kind) =
-        match install_binding(window.hwnd.raw(), &active_chord, events_tx) {
+        match install_binding(window.raw(), &active_chord, events_tx) {
             Ok(pair) => pair,
             Err(err) => {
                 let _ = ready_tx.send(Err(err));
@@ -644,7 +567,7 @@ fn run_managed_hotkey_thread(
                     // Release the previous binding before installing the new one so switching
                     // between RegisterHotKey and WH_KEYBOARD_LL (or same chord) cannot collide.
                     active_binding = None;
-                    match install_binding(window.hwnd.raw(), &cmd.chord, events_tx) {
+                    match install_binding(window.raw(), &cmd.chord, events_tx) {
                         Ok((new_binding, new_kind)) => {
                             active_binding = Some(new_binding);
                             active_chord = cmd.chord;
@@ -653,7 +576,7 @@ fn run_managed_hotkey_thread(
                         }
                         Err(err) => {
                             if let Ok((rollback_binding, rollback_kind)) =
-                                install_binding(window.hwnd.raw(), &active_chord, events_tx)
+                                install_binding(window.raw(), &active_chord, events_tx)
                             {
                                 active_binding = Some(rollback_binding);
                                 *active_backend.lock() = rollback_kind;
@@ -676,7 +599,7 @@ fn run_managed_hotkey_thread(
 
 fn install_ll_hook(
     target: RawKeyChord,
-    action: HookAction,
+    events_tx: Sender<HotkeyEvent<WindowTarget>>,
 ) -> Result<(HookRegistration, OwnedHhook), PlatformError> {
     let registration = HookRegistration::claim()?;
     // SAFETY: A null module name borrows the current executable module until process exit.
@@ -698,34 +621,9 @@ fn install_ll_hook(
             target_down: key_down(target.vk),
             target_consumed: false,
         },
-        action,
+        events_tx,
     });
     Ok((registration, hook))
-}
-
-fn run_legacy_message_loop(stop: &OwnedHandle) {
-    let handles = [stop.raw()];
-    let mut message = MSG::default();
-    loop {
-        // SAFETY: The shutdown event remains live throughout the wait.
-        let ready = unsafe {
-            MsgWaitForMultipleObjectsEx(Some(&handles), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
-        };
-        if ready != WAIT_EVENT(1) {
-            return;
-        }
-        // SAFETY: message is a valid output and no HWND filter is used.
-        if unsafe { PeekMessageW(&raw mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
-            if message.message == WM_QUIT {
-                return;
-            }
-            // SAFETY: Win32 just initialized the message for this thread.
-            unsafe {
-                let _ = TranslateMessage(&raw const message);
-                DispatchMessageW(&raw const message);
-            }
-        }
-    }
 }
 
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -753,7 +651,7 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool) -> bool {
     let Some(state) = HOOK_STATE.get() else {
         return false;
     };
-    let action = {
+    let events_tx = {
         let mut lock = state.lock();
         let Some(hook) = lock.as_mut() else {
             return false;
@@ -761,7 +659,7 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool) -> bool {
         match hook.shortcut.event(key, down) {
             KeyDisposition::Forward => return false,
             KeyDisposition::Consume => return true,
-            KeyDisposition::Candidate => hook.action.clone(),
+            KeyDisposition::Candidate => hook.events_tx.clone(),
         }
     };
 
@@ -772,11 +670,7 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool) -> bool {
     if !cancel_start_menu() {
         return false;
     }
-    let delivered = match action {
-        HookAction::LegacyToggle(tx) => tx.send(()).is_ok(),
-        HookAction::ManagedEvent(tx) => tx.send(HotkeyEvent { target }).is_ok(),
-    };
-    if !delivered {
+    if events_tx.send(HotkeyEvent { target }).is_err() {
         return false;
     }
     if let Some(hook) = state.lock().as_mut() {

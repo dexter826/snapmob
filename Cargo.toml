@@ -28,7 +28,6 @@ smol = "2"
 thiserror = "2"
 toml = "0.9"
 tracing = "0.1"
-tracing-subscriber = "0.3"
 windows = "0.61"
 winresource = { version = "0.1", default-features = false }
 zeroize = "1"
@@ -39,7 +38,3 @@ unsafe_code = "warn"
 [workspace.lints.clippy]
 all = "warn"
 pedantic = "warn"
-
-[workspace.lints.cargo]
-# The scaffold declares shared dependencies before any member needs them.
-unused_workspace_dependencies = "allow"

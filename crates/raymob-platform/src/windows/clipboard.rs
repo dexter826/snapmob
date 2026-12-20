@@ -4,7 +4,6 @@
 use std::{
     ffi::OsString,
     io::Cursor,
-    marker::PhantomData,
     os::windows::ffi::OsStringExt,
     panic::catch_unwind,
     path::PathBuf,
@@ -25,10 +24,7 @@ use raymob_core::{
 };
 use windows::{
     Win32::{
-        Foundation::{
-            ERROR_SUCCESS, GetLastError, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, SetLastError,
-            WAIT_EVENT, WPARAM,
-        },
+        Foundation::{HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, WAIT_EVENT, WPARAM},
         Graphics::Gdi::{BI_BITFIELDS, BI_RGB},
         System::{
             DataExchange::{
@@ -44,19 +40,18 @@ use windows::{
                 CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA,
                 GetWindowLongPtrW, HWND_MESSAGE, MSG, MWMO_INPUTAVAILABLE,
                 MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
-                SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
-                WM_CLIPBOARDUPDATE, WM_QUIT,
+                TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_QUIT,
             },
         },
     },
-    core::{Error as WinError, HSTRING, w},
+    core::{HSTRING, w},
 };
 
 use super::{
     PlatformError, WinAppInfoProvider,
     raii::{
         ClipboardGuard, ClipboardListenerGuard, GlobalLockGuard, OwnedHandle, OwnedHwnd,
-        OwnedWindowClass,
+        OwnedWindowClass, WindowUserDataGuard,
     },
 };
 
@@ -220,21 +215,12 @@ struct WatcherState {
     events_tx: Sender<ClipboardEvent>,
 }
 
-struct UserDataGuard<'a>(HWND, PhantomData<&'a WatcherState>);
-
-impl Drop for UserDataGuard<'_> {
-    fn drop(&mut self) {
-        // SAFETY: Clears GWLP_USERDATA on the window's owning thread before state or HWND drops.
-        let _ = unsafe { SetWindowLongPtrW(self.0, GWLP_USERDATA, 0) };
-    }
-}
-
 struct ClipboardWindowResources<'a> {
     // Struct fields drop in declaration order:
     // 1. Remove the clipboard format listener while HWND and state are live.
     _listener: ClipboardListenerGuard,
     // 2. Clear GWLP_USERDATA before HWND destruction or WatcherState drop (`dropck` enforces `'a`).
-    _user_data: UserDataGuard<'a>,
+    _user_data: WindowUserDataGuard<'a, WatcherState>,
     // 3. Destroy the HWND before unregistering its window class.
     _hwnd: OwnedHwnd,
     // 4. Unregister the window class once no windows remain.
@@ -404,17 +390,7 @@ fn create_clipboard_window(
         )
     }?;
     let owned_hwnd = OwnedHwnd::new(hwnd).ok_or(PlatformError::InvalidWindowHandle)?;
-
-    // SAFETY: Clears thread error before SetWindowLongPtrW, which returns 0 on both prior-zero and error.
-    unsafe { SetLastError(ERROR_SUCCESS) };
-    let state_ptr = std::ptr::from_ref(state) as isize;
-    // SAFETY: `owned_hwnd` is live on this thread; `UserDataGuard` clears this pointer before `state` drops.
-    let prev = unsafe { SetWindowLongPtrW(owned_hwnd.raw(), GWLP_USERDATA, state_ptr) };
-    // SAFETY: Reads the Win32 error status from SetWindowLongPtrW on this thread.
-    if prev == 0 && unsafe { GetLastError() } != ERROR_SUCCESS {
-        return Err(WinError::from_win32().into());
-    }
-    let user_data = UserDataGuard(owned_hwnd.raw(), PhantomData);
+    let user_data = WindowUserDataGuard::install(owned_hwnd.raw(), state)?;
     let listener = ClipboardListenerGuard::register(owned_hwnd.raw())?;
 
     Ok(ClipboardWindowResources {

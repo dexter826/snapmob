@@ -17,14 +17,14 @@ pub use crate::error::PlatformError;
 pub use app_info::WinAppInfoProvider;
 pub use clipboard::{SelfWriteSuppressor, WinClipboardWatcher};
 pub use dpapi::WinDpapiSecretStore;
-pub use hotkey::{Hotkey, WinHotkeyManager, select_backend};
+pub use hotkey::{WinHotkeyManager, select_backend};
 pub use paste::WinPasteEngine;
 pub use shell::WinShellLauncher;
 pub use single_instance::SingleInstanceGuard;
 pub use startup::WinStartupManager;
 pub use window_ctrl::{
-    DEFAULT_POPUP_LOGICAL_SIZE, Rect, WinWindowController, WindowController, compute_centered_rect,
-    initialize_app, show_error,
+    DEFAULT_POPUP_LOGICAL_SIZE, Rect, WinWindowController, compute_centered_rect, initialize_app,
+    show_error,
 };
 
 /// Non-null Win32 `HWND` identifier reusable across platform ports.
