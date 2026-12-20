@@ -4,100 +4,100 @@
 
 # SnapMOB
 
-**A fast, private clipboard history manager for Windows 11.**
+**Ứng dụng quản lý lịch sử clipboard cục bộ cho Windows 11.**
 
 [![CI](https://img.shields.io/github/actions/workflow/status/dexter826/snapmob/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/dexter826/snapmob/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/dexter826/snapmob?style=flat-square)](https://github.com/dexter826/snapmob/releases)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg?style=flat-square)](LICENSE)
 [![Platform: Windows 11 x64](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D6.svg?style=flat-square)](Cargo.toml)
 
-[Install](#install) • [Features](#features) • [Shortcuts](#keyboard-shortcuts) • [Privacy](#privacy) • [For Developers](#for-developers)
+[Cài đặt](#cài-đặt) • [Tính năng](#tính-năng) • [Phím tắt](#phím-tắt) • [Bảo mật](#bảo-mật) • [Dành cho lập trình viên](#dành-cho-lập-trình-viên)
 
 </div>
 
 ---
 
-SnapMOB remembers what you copy and lets you search, preview, and paste it back with a single shortcut (`Win+V`). Everything stays encrypted on your PC, with a clean two-pane window built natively for Windows 11.
+SnapMOB lưu lại những gì đã sao chép và cho phép tìm kiếm, xem trước, rồi dán lại bằng một phím tắt (`Win+V`). Toàn bộ dữ liệu được mã hóa ngay trên máy tính, hiển thị trong cửa sổ hai khung gọn nhẹ được xây dựng riêng cho Windows 11.
 
-## Install
+## Cài đặt
 
-1. Download **`SnapMOB-<version>-x64.msi`** from [GitHub Releases](https://github.com/dexter826/snapmob/releases).
-2. Double-click the installer and click **Install**. No administrator password is required.
-3. Keep **Launch SnapMOB** checked and click **Finish** to open SnapMOB immediately.
+1. Tải file **`SnapMOB-<version>-x64.msi`** tại [GitHub Releases](https://github.com/dexter826/snapmob/releases).
+2. Nhấn đúp vào file cài đặt rồi chọn **Install**. Quá trình cài đặt không yêu cầu quyền quản trị viên.
+3. Giữ nguyên dấu chọn **Launch SnapMOB** và nhấn **Finish** để mở SnapMOB ngay sau khi cài xong.
 
 > [!TIP]
-> After closing the window with `Esc`, SnapMOB stays running quietly in the System Tray. Press `Win+V` anytime to open it on your active monitor, or click the **SnapMOB** logo in the bottom-left corner for quick controls (**Pause Monitoring**, **Settings**, **Quit**).
+> Khi đóng cửa sổ bằng phím `Esc`, SnapMOB tiếp tục chạy ngầm trong System Tray. Nhấn `Win+V` bất kỳ lúc nào để gọi cửa sổ lên màn hình đang thao tác, hoặc nhấn vào logo **SnapMOB** ở góc dưới bên trái để mở menu nhanh (**Pause Monitoring**, **Settings**, **Quit**).
 
-## Features
+## Tính năng
 
-- **Instant two-pane search**: Filter your clipboard history as you type, including Vietnamese text with or without accents.
-- **Six smart item types**: Automatically organizes **Text**, **Images**, **Files**, **Links**, **Emails**, and **Colors**. Copies from Excel and Office stay as clean text instead of screenshots.
-- **Rich, interactive previews**:
-  - See image thumbnails and website icons right in the history list.
-  - Drag to select and copy any part of a text, link, or email preview with `Ctrl+C`.
-  - Click any color format (`HEX`, `RGB`, `HSL`) to copy it immediately.
-  - View Open Graph preview images for public HTTPS links (optional; can be turned off in Settings).
-- **Keyboard-first with mouse support**: Navigate, pin, filter, and paste without lifting your hands, or right-click any item to open the Action Menu.
-- **Native Windows 11 look**: Matches Windows 11 with rounded corners, **Dark / Light / System** themes, and **Mica**, **Acrylic**, or **Solid** backgrounds.
-- **Built-in retention and pinning**: Pin important clips so they never expire, and configure item limits, age limits, and image size caps in Settings (`Ctrl+,`).
+- **Tìm kiếm hai khung tức thì**: Lọc lịch sử clipboard ngay khi gõ, hỗ trợ tiếng Việt có dấu và không dấu.
+- **Tự động phân loại 6 định dạng**: Phân tách **Text**, **Images**, **Files**, **Links**, **Emails** và **Colors**. Dữ liệu sao chép từ Excel và Office được giữ ở dạng văn bản thay vì ảnh chụp màn hình.
+- **Xem trước trực quan và tương tác trực tiếp**:
+  - Hiển thị ảnh thu nhỏ và biểu tượng trang web ngay trong danh sách lịch sử.
+  - Kéo chuột bôi đen và sao chép từng đoạn nội dung trong khung xem trước Text, Link hoặc Email bằng `Ctrl+C`.
+  - Nhấn vào từng dòng mã màu (`HEX`, `RGB`, `HSL`) để sao chép ngay mã màu đó.
+  - Hiển thị ảnh xem trước Open Graph cho các đường dẫn HTTPS công khai (tùy chọn, có thể tắt trong Settings).
+- **Ưu tiên bàn phím, hỗ trợ chuột đầy đủ**: Di chuyển, ghim, lọc và dán bằng bàn phím, hoặc nhấn chuột phải vào một mục bất kỳ để mở Action Menu.
+- **Giao diện đồng bộ Windows 11**: Bo góc theo hệ thống, hỗ trợ giao diện **Dark / Light / System** cùng các chế độ nền **Mica**, **Acrylic** và **Solid**.
+- **Ghim và tự động dọn lịch sử**: Ghim các mục quan trọng để không bị xóa theo hạn, đồng thời tùy chỉnh số lượng mục tối đa, số ngày lưu trữ và giới hạn dung lượng ảnh trong Settings (`Ctrl+,`).
 
-## Keyboard Shortcuts
+## Phím tắt
 
-| Shortcut | Action |
+| Phím tắt | Thao tác |
 | :--- | :--- |
-| `Win+V` *(customizable)* | Open or hide SnapMOB on the active monitor |
-| `↑` / `↓`, `PageUp` / `PageDown` | Move through clipboard history |
-| `Enter` | Paste the selected item into your previous window |
-| `Shift+Enter` | Paste file paths as plain text *(for File items)* |
-| `Ctrl+Enter` | Copy the selected item without pasting |
-| `Ctrl+P` | Filter by content type (`All Types`, `Text`, `Images`, `Files`, `Links`, `Emails`, `Colors`) |
-| `Ctrl+K` *(or right-click a row)* | Open the Action Menu |
-| `Ctrl+Shift+P` | Pin or unpin the selected item |
-| `Ctrl+Delete` | Delete the selected item *(asks to confirm if pinned)* |
-| `Ctrl+Shift+Delete` | Clear history *(keeps pinned items by default)* |
-| `Ctrl+,` | Open Settings |
-| `Esc` / `Ctrl+W` | Close the active menu or hide SnapMOB to the System Tray |
+| `Win+V` *(tùy chỉnh được)* | Mở hoặc ẩn SnapMOB trên màn hình đang thao tác |
+| `↑` / `↓`, `PageUp` / `PageDown` | Di chuyển giữa các mục trong lịch sử |
+| `Enter` | Dán mục đang chọn vào cửa sổ trước đó |
+| `Shift+Enter` | Dán đường dẫn tệp dưới dạng văn bản thuần *(cho mục File)* |
+| `Ctrl+Enter` | Sao chép mục đang chọn vào clipboard mà không dán |
+| `Ctrl+P` | Lọc theo loại nội dung (`All Types`, `Text`, `Images`, `Files`, `Links`, `Emails`, `Colors`) |
+| `Ctrl+K` *(hoặc chuột phải vào dòng)* | Mở Action Menu |
+| `Ctrl+Shift+P` | Ghim hoặc bỏ ghim mục đang chọn |
+| `Ctrl+Delete` | Xóa mục đang chọn *(hỏi xác nhận nếu mục đang được ghim)* |
+| `Ctrl+Shift+Delete` | Xóa toàn bộ lịch sử *(mặc định giữ lại các mục đã ghim)* |
+| `Ctrl+,` | Mở phần Settings |
+| `Esc` / `Ctrl+W` | Đóng hộp thoại đang mở hoặc ẩn SnapMOB xuống System Tray |
 
 > [!NOTE]
-> Standard text keys (`Ctrl+C`, `Ctrl+V`, `Ctrl+X`, `Ctrl+A`) work normally in the search box and in the text preview pane.
+> Các phím soạn thảo chuẩn (`Ctrl+C`, `Ctrl+V`, `Ctrl+X`, `Ctrl+A`) vẫn hoạt động bình thường trong ô tìm kiếm và khung xem trước văn bản.
 
-## Privacy
+## Bảo mật
 
-- **Encrypted on your PC**: Your clipboard history and images are stored locally under `%LOCALAPPDATA%\SnapMOB` and encrypted with a Windows user-profile key. SnapMOB sends no telemetry and never syncs your clipboard to the cloud.
-- **Password manager protection**: Skips Windows sensitive clipboard markers and ignores common password managers by default (`1Password.exe`, `Bitwarden.exe`, `KeePass.exe`, `KeePassXC.exe`). You can add more apps in Settings.
-- **Safe optional Link Previews**: Enabled by default to show website icons and link preview images for public HTTPS URLs. It blocks local/private network addresses, skips cookies, and never fetches full pages for links containing tokens or auth parameters. Turn off **Link Previews** in **Settings → Privacy** for strict zero-network mode.
+- **Mã hóa cục bộ trên máy**: Lịch sử clipboard và hình ảnh được lưu tại `%LOCALAPPDATA%\SnapMOB` và mã hóa bằng khóa gắn với hồ sơ người dùng Windows. SnapMOB không gửi dữ liệu thống kê và không đồng bộ clipboard lên đám mây.
+- **Loại trừ trình quản lý mật khẩu**: Tự động bỏ qua các cờ đánh dấu nội dung nhạy cảm của Windows và mặc định không ghi nhận từ các trình quản lý mật khẩu phổ biến (`1Password.exe`, `Bitwarden.exe`, `KeePass.exe`, `KeePassXC.exe`). Danh sách ứng dụng loại trừ có thể bổ sung trong Settings.
+- **Tùy chọn xem trước liên kết an toàn**: Bật mặc định để tải biểu tượng trang web và ảnh xem trước cho đường dẫn HTTPS công khai. Cơ chế tải chặn địa chỉ mạng nội bộ/cục bộ, không gửi cookie và không tải trang đầy đủ với các đường dẫn chứa token hoặc tham số xác thực. Có thể tắt **Link Previews** trong **Settings → Privacy** để chuyển sang chế độ hoàn toàn không kết nối mạng.
 
-To report a security issue, see [SECURITY.md](SECURITY.md).
+Để báo cáo lỗ hổng bảo mật, xem [SECURITY.md](SECURITY.md).
 
-## For Developers
+## Dành cho lập trình viên
 
 <details>
-<summary><strong>Build from Source, Workspace Architecture &amp; Configuration Schema</strong></summary>
+<summary><strong>Biên dịch từ mã nguồn, Kiến trúc Workspace &amp; Cấu trúc cấu hình</strong></summary>
 
-### Prerequisites (Windows 11 x64)
+### Yêu cầu môi trường (Windows 11 x64)
 
-1. **Rust toolchain (`x86_64-pc-windows-msvc`)**: Rust `>= 1.88` with `rustfmt` and `clippy` ([`rust-toolchain.toml`](./rust-toolchain.toml)).
-2. **Visual Studio 2022 Build Tools** (Desktop development with C++) and **Windows 11 SDK** (`10.0.22621+`) for `cl.exe`, `link.exe`, `rc.exe`, `mt.exe`, and `fxc.exe`.
-3. **CMake** on `PATH`.
-4. **WiX Toolset `5.0.2`** (for MSI packaging):
+1. **Rust toolchain (`x86_64-pc-windows-msvc`)**: Rust `>= 1.88` kèm `rustfmt` và `clippy` ([`rust-toolchain.toml`](./rust-toolchain.toml)).
+2. **Visual Studio 2022 Build Tools** (Desktop development with C++) và **Windows 11 SDK** (`10.0.22621+`) cung cấp `cl.exe`, `link.exe`, `rc.exe`, `mt.exe` và `fxc.exe`.
+3. **CMake** có sẵn trong `PATH`.
+4. **WiX Toolset `5.0.2`** (cần khi đóng gói MSI):
 
 ```powershell
 dotnet tool install --global wix --version 5.0.2
 wix extension add -g WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2
 ```
 
-Run commands from an **x64 Visual Studio Developer PowerShell** ([`.cargo/config.toml`](./.cargo/config.toml) defines `cargo xtask`):
+Chạy các lệnh sau trong **x64 Visual Studio Developer PowerShell** ([`.cargo/config.toml`](./.cargo/config.toml) khai báo alias `cargo xtask`):
 
-| Command | Purpose |
+| Lệnh | Mục đích |
 | :--- | :--- |
-| `cargo run --locked -p snapmob` | Run in development mode (opens popup immediately) |
-| `cargo run --locked -p snapmob -- --minimized` | Start quietly in the System Tray |
-| `cargo xtask check` | Run `fmt --check`, `clippy --all-targets --locked -D warnings`, and all tests |
-| `cargo xtask msi` | Run full `check`, build release binary, embed manifest `#1`, and build `target/msi/SnapMOB-<version>-x64.msi` |
+| `cargo run --locked -p snapmob` | Chạy ở chế độ phát triển (mở cửa sổ ngay khi khởi chạy) |
+| `cargo run --locked -p snapmob -- --minimized` | Khởi chạy ngầm trong System Tray |
+| `cargo xtask check` | Chạy `fmt --check`, `clippy --all-targets --locked -D warnings` và toàn bộ test |
+| `cargo xtask msi` | Chạy đủ `check`, build bản release, nhúng manifest `#1` và đóng gói `target/msi/SnapMOB-<version>-x64.msi` |
 
-### Architecture
+### Kiến trúc
 
-SnapMOB uses a four-crate Hexagonal architecture (`#![forbid(unsafe_code)]` everywhere except `snapmob-platform`) plus `xtask`:
+SnapMOB tổ chức theo kiến trúc Hexagonal gồm 4 crate (`#![forbid(unsafe_code)]` ở mọi crate trừ `snapmob-platform`) kèm `xtask`:
 
 ```mermaid
 flowchart LR
@@ -113,46 +113,46 @@ flowchart LR
     Platform --> Core
 ```
 
-| Crate | Path | Role |
+| Crate | Đường dẫn | Vai trò |
 | :--- | :--- | :--- |
-| `snapmob-core` | [`crates/snapmob-core`](./crates/snapmob-core) | Pure domain types, classifier, deduplication, ports, fuzzy search, retention, TOML config |
-| `snapmob-storage` | [`crates/snapmob-storage`](./crates/snapmob-storage) | Bundled SQLite `WAL`, ChaCha20-Poly1305 AEAD, recovery, image blobs/thumbnails, icon and link caches |
-| `snapmob-platform` | [`crates/snapmob-platform`](./crates/snapmob-platform) | Isolated Win32 FFI: RAII guards, clipboard, hotkey, `SendInput` paste, DPAPI, DWM backdrop, WinHTTP |
-| `snapmob` | [`crates/snapmob`](./crates/snapmob) | Desktop binary (`snapmob.exe`), GPUI views, tray, and dual background workers |
-| `xtask` | [`xtask`](./xtask) | Quality gate (`check`) and WiX v5 MSI build pipeline (`msi`) |
+| `snapmob-core` | [`crates/snapmob-core`](./crates/snapmob-core) | Kiểu domain thuần, bộ phân loại, khử trùng lặp, ports, tìm kiếm mờ, chính sách lưu trữ và cấu hình TOML |
+| `snapmob-storage` | [`crates/snapmob-storage`](./crates/snapmob-storage) | SQLite `WAL` tích hợp sẵn, mã hóa ChaCha20-Poly1305 AEAD, cơ chế phục hồi, kho ảnh/thumbnail và bộ đệm icon/liên kết |
+| `snapmob-platform` | [`crates/snapmob-platform`](./crates/snapmob-platform) | Tầng Win32 FFI cô lập: RAII guards, clipboard, phím tắt toàn cục, dán qua `SendInput`, DPAPI, nền DWM và WinHTTP |
+| `snapmob` | [`crates/snapmob`](./crates/snapmob) | File thực thi (`snapmob.exe`), giao diện GPUI, khay hệ thống và hai worker chạy nền |
+| `xtask` | [`xtask`](./xtask) | Cổng kiểm tra chất lượng (`check`) và quy trình đóng gói MSI bằng WiX v5 (`msi`) |
 
-### Configuration File (`%APPDATA%\SnapMOB\config.toml`)
+### Tệp cấu hình (`%APPDATA%\SnapMOB\config.toml`)
 
-| Key | Type | Default | Description |
+| Khóa | Kiểu | Mặc định | Mô tả |
 | :--- | :--- | :--- | :--- |
-| `schema_version` | `i64` | `1` | Schema version (must equal `1`) |
-| `hotkey.modifiers` | `string[]` | `["Win"]` | Modifier keys (`Win`, `Ctrl`, `Alt`, `Shift`) |
-| `hotkey.key` | `string` | `"V"` | Primary shortcut key |
-| `history.retention_days` | `u32` | `90` | Days to retain unpinned items (`0` disables age pruning) |
-| `history.max_items` | `u32` | `5000` | Maximum unpinned item count (`>= 1`) |
-| `history.max_image_mb` | `u32` | `25` | Maximum image size in MiB (`>= 1`) |
-| `appearance.theme` | `string` | `"dark"` | `"dark"`, `"light"`, or `"system"` |
-| `appearance.backdrop` | `string` | `"mica"` | `"mica"`, `"acrylic"`, or `"solid"` |
-| `privacy.excluded_apps` | `string[]` | `["1Password.exe", "Bitwarden.exe", "KeePass.exe", "KeePassXC.exe"]` | Excluded executables |
-| `privacy.fetch_link_previews` | `bool` | `true` | Enable safe public HTTPS favicons and Open Graph previews |
-| `system.launch_at_startup` | `bool` | `false` | Launch with Windows (`--minimized`) |
+| `schema_version` | `i64` | `1` | Phiên bản schema (bắt buộc bằng `1`) |
+| `hotkey.modifiers` | `string[]` | `["Win"]` | Các phím bổ trợ (`Win`, `Ctrl`, `Alt`, `Shift`) |
+| `hotkey.key` | `string` | `"V"` | Phím chính của tổ hợp phím tắt |
+| `history.retention_days` | `u32` | `90` | Số ngày lưu mục chưa ghim (`0` để tắt xóa theo ngày) |
+| `history.max_items` | `u32` | `5000` | Số mục chưa ghim tối đa (`>= 1`) |
+| `history.max_image_mb` | `u32` | `25` | Dung lượng ảnh tối đa tính theo MiB (`>= 1`) |
+| `appearance.theme` | `string` | `"dark"` | `"dark"`, `"light"` hoặc `"system"` |
+| `appearance.backdrop` | `string` | `"mica"` | `"mica"`, `"acrylic"` hoặc `"solid"` |
+| `privacy.excluded_apps` | `string[]` | `["1Password.exe", "Bitwarden.exe", "KeePass.exe", "KeePassXC.exe"]` | Danh sách tệp thực thi bị bỏ qua |
+| `privacy.fetch_link_previews` | `bool` | `true` | Bật/tắt tải favicon và ảnh Open Graph cho liên kết HTTPS công khai |
+| `system.launch_at_startup` | `bool` | `false` | Khởi động cùng Windows (`--minimized`) |
 
-### Local Data Paths
+### Đường dẫn dữ liệu cục bộ
 
-- `%APPDATA%\SnapMOB\config.toml` — settings file
-- `%LOCALAPPDATA%\SnapMOB\history.db` — encrypted SQLite database (`WAL` mode)
-- `%LOCALAPPDATA%\SnapMOB\blobs\` — encrypted image payloads and `.thumb.enc` thumbnails
-- `%LOCALAPPDATA%\SnapMOB\icons\` — cached 32×32 source-app icons
-- `%LOCALAPPDATA%\SnapMOB\link_previews\` — cached favicons and Open Graph previews
-- `%LOCALAPPDATA%\SnapMOB\master.key` — Windows DPAPI-sealed master key
+- `%APPDATA%\SnapMOB\config.toml` — tệp cấu hình
+- `%LOCALAPPDATA%\SnapMOB\history.db` — cơ sở dữ liệu SQLite mã hóa (`WAL` mode)
+- `%LOCALAPPDATA%\SnapMOB\blobs\` — dữ liệu ảnh mã hóa và ảnh thu nhỏ `.thumb.enc`
+- `%LOCALAPPDATA%\SnapMOB\icons\` — bộ đệm icon ứng dụng nguồn 32×32
+- `%LOCALAPPDATA%\SnapMOB\link_previews\` — bộ đệm favicon và ảnh xem trước Open Graph
+- `%LOCALAPPDATA%\SnapMOB\master.key` — khóa chính được bảo vệ bằng Windows DPAPI
 
 </details>
 
-## Contributing & Changelog
+## Đóng góp & Lịch sử phiên bản
 
-- Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
-- See [CHANGELOG.md](CHANGELOG.md) for release notes.
+- Xem [CONTRIBUTING.md](CONTRIBUTING.md) để biết hướng dẫn đóng góp.
+- Xem [CHANGELOG.md](CHANGELOG.md) để theo dõi thay đổi theo phiên bản.
 
-## License
+## Giấy phép
 
-Distributed under the [Apache License, Version 2.0](LICENSE).
+Phát hành theo [Apache License, Version 2.0](LICENSE).
