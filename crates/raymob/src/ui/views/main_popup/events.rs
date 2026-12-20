@@ -1,0 +1,310 @@
+use std::time::Duration;
+
+use gpui::{Context, ScrollStrategy, Window};
+use raymob_core::domain::{BlobId, ClipId, ClipItem, ClipPayload, RgbaImage};
+
+use super::MainPopupView;
+use crate::{
+    coordinator::{AppStateSnapshot, NotificationKind, UiCommand, UiEvent, UiNotification},
+    ui::{
+        components::{clip_list::scroll_target_for_row, preview_pane::ImagePreviewState},
+        rgba_to_render_image,
+        theme::ThemePalette,
+    },
+};
+
+const MAX_CACHED_ICONS: usize = 64;
+
+/// Returns how long a transient footer notification stays visible before auto-dismissing.
+#[must_use]
+pub const fn notification_dismiss_duration(kind: NotificationKind) -> Duration {
+    match kind {
+        NotificationKind::Info => Duration::from_secs(4),
+        NotificationKind::Warning | NotificationKind::Error => Duration::from_secs(7),
+    }
+}
+
+/// Returns whether hiding the popup should clear the current notification.
+/// Notifications that arrived while hidden stay preserved until the user opens the popup.
+#[must_use]
+pub const fn should_clear_notification_on_hide(seen_while_visible: bool) -> bool {
+    seen_while_visible
+}
+
+pub(super) fn should_refresh_metadata_only(
+    was_reset: bool,
+    prev_selected: Option<ClipId>,
+    next_selected: Option<ClipId>,
+    selected_item: Option<&ClipItem>,
+    image_preview: &ImagePreviewState,
+) -> bool {
+    if was_reset || next_selected != prev_selected {
+        return false;
+    }
+    let Some(id) = next_selected else {
+        return false;
+    };
+    let Some(item) = selected_item else {
+        return false;
+    };
+    if item.id != id {
+        return false;
+    }
+    if matches!(item.payload, ClipPayload::Image { .. })
+        && !matches!(image_preview, ImagePreviewState::Ready(_))
+    {
+        return false;
+    }
+    true
+}
+
+impl MainPopupView {
+    pub fn handle_ui_event(&mut self, event: UiEvent, cx: &mut Context<Self>) {
+        match event {
+            UiEvent::StateUpdated(snapshot) => {
+                self.apply_snapshot(snapshot, cx);
+            }
+            UiEvent::ConfigUpdated {
+                config,
+                active_hotkey_backend,
+            } => {
+                self.appearance = config.appearance;
+                self.palette = ThemePalette::resolve(self.appearance.theme, self.system_is_dark);
+                self.config = config;
+                self.active_hotkey_backend = active_hotkey_backend;
+                self.pending_settings_input_sync = true;
+                cx.notify();
+            }
+            UiEvent::SelectedItemLoaded {
+                request_id,
+                item,
+                preserve_preview,
+            } => {
+                if request_id != self.selection_request_id {
+                    return;
+                }
+                self.selected_item = item;
+                let should_clear_preview = self.selected_item.as_ref().is_none_or(|loaded| {
+                    !preserve_preview && !matches!(loaded.payload, ClipPayload::Image { .. })
+                });
+                if should_clear_preview {
+                    self.replace_image_preview(ImagePreviewState::Loading, None, cx);
+                }
+                cx.notify();
+            }
+            UiEvent::PreviewDecoded {
+                request_id,
+                blob_id,
+                image,
+            } => {
+                if !self.popup_visible || request_id != self.selection_request_id {
+                    return;
+                }
+                if !self.selected_image_matches(&blob_id) {
+                    return;
+                }
+                let next_preview = rgba_to_render_image(&image)
+                    .map_or(ImagePreviewState::Failed, ImagePreviewState::Ready);
+                self.replace_image_preview(next_preview, None, cx);
+                cx.notify();
+            }
+            UiEvent::PreviewFailed {
+                request_id,
+                blob_id,
+            } => {
+                if !self.popup_visible || request_id != self.selection_request_id {
+                    return;
+                }
+                if self.selected_image_matches(&blob_id) {
+                    self.replace_image_preview(ImagePreviewState::Failed, None, cx);
+                    cx.notify();
+                }
+            }
+            UiEvent::IconResolved { icon_key, icon } => {
+                if self.cache_source_icon(icon_key, &icon, cx) {
+                    cx.notify();
+                }
+            }
+            UiEvent::ActiveTargetResolved {
+                target,
+                display_name,
+            } => {
+                if self.active_target == target {
+                    self.active_target_name = display_name;
+                    cx.notify();
+                }
+            }
+            UiEvent::PasteCompleted { notification, .. } => {
+                if let Some(notice) = notification {
+                    self.set_notification(notice, cx);
+                }
+            }
+            UiEvent::PauseChanged { is_paused } => {
+                self.is_paused = is_paused;
+                cx.notify();
+            }
+            UiEvent::Notification(notice) => {
+                self.set_notification(notice, cx);
+            }
+        }
+    }
+
+    fn selected_image_matches(&self, blob_id: &BlobId) -> bool {
+        self.selected_item.as_ref().is_some_and(|item| {
+            matches!(
+                &item.payload,
+                ClipPayload::Image { blob_id: cur, .. } if cur == blob_id
+            )
+        })
+    }
+
+    pub(super) fn replace_image_preview(
+        &mut self,
+        next: ImagePreviewState,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if let ImagePreviewState::Ready(old) = std::mem::replace(&mut self.image_preview, next) {
+            cx.drop_image(old, window);
+        }
+    }
+
+    fn cache_source_icon(
+        &mut self,
+        icon_key: String,
+        icon: &RgbaImage,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.icon_cache.contains_key(&icon_key) {
+            return false;
+        }
+        let Some(render_image) = rgba_to_render_image(icon) else {
+            return false;
+        };
+        if self.icon_cache.len() >= MAX_CACHED_ICONS {
+            for (_, old_icon) in self.icon_cache.drain() {
+                cx.drop_image(old_icon, None);
+            }
+        }
+        self.icon_cache.insert(icon_key, render_image);
+        true
+    }
+
+    fn apply_snapshot(&mut self, snapshot: AppStateSnapshot, cx: &mut Context<Self>) {
+        let prev_selected = self.list_state.selected_id();
+        self.total_items = snapshot.total_items;
+        self.is_paused = snapshot.is_paused;
+        self.appearance = snapshot.appearance;
+        self.palette = ThemePalette::resolve(self.appearance.theme, self.system_is_dark);
+
+        let was_reset = self.reset_selection_on_next_snapshot;
+        let preserve = if was_reset {
+            self.reset_selection_on_next_snapshot = false;
+            None
+        } else {
+            prev_selected
+        };
+        self.list_state.set_rows(snapshot.rows, preserve);
+
+        let next_selected = self.list_state.selected_id();
+        if self.popup_visible {
+            let metadata_only = should_refresh_metadata_only(
+                was_reset,
+                prev_selected,
+                next_selected,
+                self.selected_item.as_ref(),
+                &self.image_preview,
+            );
+            self.request_selected_detail(next_selected, metadata_only, None, cx);
+        } else {
+            self.selected_item = None;
+            self.replace_image_preview(ImagePreviewState::Loading, None, cx);
+        }
+
+        if was_reset {
+            self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        } else if next_selected != prev_selected
+            && let Some(row_idx) = self.list_state.selected_row_index()
+        {
+            let target = scroll_target_for_row(self.list_state.rows(), row_idx);
+            let strategy = if target == 0 {
+                ScrollStrategy::Top
+            } else {
+                ScrollStrategy::Center
+            };
+            self.list_scroll.scroll_to_item(target, strategy);
+        }
+
+        cx.notify();
+    }
+
+    pub(super) fn request_selected_detail(
+        &mut self,
+        id: Option<ClipId>,
+        refresh_metadata_only: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.selection_request_id = self.selection_request_id.wrapping_add(1);
+        if !refresh_metadata_only {
+            self.replace_image_preview(ImagePreviewState::Loading, window, cx);
+        }
+
+        let Some(id) = id else {
+            self.selected_item = None;
+            return;
+        };
+
+        (self.send_command)(UiCommand::SelectItem {
+            id,
+            request_id: self.selection_request_id,
+            refresh_metadata_only,
+        });
+    }
+
+    pub(super) fn clear_preview_on_hide(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.selection_request_id = self.selection_request_id.wrapping_add(1);
+        self.selected_item = None;
+        self.replace_image_preview(ImagePreviewState::Loading, window, cx);
+    }
+
+    pub(super) fn clear_notification(&mut self) {
+        self.notification = None;
+        self.notification_seen_while_visible = false;
+        self.notification_generation = self.notification_generation.wrapping_add(1);
+    }
+
+    fn set_notification(&mut self, notice: UiNotification, cx: &mut Context<Self>) {
+        let duration = notification_dismiss_duration(notice.kind);
+        self.notification = Some(notice);
+        self.notification_generation = self.notification_generation.wrapping_add(1);
+        if self.popup_visible {
+            self.notification_seen_while_visible = true;
+            Self::schedule_notification_dismiss(self.notification_generation, duration, cx);
+        } else {
+            self.notification_seen_while_visible = false;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn schedule_notification_dismiss(
+        generation: u64,
+        duration: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(duration).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.notification_generation == generation {
+                    view.clear_notification();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+}
