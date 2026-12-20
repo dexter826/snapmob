@@ -73,9 +73,21 @@ mod desktop {
             Option<crossbeam_channel::Receiver<raymob_core::ports::HotkeyEvent<WindowTarget>>>,
         initial_hotkey_backend: Option<HotkeyBackendKind>,
         initial_config: Config,
+        start_minimized: bool,
+    }
+
+    pub(crate) fn should_start_minimized<I, S>(args: I) -> bool
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        args.into_iter()
+            .skip(1)
+            .any(|arg| arg.as_ref().eq_ignore_ascii_case("--minimized"))
     }
 
     pub fn run() -> Result<()> {
+        let start_minimized = should_start_minimized(std::env::args());
         initialize_app().context("could not initialize Windows platform")?;
 
         // Step 1: Single-instance check before opening config/storage or creating windows.
@@ -147,6 +159,7 @@ mod desktop {
             hotkey_events,
             initial_hotkey_backend,
             initial_config,
+            start_minimized,
         };
 
         Application::new().run(move |cx| {
@@ -297,6 +310,7 @@ mod desktop {
         let appearance = boot.initial_config.appearance;
         let initial_config = boot.initial_config;
         let initial_hotkey_backend = boot.initial_hotkey_backend;
+        let start_minimized = boot.start_minimized;
 
         let opened = cx.update(|cx| {
             open_popup_window(
@@ -357,6 +371,9 @@ mod desktop {
             theme_changes,
             cx,
         );
+        if !start_minimized {
+            let _ = cx.update(|cx| show_popup_with_target(None, cx));
+        }
         Ok(())
     }
 
@@ -659,6 +676,20 @@ mod desktop {
         };
         tray.close(cx);
         cx.quit();
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::should_start_minimized;
+
+        #[test]
+        fn test_should_start_minimized_detects_flag() {
+            assert!(!should_start_minimized(["raymob.exe"]));
+            assert!(!should_start_minimized(["raymob.exe", "--other"]));
+            assert!(should_start_minimized(["raymob.exe", "--minimized"]));
+            assert!(should_start_minimized(["raymob.exe", "--MINIMIZED"]));
+            assert!(!should_start_minimized(["--minimized"]));
+        }
     }
 }
 

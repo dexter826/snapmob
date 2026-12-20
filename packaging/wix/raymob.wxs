@@ -1,4 +1,6 @@
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+<Wix
+  xmlns="http://wixtoolset.org/schemas/v4/wxs"
+  xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package
     Name="RayMOB"
     Manufacturer="MOB"
@@ -18,15 +20,46 @@
     <Property Id="ARPPRODUCTICON" Value="RayMobIcon.ico" />
     <Property Id="ARPCOMMENTS" Value="RayMOB Clipboard History" />
 
+    <!-- Standard interactive installer wizard with "Launch RayMOB" checked on Finish. -->
+    <ui:WixUI Id="WixUI_Minimal" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtfPath)" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch RayMOB" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+
+    <CustomAction
+      Id="LaunchRayMob"
+      FileRef="RayMobExe"
+      ExeCommand=""
+      Execute="immediate"
+      Impersonate="yes"
+      Return="asyncNoWait" />
+
+    <UI>
+      <Publish
+        Dialog="ExitDialog"
+        Control="Finish"
+        Event="DoAction"
+        Value="LaunchRayMob"
+        Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed" />
+    </UI>
+
     <!--
       RayMOB runs as a background tray app whose hidden popup intercepts WM_CLOSE to stay alive.
-      Stop only the current user's running raymob.exe before InstallValidate on uninstall, repair,
-      or MajorUpgrade so Windows Installer never encounters a locked binary or Files-In-Use prompt.
+      Terminate only the current user's running raymob.exe silently via immediate WixQuietExec64
+      strictly before InstallValidate so upgrades and uninstalls never trigger FilesInUse prompts
+      or flash a console window (util:CloseApplication schedules too late, after InstallValidate
+      and RemoveFiles).
     -->
+    <SetProperty
+      Id="WixQuietExec64CmdLine"
+      Value="&quot;[System64Folder]taskkill.exe&quot; /F /FI &quot;USERNAME eq [%USERNAME]&quot; /IM raymob.exe"
+      Before="StopRunningRayMob"
+      Sequence="execute"
+      Condition="NOT UPGRADINGPRODUCTCODE" />
     <CustomAction
       Id="StopRunningRayMob"
-      Directory="System64Folder"
-      ExeCommand="&quot;[System64Folder]taskkill.exe&quot; /F /FI &quot;USERNAME eq [LogonUser]&quot; /IM raymob.exe"
+      BinaryRef="Wix4UtilCA_X64"
+      DllEntry="WixQuietExec64"
       Execute="immediate"
       Impersonate="yes"
       Return="ignore" />
@@ -35,12 +68,19 @@
       Remove only RayMOB's runtime-created HKCU\...\Run\RayMOB startup value on true uninstall.
       Windows Installer's RemoveRegistry table runs on component install (which would wipe the
       user's startup setting during MajorUpgrade and skip uninstall), so a deferred per-user
-      CustomAction conditioned on true uninstall preserves upgrades and leaves other Run entries intact.
+      WixQuietExec64 action conditioned on true uninstall preserves upgrades, leaves other Run
+      entries intact, and avoids flashing a console window.
     -->
+    <SetProperty
+      Id="RemoveStartupRunValue"
+      Value="&quot;[System64Folder]reg.exe&quot; delete &quot;HKCU\Software\Microsoft\Windows\CurrentVersion\Run&quot; /v RayMOB /f"
+      Before="RemoveStartupRunValue"
+      Sequence="execute"
+      Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     <CustomAction
       Id="RemoveStartupRunValue"
-      Directory="System64Folder"
-      ExeCommand="&quot;[System64Folder]reg.exe&quot; delete &quot;HKCU\Software\Microsoft\Windows\CurrentVersion\Run&quot; /v RayMOB /f"
+      BinaryRef="Wix4UtilCA_X64"
+      DllEntry="WixQuietExec64"
       Execute="deferred"
       Impersonate="yes"
       Return="ignore" />
@@ -49,7 +89,7 @@
       <Custom
         Action="StopRunningRayMob"
         Before="InstallValidate"
-        Condition="Installed OR WIX_UPGRADE_DETECTED" />
+        Condition="NOT UPGRADINGPRODUCTCODE" />
       <Custom
         Action="RemoveStartupRunValue"
         After="RemoveFiles"

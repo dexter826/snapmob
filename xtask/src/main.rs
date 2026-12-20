@@ -14,6 +14,7 @@ const REQUIRED_ICO_SIZES: [u16; 5] = [16, 24, 32, 48, 256];
 const MANIFEST_RELATIVE_PATH: &str = "assets/manifest/raymob.exe.manifest";
 const ICON_RELATIVE_PATH: &str = "assets/icons/raymob.ico";
 const WXS_RELATIVE_PATH: &str = "packaging/wix/raymob.wxs";
+const LICENSE_RTF_RELATIVE_PATH: &str = "packaging/wix/License.rtf";
 
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);
@@ -134,6 +135,7 @@ fn run_msi(root: &Path) -> Result<()> {
         &version,
         Path::new("target/msi/stage/raymob.exe"),
         Path::new(ICON_RELATIVE_PATH),
+        Path::new(LICENSE_RTF_RELATIVE_PATH),
         &output_msi,
     );
     let wix_arg_refs: Vec<&str> = wix_args.iter().map(String::as_str).collect();
@@ -177,6 +179,7 @@ fn build_wix_args(
     version: &str,
     binary_path: &Path,
     icon_path: &Path,
+    license_rtf_path: &Path,
     output_msi_path: &Path,
 ) -> Vec<String> {
     vec![
@@ -184,12 +187,18 @@ fn build_wix_args(
         wxs_path.display().to_string(),
         "-arch".to_owned(),
         "x64".to_owned(),
+        "-ext".to_owned(),
+        "WixToolset.UI.wixext".to_owned(),
+        "-ext".to_owned(),
+        "WixToolset.Util.wixext".to_owned(),
         "-d".to_owned(),
         format!("Version={version}"),
         "-d".to_owned(),
         format!("BinaryPath={}", binary_path.display()),
         "-d".to_owned(),
         format!("IconPath={}", icon_path.display()),
+        "-d".to_owned(),
+        format!("LicenseRtfPath={}", license_rtf_path.display()),
         "-o".to_owned(),
         output_msi_path.display().to_string(),
     ]
@@ -788,6 +797,7 @@ mod tests {
             "0.2.0",
             Path::new("target/msi/stage/raymob.exe"),
             Path::new("assets/icons/raymob.ico"),
+            Path::new("packaging/wix/License.rtf"),
             Path::new("target/msi/RayMOB-0.2.0-x64.msi"),
         );
         assert_eq!(
@@ -797,12 +807,18 @@ mod tests {
                 "packaging/wix/raymob.wxs",
                 "-arch",
                 "x64",
+                "-ext",
+                "WixToolset.UI.wixext",
+                "-ext",
+                "WixToolset.Util.wixext",
                 "-d",
                 "Version=0.2.0",
                 "-d",
                 "BinaryPath=target/msi/stage/raymob.exe",
                 "-d",
                 "IconPath=assets/icons/raymob.ico",
+                "-d",
+                "LicenseRtfPath=packaging/wix/License.rtf",
                 "-o",
                 "target/msi/RayMOB-0.2.0-x64.msi",
             ]

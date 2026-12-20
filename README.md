@@ -47,7 +47,7 @@ raymob/
 ├── assets/
 │   ├── icons/             # Multi-res raymob.ico (16–256px), tray_normal/paused PNGs, 6 SVG type icons
 │   └── manifest/          # Windows application manifest (MOB.RayMOB, Common-Controls v6, PerMonitorV2)
-├── packaging/wix/         # WiX v5 per-user MSI definition (raymob.wxs)
+├── packaging/wix/         # WiX v5 per-user MSI definition (raymob.wxs, License.rtf)
 └── xtask/                 # Workspace quality gate (`check`) and MSI packaging pipeline (`msi`)
 ```
 
@@ -56,10 +56,11 @@ raymob/
 1. **Rust toolchain (MSVC)**: stable `x86_64-pc-windows-msvc` (workspace `rust-version = "1.85"`, `raymob` crate requires Rust `>= 1.88` for GPUI `0.2.2`), with `rustfmt` and `clippy` components (`rust-toolchain.toml`).
 2. **Visual Studio 2022 Build Tools** (Desktop development with C++) + **Windows 11 SDK** (`10.0.22621+` / `10.0.26100`): provides `cl.exe`, `link.exe`, `rc.exe`, `mt.exe`, and `fxc.exe` (required by GPUI shader compilation).
 3. **CMake** (available on `PATH`).
-4. **WiX Toolset v5** (for MSI packaging):
+4. **WiX Toolset v5** (for MSI packaging, with UI and Util extensions):
 
    ```powershell
    dotnet tool install --global wix --version 5.0.2
+   wix extension add -g WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2
    wix --version
    ```
 
@@ -90,6 +91,8 @@ Runs:
 cargo run --locked -p raymob
 ```
 
+Launching `raymob.exe` interactively opens the popup immediately (and stays running in the System Tray when dismissed). Pass `--minimized` (used automatically by the *Start with Windows* registry entry) to start quietly in the System Tray.
+
 ### Build Per-User MSI Installer
 
 ```powershell
@@ -106,7 +109,7 @@ The `msi` pipeline runs:
    target\msi\RayMOB-<version>-x64.msi
    ```
 
-The MSI installs into `%LocalAppData%\Programs\RayMOB` without UAC elevation, creates a Start Menu shortcut with `System.AppUserModel.ID = MOB.RayMOB`, registers in Windows *Installed Apps*, preserves user configuration and history across `MajorUpgrade`, and cleans up `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\RayMOB` on uninstall.
+The MSI provides a standard per-user wizard (`WixUI_Minimal`) with a **Launch RayMOB** finish option, installs into `%LocalAppData%\Programs\RayMOB` without UAC elevation, creates a Start Menu shortcut with `System.AppUserModel.ID = MOB.RayMOB`, registers in Windows *Installed Apps*, silently closes any running `raymob.exe` before upgrading or uninstalling, preserves user configuration and history across `MajorUpgrade`, and cleans up `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\RayMOB` on uninstall.
 
 ## Local Data & Configuration Paths
 
