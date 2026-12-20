@@ -12,8 +12,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{StorageError, parent_dir, write_atomic};
 
-// Retained as the v1 HKDF domain separator so local stores migrated from RayMOB decrypt cleanly.
-const LEGACY_STORAGE_KDF_SALT_V1: &[u8] = b"RayMOB storage v1";
+const STORAGE_KDF_SALT: &[u8] = b"SnapMOB storage v1";
 const KEY_BYTES: usize = 32;
 const NONCE_BYTES: usize = 12;
 pub(crate) const ENCRYPTION_OVERHEAD: usize = NONCE_BYTES + 16;
@@ -87,7 +86,7 @@ impl CryptoBox {
     }
 
     fn derive(master: &[u8]) -> Result<Self, StorageError> {
-        let hkdf = Hkdf::<Sha256>::new(Some(LEGACY_STORAGE_KDF_SALT_V1), master);
+        let hkdf = Hkdf::<Sha256>::new(Some(STORAGE_KDF_SALT), master);
         let mut aead_key = Zeroizing::new([0; KEY_BYTES]);
         let mut hmac_key = Zeroizing::new([0; KEY_BYTES]);
         hkdf.expand(b"clipboard AEAD", aead_key.as_mut())

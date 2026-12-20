@@ -45,31 +45,19 @@
 
     <!--
       SnapMOB runs as a background tray app whose hidden popup intercepts WM_CLOSE to stay alive.
-      Terminate only the current user's running snapmob.exe (and any legacy raymob.exe during
-      in-place upgrades) silently via immediate WixQuietExec64 actions strictly before
-      InstallValidate so upgrades and uninstalls never trigger FilesInUse prompts or flash a
-      console window (util:CloseApplication schedules too late, after InstallValidate and
-      RemoveFiles).
+      Terminate only the current user's running snapmob.exe silently via immediate WixQuietExec64
+      strictly before InstallValidate so upgrades and uninstalls never trigger FilesInUse prompts
+      or flash a console window (util:CloseApplication schedules too late, after InstallValidate
+      and RemoveFiles).
     -->
-    <CustomAction
-      Id="SetStopRunningSnapMobCmd"
-      Property="WixQuietExec64CmdLine"
+    <SetProperty
+      Id="WixQuietExec64CmdLine"
       Value="&quot;[System64Folder]taskkill.exe&quot; /F /FI &quot;USERNAME eq [%USERNAME]&quot; /IM snapmob.exe"
-      Execute="immediate" />
+      Before="StopRunningSnapMob"
+      Sequence="execute"
+      Condition="NOT UPGRADINGPRODUCTCODE" />
     <CustomAction
       Id="StopRunningSnapMob"
-      BinaryRef="Wix4UtilCA_X64"
-      DllEntry="WixQuietExec64"
-      Execute="immediate"
-      Impersonate="yes"
-      Return="ignore" />
-    <CustomAction
-      Id="SetStopLegacyRayMobCmd"
-      Property="WixQuietExec64CmdLine"
-      Value="&quot;[System64Folder]taskkill.exe&quot; /F /FI &quot;USERNAME eq [%USERNAME]&quot; /IM raymob.exe"
-      Execute="immediate" />
-    <CustomAction
-      Id="StopLegacyRayMob"
       BinaryRef="Wix4UtilCA_X64"
       DllEntry="WixQuietExec64"
       Execute="immediate"
@@ -99,19 +87,7 @@
 
     <InstallExecuteSequence>
       <Custom
-        Action="SetStopRunningSnapMobCmd"
-        Before="StopRunningSnapMob"
-        Condition="NOT UPGRADINGPRODUCTCODE" />
-      <Custom
         Action="StopRunningSnapMob"
-        Before="SetStopLegacyRayMobCmd"
-        Condition="NOT UPGRADINGPRODUCTCODE" />
-      <Custom
-        Action="SetStopLegacyRayMobCmd"
-        Before="StopLegacyRayMob"
-        Condition="NOT UPGRADINGPRODUCTCODE" />
-      <Custom
-        Action="StopLegacyRayMob"
         Before="InstallValidate"
         Condition="NOT UPGRADINGPRODUCTCODE" />
       <Custom

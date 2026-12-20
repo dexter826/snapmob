@@ -2,7 +2,7 @@ mod bridge;
 mod window;
 
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     rc::Rc,
     sync::{Arc, atomic::AtomicBool},
 };
@@ -32,7 +32,6 @@ use crate::{
 };
 
 const APP_DIR_NAME: &str = "SnapMOB";
-const LEGACY_APP_DIR_NAME: &str = "RayMOB";
 
 pub(super) struct DesktopState {
     pub(super) popup_window: WindowHandle<Root>,
@@ -155,19 +154,6 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
-fn migrate_legacy_dir(legacy: &Path, current: &Path) {
-    if current.exists() || !legacy.exists() {
-        return;
-    }
-    if let Err(err) = std::fs::rename(legacy, current) {
-        tracing::warn!(
-            "could not migrate legacy directory {} to {}: {err}",
-            legacy.display(),
-            current.display()
-        );
-    }
-}
-
 fn resolve_app_paths() -> Result<(PathBuf, PathBuf)> {
     let roaming = std::env::var_os("APPDATA")
         .map(PathBuf::from)
@@ -183,13 +169,10 @@ fn resolve_app_paths() -> Result<(PathBuf, PathBuf)> {
         })
         .context("could not locate LOCALAPPDATA directory")?;
 
-    let roaming_dir = roaming.join(APP_DIR_NAME);
-    migrate_legacy_dir(&roaming.join(LEGACY_APP_DIR_NAME), &roaming_dir);
-
-    let local_dir = local.join(APP_DIR_NAME);
-    migrate_legacy_dir(&local.join(LEGACY_APP_DIR_NAME), &local_dir);
-
-    Ok((roaming_dir.join("config.toml"), local_dir))
+    Ok((
+        roaming.join(APP_DIR_NAME).join("config.toml"),
+        local.join(APP_DIR_NAME),
+    ))
 }
 
 fn setup(boot: BootContext, cx: &mut AsyncApp) -> Result<()> {
@@ -319,31 +302,7 @@ fn on_quit_action(_: &QuitApp, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs,
-        path::PathBuf,
-        time::{SystemTime, UNIX_EPOCH},
-    };
-
-    use super::{migrate_legacy_dir, should_start_minimized};
-
-    struct TempDirGuard(PathBuf);
-
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn unique_temp_dir(tag: &str) -> TempDirGuard {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir =
-            std::env::temp_dir().join(format!("snapmob-app-{tag}-{}-{nanos}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create test temp dir");
-        TempDirGuard(dir)
-    }
+    use super::should_start_minimized;
 
     #[test]
     fn test_should_start_minimized_detects_flag() {
@@ -352,44 +311,5 @@ mod tests {
         assert!(should_start_minimized(["snapmob.exe", "--minimized"]));
         assert!(should_start_minimized(["snapmob.exe", "--MINIMIZED"]));
         assert!(!should_start_minimized(["--minimized"]));
-    }
-
-    #[test]
-    fn test_migrate_legacy_dir_moves_when_destination_absent() {
-        let root = unique_temp_dir("migrate-move");
-        let legacy = root.0.join("RayMOB");
-        let current = root.0.join("SnapMOB");
-        fs::create_dir_all(&legacy).expect("create legacy dir");
-        fs::write(legacy.join("config.toml"), "schema_version = 1\n").expect("write legacy file");
-
-        migrate_legacy_dir(&legacy, &current);
-
-        assert!(!legacy.exists(), "legacy dir should be moved");
-        assert_eq!(
-            fs::read_to_string(current.join("config.toml")).expect("read migrated file"),
-            "schema_version = 1\n"
-        );
-    }
-
-    #[test]
-    fn test_migrate_legacy_dir_leaves_both_when_destination_exists() {
-        let root = unique_temp_dir("migrate-keep");
-        let legacy = root.0.join("RayMOB");
-        let current = root.0.join("SnapMOB");
-        fs::create_dir_all(&legacy).expect("create legacy dir");
-        fs::create_dir_all(&current).expect("create current dir");
-        fs::write(legacy.join("marker.txt"), "legacy").expect("write legacy marker");
-        fs::write(current.join("marker.txt"), "current").expect("write current marker");
-
-        migrate_legacy_dir(&legacy, &current);
-
-        assert_eq!(
-            fs::read_to_string(legacy.join("marker.txt")).expect("read legacy marker"),
-            "legacy"
-        );
-        assert_eq!(
-            fs::read_to_string(current.join("marker.txt")).expect("read current marker"),
-            "current"
-        );
     }
 }

@@ -20,7 +20,6 @@ use super::{PlatformError, raii::OwnedHkey};
 
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const DEFAULT_VALUE_NAME: &str = "SnapMOB";
-const LEGACY_VALUE_NAME: &str = "RayMOB";
 const MAX_REG_STRING_BYTES: u32 = 64 * 1024;
 
 /// Manages `SnapMOB`'s per-user Windows Startup Registry entry (`HKCU\...\Run\SnapMOB`).
@@ -198,11 +197,6 @@ impl StartupManager for WinStartupManager {
             // SAFETY: `encoded` is a valid NUL-terminated UTF-16 REG_SZ byte slice.
             unsafe { RegSetValueExW(key.raw(), &value_name, Some(0), REG_SZ, Some(&encoded)) }
                 .ok()?;
-            if self.value_name != LEGACY_VALUE_NAME {
-                let legacy_value = HSTRING::from(LEGACY_VALUE_NAME);
-                // SAFETY: `key` is open with KEY_SET_VALUE and `legacy_value` is valid UTF-16.
-                let _ = unsafe { RegDeleteValueW(key.raw(), &legacy_value) };
-            }
             Ok(())
         } else {
             let Some(key) = open_hkcu_key(&subkey, KEY_SET_VALUE)? else {
@@ -210,11 +204,6 @@ impl StartupManager for WinStartupManager {
             };
             // SAFETY: `key` is open with KEY_SET_VALUE and `value_name` is valid UTF-16.
             let status = unsafe { RegDeleteValueW(key.raw(), &value_name) };
-            if self.value_name != LEGACY_VALUE_NAME {
-                let legacy_value = HSTRING::from(LEGACY_VALUE_NAME);
-                // SAFETY: `key` is open with KEY_SET_VALUE and `legacy_value` is valid UTF-16.
-                let _ = unsafe { RegDeleteValueW(key.raw(), &legacy_value) };
-            }
             if status == ERROR_FILE_NOT_FOUND {
                 return Ok(());
             }
@@ -266,15 +255,6 @@ mod tests {
     fn test_startup_registry_roundtrip_isolated_key() {
         let subkey = format!(r"Software\MOB.SnapMOB.Test.Startup.{}", std::process::id());
         let _cleanup = TestRegKeyGuard(subkey.clone());
-        let legacy = WinStartupManager::with_registry_path(
-            PathBuf::from(r"C:\Path With Space\raymob.exe"),
-            subkey.clone(),
-            LEGACY_VALUE_NAME.to_owned(),
-        );
-        legacy
-            .set_enabled(true)
-            .expect("seed legacy RayMOB startup value");
-        assert!(legacy.is_enabled().expect("legacy entry present"));
 
         let manager = WinStartupManager::with_registry_path(
             PathBuf::from(r"C:\Path With Space\snapmob.exe"),
@@ -287,12 +267,6 @@ mod tests {
             manager
                 .is_enabled()
                 .expect("enabled after set_enabled(true)")
-        );
-        assert!(
-            !legacy
-                .is_enabled()
-                .expect("legacy RayMOB startup entry cleaned up"),
-            "enabling SnapMOB startup should remove any legacy RayMOB Run value"
         );
         manager.set_enabled(false).expect("disable startup");
         assert!(
