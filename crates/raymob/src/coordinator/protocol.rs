@@ -95,7 +95,6 @@ pub fn notification_for_paste_outcome(outcome: PasteOutcome) -> Option<UiNotific
 #[derive(Clone, Debug)]
 pub struct LinkPreviewRender {
     pub title: Option<String>,
-    pub description: Option<String>,
     pub og_image: Option<Arc<RenderImage>>,
 }
 

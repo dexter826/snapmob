@@ -360,7 +360,6 @@ impl LinkWorkerState<'_> {
         }
         let preview = LinkPreviewRender {
             title: cached.title.clone(),
-            description: cached.description.clone(),
             og_image: cached.og_image.as_ref().and_then(rgba_to_render_image),
         };
         self.emit(UiEvent::LinkPreviewLoaded {
@@ -406,7 +405,6 @@ impl LinkWorkerState<'_> {
         if self.still_valid(epoch) {
             let preview = LinkPreviewRender {
                 title: cached.title,
-                description: cached.description,
                 og_image,
             };
             self.emit(UiEvent::LinkPreviewLoaded {

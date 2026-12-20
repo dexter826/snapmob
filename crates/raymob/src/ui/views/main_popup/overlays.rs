@@ -166,6 +166,25 @@ impl MainPopupView {
         self.close_overlay(window, cx);
     }
 
+    pub(super) fn open_action_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(
+            self.overlay.active,
+            ActiveOverlay::Settings
+                | ActiveOverlay::ConfirmDeletePinned(_)
+                | ActiveOverlay::ConfirmDeleteAll
+        ) {
+            return;
+        }
+        self.action_filter_query.clear();
+        self.overlay.action_panel.reset();
+        self.clear_transient_overlay_state();
+        self.action_filter_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.set_overlay(ActiveOverlay::ActionPanel);
+        window.focus(&self.action_filter_input.focus_handle(cx));
+        cx.notify();
+    }
+
     pub(super) fn toggle_action_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(
             self.overlay.active,
@@ -178,14 +197,7 @@ impl MainPopupView {
         if self.overlay.active == ActiveOverlay::ActionPanel {
             self.close_overlay(window, cx);
         } else {
-            self.action_filter_query.clear();
-            self.overlay.action_panel.reset();
-            self.clear_transient_overlay_state();
-            self.action_filter_input
-                .update(cx, |state, cx| state.set_value("", window, cx));
-            self.set_overlay(ActiveOverlay::ActionPanel);
-            window.focus(&self.action_filter_input.focus_handle(cx));
-            cx.notify();
+            self.open_action_panel(window, cx);
         }
     }
 
@@ -209,7 +221,11 @@ impl MainPopupView {
     }
 
     pub(super) fn current_filtered_actions(&self) -> Vec<ActionDescriptor> {
-        let base = if let Some(item) = self.selected_item.as_ref() {
+        let matched_item = self
+            .selected_item
+            .as_ref()
+            .filter(|item| Some(item.id) == self.list_state.selected_id());
+        let base = if let Some(item) = matched_item {
             build_context_actions(item, self.active_target_name.as_deref().unwrap_or(""))
         } else {
             build_empty_context_actions(self.total_items > 0)

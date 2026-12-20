@@ -1,8 +1,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, ClickEvent, Context, IntoElement, ParentElement, Render, Styled, Window, div, prelude::*,
-    px, relative, uniform_list,
+    App, ClickEvent, Context, Entity, IntoElement, MouseButton, MouseDownEvent, ParentElement,
+    Render, Styled, Window, div, prelude::*, px, relative, uniform_list,
 };
 use raymob_core::{
     domain::{ClipPayload, TypeFilter},
@@ -10,10 +10,13 @@ use raymob_core::{
 };
 
 use super::{ActiveOverlay, MainPopupView, footer_shows_actions, should_render_settings_body};
+use crate::ui::theme::ThemePalette;
 use crate::ui::{
     components::{
         action_panel::{ActionExecuteCallback, ActionKind, render_action_panel},
-        clip_list::{ListMediaMaps, ListRow, render_entry_row, render_section_header},
+        clip_list::{
+            ClipListEntry, ListMediaMaps, ListRow, render_entry_row, render_section_header,
+        },
         confirm_dialog::{
             ConfirmAction, ConfirmActionCallback, ConfirmDialogKind, ConfirmDialogState,
             render_confirm_dialog,
@@ -26,6 +29,43 @@ use crate::ui::{
     },
     views::settings::{SettingsAction, SettingsActionCallback, render_settings_view},
 };
+
+fn render_interactive_entry_row(
+    row_index: usize,
+    entry: &ClipListEntry,
+    is_selected: bool,
+    media: &ListMediaMaps<'_>,
+    palette: &ThemePalette,
+    entity: &Entity<MainPopupView>,
+) -> impl IntoElement {
+    let click_view = entity.downgrade();
+    let right_click_view = entity.downgrade();
+    render_entry_row(row_index, entry, is_selected, media, palette)
+        .on_click(move |event: &ClickEvent, window, cx| {
+            let Some(entity) = click_view.upgrade() else {
+                return;
+            };
+            entity.update(cx, |this, cx| {
+                this.select_row_index(row_index, window, cx);
+                if event.click_count() >= 2 {
+                    this.paste_selected(PasteMode::Default, window, cx);
+                }
+            });
+        })
+        .on_mouse_down(
+            MouseButton::Right,
+            move |_event: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                let Some(entity) = right_click_view.upgrade() else {
+                    return;
+                };
+                entity.update(cx, |this, cx| {
+                    this.select_row_index(row_index, window, cx);
+                    this.open_action_panel(window, cx);
+                });
+            },
+        )
+}
 
 impl MainPopupView {
     fn render_left_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -73,31 +113,17 @@ impl MainPopupView {
                             ListRow::SectionHeader(kind) => {
                                 Some(render_section_header(*kind, &palette).into_any_element())
                             }
-                            ListRow::Entry(entry) => {
-                                let is_selected = selected_row == Some(row_index);
-                                let click_view = entity.downgrade();
-                                let el = render_entry_row(
+                            ListRow::Entry(entry) => Some(
+                                render_interactive_entry_row(
                                     row_index,
                                     entry,
-                                    is_selected,
+                                    selected_row == Some(row_index),
                                     &media,
                                     &palette,
+                                    &entity,
                                 )
-                                .on_click(
-                                    move |event: &ClickEvent, window, cx| {
-                                        let Some(entity) = click_view.upgrade() else {
-                                            return;
-                                        };
-                                        entity.update(cx, |this, cx| {
-                                            this.select_row_index(row_index, window, cx);
-                                            if event.click_count() >= 2 {
-                                                this.paste_selected(PasteMode::Default, window, cx);
-                                            }
-                                        });
-                                    },
-                                );
-                                Some(el.into_any_element())
-                            }
+                                .into_any_element(),
+                            ),
                         }
                     })
                     .collect()

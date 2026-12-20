@@ -341,11 +341,19 @@ pub fn render_action_panel(
             .into_any_element()
     };
 
+    let dismiss_left = Rc::new(on_dismiss);
+    let dismiss_right = Rc::clone(&dismiss_left);
+
     div()
         .id("action-panel-backdrop")
         .absolute()
         .inset_0()
-        .on_mouse_down(MouseButton::Left, on_dismiss)
+        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+            dismiss_left(event, window, cx);
+        })
+        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+            dismiss_right(event, window, cx);
+        })
         .child(
             div()
                 .id("action-panel-popover")
@@ -360,6 +368,9 @@ pub fn render_action_panel(
                 .shadow_lg()
                 .overflow_hidden()
                 .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                    cx.stop_propagation();
+                })
+                .on_mouse_down(MouseButton::Right, |_event, _window, cx| {
                     cx.stop_propagation();
                 })
                 .flex()

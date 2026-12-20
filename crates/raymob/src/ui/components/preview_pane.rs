@@ -159,88 +159,72 @@ fn render_link_preview(
     link_preview: Option<&LinkPreviewRender>,
     palette: &ThemePalette,
 ) -> impl IntoElement {
-    let card = if let Some(lp) = link_preview
-        && (lp.og_image.is_some() || lp.title.is_some() || lp.description.is_some())
-    {
-        div()
-            .p_3()
+    if let Some(og) = link_preview.and_then(|lp| lp.og_image.as_ref()) {
+        return div()
+            .w_full()
+            .min_h(px(230.0))
             .rounded(px(8.0))
             .bg(palette.surface_elevated)
             .border_1()
             .border_color(palette.border)
+            .p_2()
             .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .when_some(lp.og_image.as_ref(), |el, og| {
-                el.child(
-                    div()
-                        .w_full()
-                        .rounded(px(6.0))
-                        .overflow_hidden()
-                        .bg(palette.surface)
-                        .border_1()
-                        .border_color(palette.border)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            img(Arc::clone(og))
-                                .w_full()
-                                .max_h(px(164.0))
-                                .rounded(px(6.0))
-                                .object_fit(ObjectFit::Contain),
-                        ),
-                )
-            })
-            .when_some(lp.title.as_deref(), |el, title| {
-                el.child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.text_primary)
-                        .child(title.to_owned()),
-                )
-            })
-            .when_some(lp.description.as_deref(), |el, description| {
-                el.child(
-                    div()
-                        .text_xs()
-                        .line_height(px(17.0))
-                        .text_color(palette.text_secondary)
-                        .child(description.to_owned()),
-                )
-            })
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
             .child(
-                div()
-                    .text_xs()
-                    .line_height(px(16.0))
-                    .text_color(palette.badge_link)
-                    .child(url.to_owned()),
-            )
-    } else {
-        div()
+                img(Arc::clone(og))
+                    .max_w_full()
+                    .max_h(px(214.0))
+                    .rounded(px(6.0))
+                    .object_fit(ObjectFit::Contain),
+            );
+    }
+
+    if let Some(title) = link_preview.and_then(|lp| lp.title.as_deref()) {
+        return div()
+            .w_full()
             .px_3()
             .py(px(10.0))
             .rounded(px(8.0))
             .bg(palette.surface_elevated)
             .border_1()
             .border_color(palette.border)
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
             .child(
                 div()
-                    .text_size(px(13.5))
-                    .line_height(px(20.0))
-                    .font_weight(FontWeight::MEDIUM)
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette.text_primary)
+                    .child(title.to_owned()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .line_height(px(16.0))
                     .text_color(palette.badge_link)
                     .child(url.to_owned()),
-            )
-    };
+            );
+    }
 
-    div().w_full().flex().flex_col().gap_3().child(card).child(
-        div()
-            .text_xs()
-            .text_color(palette.text_muted)
-            .child("Press Enter to paste link or Ctrl+Enter to copy"),
-    )
+    div()
+        .w_full()
+        .px_3()
+        .py(px(10.0))
+        .rounded(px(8.0))
+        .bg(palette.surface_elevated)
+        .border_1()
+        .border_color(palette.border)
+        .child(
+            div()
+                .text_size(px(13.5))
+                .line_height(px(20.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.badge_link)
+                .child(url.to_owned()),
+        )
 }
 
 fn render_email_preview(address: &str, palette: &ThemePalette) -> impl IntoElement {
