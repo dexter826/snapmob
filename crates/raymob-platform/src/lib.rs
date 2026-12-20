@@ -1,5 +1,12 @@
 #[cfg(windows)]
+mod error;
+#[cfg(windows)]
 mod windows;
 
 #[cfg(windows)]
-pub use windows::{Hotkey, PlatformError, WindowController, initialize_app, show_error};
+pub use error::PlatformError;
+#[cfg(windows)]
+pub use windows::{
+    Hotkey, SingleInstanceGuard, WinAppInfoProvider, WinDpapiSecretStore, WinShellLauncher,
+    WinStartupManager, WindowController, WindowTarget, initialize_app, show_error,
+};

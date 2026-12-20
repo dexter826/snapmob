@@ -1,30 +1,51 @@
-// Win32 handle ownership is implemented in this private module.
+// Win32 handle and resource ownership is implemented in this private module.
 #![allow(unsafe_code)]
 
-use windows::Win32::{
-    Foundation::{CloseHandle, HANDLE},
-    System::Threading::{CreateEventW, SetEvent},
-    UI::WindowsAndMessaging::{HHOOK, UnhookWindowsHookEx},
+use std::marker::PhantomData;
+
+use windows::{
+    Win32::{
+        Foundation::{
+            CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE, HLOCAL, HWND,
+            LocalFree, SetLastError,
+        },
+        Graphics::Gdi::{DeleteObject, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC},
+        Security::Cryptography::CRYPT_INTEGER_BLOB,
+        System::{
+            DataExchange::{CloseClipboard, OpenClipboard},
+            Registry::{HKEY, RegCloseKey},
+            Threading::{CreateEventW, CreateMutexW, SetEvent},
+        },
+        UI::WindowsAndMessaging::{
+            DestroyIcon, DestroyWindow, GetIconInfo, HHOOK, HICON, ICONINFO, UnhookWindowsHookEx,
+        },
+    },
+    core::{Error, HSTRING, Result},
 };
+use zeroize::Zeroize;
 
 pub(super) struct OwnedHandle(HANDLE);
 
-// SAFETY: Kernel event handles can be signaled and waited on from any thread.
+// SAFETY: Kernel event and process handles can be signaled, queried, and closed from any thread.
 unsafe impl Send for OwnedHandle {}
-// SAFETY: Concurrent waits and signals are synchronized by the kernel; the owner keeps the event live.
+// SAFETY: Concurrent kernel handle operations are synchronized by the OS; the owner keeps the handle live.
 unsafe impl Sync for OwnedHandle {}
 
 impl OwnedHandle {
-    pub(super) fn event() -> windows::core::Result<Self> {
-        // SAFETY: No attributes or name are needed for the unnamed shutdown event.
+    pub(super) fn event() -> Result<Self> {
+        // SAFETY: No attributes or name are needed for the unnamed manual-reset shutdown event.
         unsafe { CreateEventW(None, true, false, None) }.map(Self)
+    }
+
+    pub(super) fn from_raw(handle: HANDLE) -> Option<Self> {
+        (!handle.is_invalid()).then_some(Self(handle))
     }
 
     pub(super) const fn raw(&self) -> HANDLE {
         self.0
     }
 
-    pub(super) fn signal(&self) -> windows::core::Result<()> {
+    pub(super) fn signal(&self) -> Result<()> {
         // SAFETY: self owns a live event created with EVENT_MODIFY_STATE access.
         unsafe { SetEvent(self.0) }
     }
@@ -32,7 +53,7 @@ impl OwnedHandle {
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
-        // SAFETY: This guard uniquely owns the event handle and closes it once.
+        // SAFETY: This guard uniquely owns the kernel handle and closes it once.
         let _ = unsafe { CloseHandle(self.0) };
     }
 }
@@ -43,6 +64,228 @@ impl Drop for OwnedHhook {
     fn drop(&mut self) {
         // SAFETY: This guard uniquely owns the hook and drops on its installing thread.
         let _ = unsafe { UnhookWindowsHookEx(self.0) };
+    }
+}
+
+/// RAII owner for a Win32 window created on the current thread.
+pub(super) struct OwnedHwnd(HWND);
+
+impl OwnedHwnd {
+    pub(super) fn new(hwnd: HWND) -> Option<Self> {
+        (!hwnd.0.is_null()).then_some(Self(hwnd))
+    }
+
+    pub(super) const fn raw(&self) -> HWND {
+        self.0
+    }
+}
+
+impl Drop for OwnedHwnd {
+    fn drop(&mut self) {
+        // SAFETY: This guard uniquely owns the HWND and drops on its creating thread.
+        let _ = unsafe { DestroyWindow(self.0) };
+    }
+}
+
+/// RAII owner for a Win32 `HICON` handle.
+pub(super) struct OwnedHicon(HICON);
+
+impl OwnedHicon {
+    pub(super) fn new(hicon: HICON) -> Option<Self> {
+        (!hicon.0.is_null()).then_some(Self(hicon))
+    }
+
+    pub(super) const fn raw(&self) -> HICON {
+        self.0
+    }
+}
+
+impl Drop for OwnedHicon {
+    fn drop(&mut self) {
+        // SAFETY: This guard uniquely owns the HICON and destroys it once.
+        let _ = unsafe { DestroyIcon(self.0) };
+    }
+}
+
+/// RAII guard for an open Win32 clipboard session on the current thread.
+#[allow(
+    dead_code,
+    reason = "Used by clipboard watcher and paste engine adapters"
+)]
+pub(super) struct ClipboardGuard {
+    _not_send_sync: PhantomData<*mut ()>,
+}
+
+#[allow(
+    dead_code,
+    reason = "Used by clipboard watcher and paste engine adapters"
+)]
+impl ClipboardGuard {
+    pub(super) fn open(owner: Option<HWND>) -> Result<Self> {
+        // SAFETY: OpenClipboard accepts an optional window handle and pairs with CloseClipboard in Drop.
+        unsafe { OpenClipboard(owner) }?;
+        Ok(Self {
+            _not_send_sync: PhantomData,
+        })
+    }
+}
+
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        // SAFETY: This guard was created by a successful OpenClipboard on this thread.
+        let _ = unsafe { CloseClipboard() };
+    }
+}
+
+/// RAII owner for a DPAPI `DATA_BLOB` allocated via `LocalAlloc`.
+/// Zeroizes the buffer before calling `LocalFree`.
+pub(super) struct DpapiBuffer {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl DpapiBuffer {
+    /// # Safety
+    /// `blob.pbData` must be either null or a `LocalAlloc`-allocated buffer uniquely owned by
+    /// this guard with at least `blob.cbData` readable and writable bytes.
+    pub(super) unsafe fn from_blob(blob: CRYPT_INTEGER_BLOB) -> Self {
+        let len = usize::try_from(blob.cbData).unwrap_or(0);
+        Self {
+            ptr: blob.pbData,
+            len,
+        }
+    }
+
+    pub(super) fn as_slice(&self) -> &[u8] {
+        if self.ptr.is_null() || self.len == 0 {
+            return &[];
+        }
+        // SAFETY: Constructor guarantees `self.ptr` points to `self.len` initialized readable bytes.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl Drop for DpapiBuffer {
+    fn drop(&mut self) {
+        if self.ptr.is_null() {
+            return;
+        }
+        if self.len > 0 {
+            // SAFETY: Constructor guarantees exclusive mutable access to `self.len` bytes until LocalFree.
+            let slice = unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) };
+            slice.zeroize();
+        }
+        // SAFETY: `self.ptr` was allocated by Win32 DPAPI via LocalAlloc and is freed once here.
+        let _ = unsafe { LocalFree(Some(HLOCAL(self.ptr.cast()))) };
+        self.ptr = std::ptr::null_mut();
+        self.len = 0;
+    }
+}
+
+/// RAII owner for a named Win32 mutex used for single-instance enforcement.
+pub(super) struct OwnedMutex {
+    _handle: OwnedHandle,
+}
+
+impl OwnedMutex {
+    /// Creates a named mutex without acquiring thread-affine ownership.
+    /// Returns `Ok(None)` when a mutex with the same name already exists.
+    pub(super) fn try_create(name: &HSTRING) -> Result<Option<Self>> {
+        // SAFETY: SetLastError clears thread-local error state before CreateMutexW.
+        unsafe { SetLastError(ERROR_SUCCESS) };
+        // SAFETY: `name` is a valid null-terminated UTF-16 string; bInitialOwner is false.
+        let handle = unsafe { CreateMutexW(None, false, name) }?;
+        // SAFETY: GetLastError reads the error status recorded by CreateMutexW on this thread.
+        let last_error = unsafe { GetLastError() };
+        let owned = OwnedHandle::from_raw(handle).ok_or_else(Error::from_win32)?;
+        if last_error == ERROR_ALREADY_EXISTS {
+            // Drop `owned` immediately so we do not keep the existing mutex alive.
+            return Ok(None);
+        }
+        Ok(Some(Self { _handle: owned }))
+    }
+}
+
+/// RAII owner for an opened Win32 registry key handle.
+pub(super) struct OwnedHkey(HKEY);
+
+impl OwnedHkey {
+    pub(super) fn new(hkey: HKEY) -> Option<Self> {
+        (!hkey.0.is_null()).then_some(Self(hkey))
+    }
+
+    pub(super) const fn raw(&self) -> HKEY {
+        self.0
+    }
+}
+
+impl Drop for OwnedHkey {
+    fn drop(&mut self) {
+        // SAFETY: This guard uniquely owns the registry key handle and closes it once.
+        let _ = unsafe { RegCloseKey(self.0) };
+    }
+}
+
+/// RAII owner for the screen device context obtained via `GetDC(None)`.
+pub(super) struct OwnedScreenDc(HDC);
+
+impl OwnedScreenDc {
+    pub(super) fn acquire() -> Result<Self> {
+        // SAFETY: Passing None requests the screen DC, released in Drop via ReleaseDC(None, hdc).
+        let hdc = unsafe { GetDC(None) };
+        if hdc.0.is_null() {
+            return Err(Error::from_win32());
+        }
+        Ok(Self(hdc))
+    }
+
+    pub(super) const fn raw(&self) -> HDC {
+        self.0
+    }
+}
+
+impl Drop for OwnedScreenDc {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was returned by GetDC(None) and has not been released yet.
+        let _ = unsafe { ReleaseDC(None, self.0) };
+    }
+}
+
+/// RAII owner for a GDI `HBITMAP` handle.
+pub(super) struct OwnedHbitmap(HBITMAP);
+
+impl OwnedHbitmap {
+    pub(super) fn new(bitmap: HBITMAP) -> Option<Self> {
+        (!bitmap.0.is_null()).then_some(Self(bitmap))
+    }
+
+    pub(super) const fn raw(&self) -> HBITMAP {
+        self.0
+    }
+}
+
+impl Drop for OwnedHbitmap {
+    fn drop(&mut self) {
+        // SAFETY: This guard uniquely owns the GDI bitmap object and deletes it once.
+        let _ = unsafe { DeleteObject(HGDIOBJ(self.0.0)) };
+    }
+}
+
+/// RAII owner for the bitmaps allocated by `GetIconInfo`.
+pub(super) struct OwnedIconInfo {
+    pub(super) color: Option<OwnedHbitmap>,
+    pub(super) mask: Option<OwnedHbitmap>,
+}
+
+impl OwnedIconInfo {
+    pub(super) fn from_icon(icon: &OwnedHicon) -> Result<Self> {
+        let mut info = ICONINFO::default();
+        // SAFETY: `icon.raw()` is a live HICON and `info` is valid writable output storage.
+        unsafe { GetIconInfo(icon.raw(), &raw mut info) }?;
+        Ok(Self {
+            color: OwnedHbitmap::new(info.hbmColor),
+            mask: OwnedHbitmap::new(info.hbmMask),
+        })
     }
 }
 
@@ -62,6 +305,48 @@ mod tests {
         // SAFETY: GetHandleInformation validates a handle value, including a closed one.
         let result = unsafe { GetHandleInformation(handle, &raw mut flags) };
         assert!(result.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn owned_mutex_releases_on_drop() -> windows::core::Result<()> {
+        let name = HSTRING::from(format!(
+            r"Local\MOB.RayMOB.Test.RaiiMutex.{}",
+            std::process::id()
+        ));
+        let first = OwnedMutex::try_create(&name)?.expect("first mutex creation succeeds");
+        assert!(OwnedMutex::try_create(&name)?.is_none());
+        drop(first);
+        let third = OwnedMutex::try_create(&name)?;
+        assert!(third.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn dpapi_buffer_reads_and_frees_local_alloc() -> windows::core::Result<()> {
+        use windows::Win32::System::Memory::{LPTR, LocalAlloc};
+
+        let secret = b"top-secret-bytes";
+        // SAFETY: Allocates a zero-initialized LocalAlloc block of `secret.len()` bytes.
+        let mem = unsafe { LocalAlloc(LPTR, secret.len()) }?;
+        let ptr = mem.0.cast::<u8>();
+        assert!(!ptr.is_null());
+        // SAFETY: `ptr` points to `secret.len()` writable bytes uniquely owned here.
+        unsafe { std::ptr::copy_nonoverlapping(secret.as_ptr(), ptr, secret.len()) };
+
+        let blob = CRYPT_INTEGER_BLOB {
+            cbData: u32::try_from(secret.len()).expect("fits u32"),
+            pbData: ptr,
+        };
+        // SAFETY: `blob.pbData` was allocated by LocalAlloc with `blob.cbData` bytes and transferred here.
+        let guard = unsafe { DpapiBuffer::from_blob(blob) };
+        assert_eq!(guard.as_slice(), secret);
+        drop(guard);
+
+        // SAFETY: Null pointer with zero length is explicitly allowed by DpapiBuffer.
+        let empty = unsafe { DpapiBuffer::from_blob(CRYPT_INTEGER_BLOB::default()) };
+        assert_eq!(empty.as_slice(), &[] as &[u8]);
+        drop(empty);
         Ok(())
     }
 }

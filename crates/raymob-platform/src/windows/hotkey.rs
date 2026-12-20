@@ -228,7 +228,8 @@ impl Hotkey {
                 Err(error) => {
                     let _ = ready.send(Err(error));
                 }
-            })?;
+            })
+            .map_err(PlatformError::HotkeyThread)?;
         let hotkey = Self {
             stop,
             worker: Some(worker),

@@ -1,0 +1,27 @@
+#[derive(Debug, thiserror::Error)]
+pub enum PlatformError {
+    #[error(transparent)]
+    Windows(#[from] ::windows::core::Error),
+    #[error("could not start the hotkey thread: {0}")]
+    HotkeyThread(#[source] std::io::Error),
+    #[error("a hotkey is already registered")]
+    HotkeyAlreadyRegistered,
+    #[error("the hotkey thread stopped during startup")]
+    HotkeyThreadStopped,
+    #[error("expected a Win32 window handle")]
+    InvalidWindowHandle,
+    #[error("Windows did not give RayMOB keyboard focus")]
+    ForegroundDenied,
+    #[error("could not start the single-instance wake thread: {0}")]
+    SingleInstanceThread(#[source] std::io::Error),
+    #[error("the single-instance wake thread stopped during startup")]
+    SingleInstanceStopped,
+    #[error("invalid platform argument: {0}")]
+    InvalidArgument(&'static str),
+    #[error("Windows shell launch failed with code {code}")]
+    ShellLaunchFailed { code: isize },
+    #[error("could not decode or validate icon image")]
+    InvalidImageData,
+    #[error("platform I/O error: {0}")]
+    Io(#[source] std::io::Error),
+}

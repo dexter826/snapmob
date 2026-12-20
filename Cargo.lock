@@ -4755,10 +4755,14 @@ name = "raymob-platform"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
+ "image",
  "parking_lot",
  "raw-window-handle",
+ "raymob-core",
+ "tempfile",
  "thiserror 2.0.21",
  "windows 0.61.3",
+ "zeroize",
 ]
 
 [[package]]
