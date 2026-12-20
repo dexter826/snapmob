@@ -56,9 +56,9 @@ impl Drop for OwnedWindowClass {
     }
 }
 
-struct UserDataGuard(HWND);
+struct UserDataGuard<'a>(HWND, PhantomData<&'a WakeWindowState>);
 
-impl Drop for UserDataGuard {
+impl Drop for UserDataGuard<'_> {
     fn drop(&mut self) {
         // SAFETY: Clears GWLP_USERDATA on the window's owning thread before state or HWND drops.
         let _ = unsafe { SetWindowLongPtrW(self.0, GWLP_USERDATA, 0) };
@@ -178,13 +178,13 @@ fn notify_existing_instance(class_name: &HSTRING, window_title: &HSTRING) {
 struct WakeWindowResources<'a> {
     // Struct fields drop in declaration order:
     // 1. Clear GWLP_USERDATA while both HWND and WakeWindowState are live.
-    _user_data: UserDataGuard,
+    //    `UserDataGuard<'a>` implements `Drop` and carries `PhantomData<&'a WakeWindowState>`,
+    //    so Rust's `dropck` requires `'a` to strictly outlive `WakeWindowResources<'a>`'s drop.
+    _user_data: UserDataGuard<'a>,
     // 2. Destroy the HWND before unregistering its window class.
     _hwnd: OwnedHwnd,
     // 3. Unregister the window class once no windows remain.
     _class: OwnedWindowClass,
-    // 4. Tie resource lifetime to the borrowed WakeWindowState stored in GWLP_USERDATA.
-    _state: PhantomData<&'a WakeWindowState>,
 }
 
 fn run_wake_thread(
@@ -286,13 +286,12 @@ fn create_wake_window<'a>(
     if prev == 0 && unsafe { GetLastError() } != ERROR_SUCCESS {
         return Err(WinError::from_win32().into());
     }
-    let user_data = UserDataGuard(owned_hwnd.raw());
+    let user_data = UserDataGuard(owned_hwnd.raw(), PhantomData);
 
     Ok(WakeWindowResources {
         _user_data: user_data,
         _hwnd: owned_hwnd,
         _class: owned_class,
-        _state: PhantomData,
     })
 }
 
@@ -310,8 +309,9 @@ unsafe extern "system" fn wake_wnd_proc(
         let raw_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WakeWindowState;
         // SAFETY: GWLP_USERDATA is either null or points to the heap-allocated `WakeWindowState`
         // (`Box<WakeWindowState>`) owned by `run_wake_thread` on this thread;
-        // `WakeWindowResources<'a>` binds its lifetime to that borrow and `UserDataGuard` clears
-        // GWLP_USERDATA to 0 before HWND destruction or `state` drop.
+        // `UserDataGuard<'a>` implements `Drop` with `PhantomData<&'a WakeWindowState>`, so Rust's
+        // drop checker enforces that `UserDataGuard` clears GWLP_USERDATA to 0 before HWND
+        // destruction or `state` drop.
         if let Some(state) = unsafe { raw_ptr.as_ref() } {
             let _ = state.wake_tx.try_send(());
         }
@@ -382,12 +382,26 @@ mod tests {
             create_wake_window(class_name, window_title, state)
         }
 
+        assert!(std::mem::needs_drop::<UserDataGuard<'_>>());
+
         let (wake_tx, _wake_rx) = bounded(1);
         let state = Box::new(WakeWindowState { wake_tx });
         let (class_name, window_title) = wake_window_names(&unique_mutex_name("lifetime"));
         let resources =
             assert_bound(&class_name, &window_title, &state).expect("create wake window");
+
+        // SAFETY: Searching HWND_MESSAGE for the window just created on this thread.
+        let hwnd = unsafe { FindWindowExW(Some(HWND_MESSAGE), None, &class_name, &window_title) }
+            .expect("wake window exists while resources are live");
+        // SAFETY: `hwnd` is owned by this thread and live until `resources` drops.
+        let installed_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+        assert_eq!(installed_ptr, std::ptr::from_ref(&*state) as isize);
+
         drop(resources);
+        // SAFETY: Searching HWND_MESSAGE after `resources` dropped confirms teardown.
+        let after_drop =
+            unsafe { FindWindowExW(Some(HWND_MESSAGE), None, &class_name, &window_title) };
+        assert!(after_drop.is_err() || after_drop.is_ok_and(|h| h.0.is_null()));
         drop(state);
     }
 }
