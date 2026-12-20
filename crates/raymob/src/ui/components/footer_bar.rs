@@ -1,0 +1,166 @@
+use gpui::{FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px};
+
+use crate::{
+    coordinator::{NotificationKind, UiNotification},
+    ui::theme::ThemePalette,
+};
+
+pub fn render_footer_bar(
+    active_target_name: Option<&str>,
+    has_selection: bool,
+    is_paused: bool,
+    notification: Option<&UiNotification>,
+    palette: &ThemePalette,
+) -> impl IntoElement {
+    let paste_label = match active_target_name {
+        Some(name) if !name.is_empty() => format!("Paste to {name}"),
+        _ => "Paste".to_owned(),
+    };
+
+    let left_status = if let Some(notice) = notification {
+        render_notification_pill(notice, palette).into_any_element()
+    } else {
+        render_brand_status(is_paused, palette).into_any_element()
+    };
+
+    div()
+        .h(px(36.0))
+        .w_full()
+        .px_3()
+        .bg(palette.surface_elevated)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(left_status)
+        .child(render_action_hints(&paste_label, has_selection, palette))
+}
+
+fn render_notification_pill(notice: &UiNotification, palette: &ThemePalette) -> impl IntoElement {
+    let color = match notice.kind {
+        NotificationKind::Info => palette.accent,
+        NotificationKind::Warning => palette.warning,
+        NotificationKind::Error => palette.danger,
+    };
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .w(px(6.0))
+                .h(px(6.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(color),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(color)
+                .child(notice.message.clone()),
+        )
+}
+
+fn render_brand_status(is_paused: bool, palette: &ThemePalette) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .w(px(7.0))
+                .h(px(7.0))
+                .rounded(px(2.0))
+                .bg(if is_paused {
+                    palette.warning
+                } else {
+                    palette.accent
+                }),
+        )
+        .child(
+            div()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.text_secondary)
+                .child("RayMOB"),
+        )
+        .when(is_paused, |el| {
+            el.child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(palette.warning.opacity(0.18))
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette.warning)
+                    .child("Paused"),
+            )
+        })
+}
+
+fn render_action_hints(
+    paste_label: &str,
+    has_selection: bool,
+    palette: &ThemePalette,
+) -> impl IntoElement {
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if has_selection {
+                            palette.text_primary
+                        } else {
+                            palette.text_muted
+                        })
+                        .child(paste_label.to_owned()),
+                )
+                .child(keycap("↵", palette)),
+        )
+        .child(div().w(px(1.0)).h(px(14.0)).bg(palette.border))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(palette.text_secondary)
+                        .child("Actions"),
+                )
+                .child(keycap("^K", palette)),
+        )
+}
+
+fn keycap(label: &str, palette: &ThemePalette) -> impl IntoElement {
+    div()
+        .px(px(5.0))
+        .py(px(1.0))
+        .rounded(px(4.0))
+        .bg(palette.keycap_bg)
+        .border_1()
+        .border_color(palette.border)
+        .text_size(px(10.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(palette.text_secondary)
+        .child(label.to_owned())
+}

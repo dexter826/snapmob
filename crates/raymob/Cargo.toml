@@ -7,13 +7,18 @@ license.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 anyhow.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+crossbeam-channel.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
 gpui-tray.workspace = true
 image.workspace = true
 raw-window-handle.workspace = true
+raymob-core = { path = "../raymob-core" }
 raymob-platform = { path = "../raymob-platform" }
+raymob-storage = { path = "../raymob-storage" }
 smol.workspace = true
+tracing.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
 winresource.workspace = true

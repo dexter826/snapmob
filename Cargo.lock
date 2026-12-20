@@ -4721,13 +4721,18 @@ name = "raymob"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
+ "crossbeam-channel",
  "gpui",
  "gpui-component",
  "gpui-tray",
  "image",
  "raw-window-handle",
+ "raymob-core",
  "raymob-platform",
+ "raymob-storage",
  "smol",
+ "tracing",
  "winresource",
 ]
 

@@ -1,75 +1,194 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod coordinator;
+#[cfg(windows)]
+mod tray;
+#[cfg(windows)]
+mod ui;
+
+#[cfg(windows)]
 mod desktop {
+    use std::{
+        path::PathBuf,
+        rc::Rc,
+        sync::{Arc, atomic::AtomicBool},
+    };
+
     use anyhow::{Context as _, Result};
+    use crossbeam_channel::Sender;
     use gpui::{
-        App, AppContext, Application, AsyncApp, Context, Entity, Focusable, Global, MenuItem,
-        ParentElement, Render, Styled, Window, WindowBounds, WindowHandle, WindowKind,
-        WindowOptions, actions, div, px, size,
+        App, AppContext, Application, AsyncApp, Entity, Global, WindowBounds, WindowHandle,
+        WindowKind, WindowOptions, px, size,
     };
-    use gpui_component::{
-        Root, Theme, ThemeMode,
-        input::{Input, InputState},
-    };
-    use gpui_tray::{Icon, Tray};
+    use gpui_component::Root;
     use raw_window_handle::HasWindowHandle;
-    use raymob_platform::{Hotkey, PlatformError, WindowController, initialize_app, show_error};
+    use raymob_core::{
+        config::{AppearanceConfig, ConfigSource, ConfigStore, ThemeMode},
+        ports::{HotkeyManager as _, WindowController as _},
+    };
+    use raymob_platform::{
+        DEFAULT_POPUP_LOGICAL_SIZE, PlatformError, SelfWriteSuppressor, SingleInstanceGuard,
+        WinDpapiSecretStore, WinHotkeyManager, WinWindowController, WindowTarget, initialize_app,
+        show_error,
+    };
+    use raymob_storage::{StorageRecovery, open_or_recover_storage};
 
-    const APP_NAME: &str = "RayMOB";
-    const WIDTH: i16 = 560;
-    const HEIGHT: i16 = 80;
-    const ICON: &[u8] = include_bytes!("../../../assets/icons/raymob.ico");
+    use crate::{
+        coordinator::{AppCoordinator, CoordinatorInit, UiCommand, UiEvent, UiNotification},
+        tray::{OpenPopup, OpenSettings, QuitApp, TogglePause, TrayController},
+        ui::{
+            theme::ThemePalette,
+            views::main_popup::{CommandSender, HideCallback, MainPopupView},
+        },
+    };
 
-    actions!(raymob, [Toggle, Quit]);
-
-    struct Popup {
-        input: Entity<InputState>,
+    struct OpenedPopupWindow {
+        window: WindowHandle<Root>,
+        view: Entity<MainPopupView>,
+        controller: Rc<WinWindowController>,
+        system_is_dark: bool,
     }
 
-    impl Render for Popup {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
-            div()
-                .flex()
-                .items_center()
-                .size_full()
-                .p_4()
-                .child(Input::new(&self.input))
-        }
+    struct DesktopState {
+        popup_window: WindowHandle<Root>,
+        popup_view: Entity<MainPopupView>,
+        window_controller: Rc<WinWindowController>,
+        tray: TrayController,
+        coordinator: AppCoordinator,
+        hotkey: Option<WinHotkeyManager>,
+        _single_instance: SingleInstanceGuard,
+        appearance: AppearanceConfig,
+        system_is_dark: bool,
     }
 
-    struct Desktop {
-        window: WindowController,
-        tray: Tray,
-        hotkey: Option<Hotkey>,
-    }
+    impl Global for DesktopState {}
 
-    impl Global for Desktop {}
+    struct BootContext {
+        single_instance: SingleInstanceGuard,
+        coordinator: AppCoordinator,
+        hotkey: Option<WinHotkeyManager>,
+        appearance: AppearanceConfig,
+    }
 
     pub fn run() -> Result<()> {
-        initialize_app()?;
-        Application::new().run(|cx| {
-            cx.spawn(async |cx| {
-                if let Err(error) = setup(cx) {
+        initialize_app().context("could not initialize Windows platform")?;
+
+        // Step 1: Single-instance check before opening config/storage or creating windows.
+        let Some(single_instance) = SingleInstanceGuard::acquire_or_notify()
+            .context("could not initialize single-instance guard")?
+        else {
+            return Ok(());
+        };
+
+        let (config_path, data_dir) = resolve_app_paths()?;
+        let mut initial_notifications = Vec::new();
+
+        // Step 2: Load or recover config.toml.
+        let loaded_config = ConfigStore::load_or_recover(&config_path).with_context(|| {
+            format!("could not load configuration at {}", config_path.display())
+        })?;
+        if let ConfigSource::Recovered { backup_path, .. } = &loaded_config.source {
+            initial_notifications.push(UiNotification::warning(format!(
+                "Configuration was reset to defaults; backup saved at {}",
+                backup_path.display()
+            )));
+        }
+        let config = loaded_config.config;
+
+        // Step 3: Open or recover encrypted storage.
+        let storage = open_or_recover_storage(&data_dir, &WinDpapiSecretStore::new())
+            .with_context(|| format!("could not open storage at {}", data_dir.display()))?;
+        if let Some(StorageRecovery::ResetFromBackup { backup_dir }) = &storage.recovery {
+            initial_notifications.push(UiNotification::warning(format!(
+                "History database was recovered; previous data backed up to {}",
+                backup_dir.display()
+            )));
+        }
+
+        // Step 4: Start hotkey manager and background worker coordinator.
+        let suppressor = Arc::new(SelfWriteSuppressor::new());
+        let paused = Arc::new(AtomicBool::new(false));
+        let hotkey = match WinHotkeyManager::start(&config.hotkey) {
+            Ok(manager) => Some(manager),
+            Err(err) => {
+                tracing::warn!("could not register global hotkey: {err}");
+                initial_notifications.push(UiNotification::warning(
+                    "Could not register global hotkey — open RayMOB from the system tray",
+                ));
+                None
+            }
+        };
+
+        let initial_appearance = config.appearance;
+        let coordinator = AppCoordinator::start(CoordinatorInit {
+            data_dir,
+            config_path,
+            config,
+            storage,
+            suppressor,
+            paused,
+            initial_notifications,
+        })?;
+
+        let boot = BootContext {
+            single_instance,
+            coordinator,
+            hotkey,
+            appearance: initial_appearance,
+        };
+
+        Application::new().run(move |cx| {
+            cx.spawn(async move |cx| {
+                if let Err(error) = setup(boot, cx) {
                     show_error(&format!("Could not start RayMOB:\n{error:#}"));
                     let _ = cx.update(|cx| cx.quit());
                 }
             })
             .detach();
         });
+
         Ok(())
     }
 
-    fn open_popup(cx: &mut App) -> Result<(WindowHandle<Root>, WindowController)> {
+    fn resolve_app_paths() -> Result<(PathBuf, PathBuf)> {
+        let roaming = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .map(|p| PathBuf::from(p).join("AppData").join("Roaming"))
+            })
+            .context("could not locate APPDATA directory")?;
+        let local = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .map(|p| PathBuf::from(p).join("AppData").join("Local"))
+            })
+            .context("could not locate LOCALAPPDATA directory")?;
+
+        Ok((
+            roaming.join("RayMOB").join("config.toml"),
+            local.join("RayMOB"),
+        ))
+    }
+
+    fn open_popup_window(
+        appearance: AppearanceConfig,
+        is_paused: bool,
+        cmd_tx: &Sender<UiCommand>,
+        cx: &mut App,
+    ) -> Result<OpenedPopupWindow> {
         gpui_component::init(cx);
-        Theme::change(ThemeMode::Dark, None, cx);
-        let popup = cx.open_window(
+        let (width, height) = DEFAULT_POPUP_LOGICAL_SIZE;
+        let mut popup_view_slot: Option<Entity<MainPopupView>> = None;
+
+        #[allow(clippy::cast_precision_loss)]
+        let bounds = gpui::Bounds::centered(None, size(px(width as f32), px(height as f32)), cx);
+
+        let popup_window = cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(gpui::Bounds::centered(
-                    None,
-                    size(px(f32::from(WIDTH)), px(f32::from(HEIGHT))),
-                    cx,
-                ))),
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: None,
                 focus: false,
                 show: false,
@@ -80,98 +199,356 @@ mod desktop {
                 ..WindowOptions::default()
             },
             |window, cx| {
-                let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
-                window.focus(&input.focus_handle(cx));
-                let popup = cx.new(|_| Popup { input });
-                cx.new(|cx| Root::new(popup, window, cx))
+                let send_tx = cmd_tx.clone();
+                let send_command: CommandSender = Rc::new(move |cmd| {
+                    if let Err(err) = send_tx.send(cmd) {
+                        tracing::warn!("failed to send UI command: {err}");
+                    }
+                });
+
+                let hide_tx = cmd_tx.clone();
+                let hide_and_send: HideCallback = Rc::new(move |after_hide, cx| {
+                    let controller = Rc::clone(&cx.global::<DesktopState>().window_controller);
+                    let tx = hide_tx.clone();
+                    // Run Win32 ShowWindow outside any active GPUI entity/App borrow, then
+                    // dispatch the post-hide command (e.g., Paste) strictly afterwards.
+                    cx.foreground_executor()
+                        .spawn(async move {
+                            let _ = controller.hide();
+                            if let Some(cmd) = after_hide {
+                                let _ = tx.send(cmd);
+                            }
+                        })
+                        .detach();
+                });
+
+                let view = cx.new(|cx| {
+                    MainPopupView::new(
+                        appearance,
+                        true,
+                        false,
+                        is_paused,
+                        send_command,
+                        hide_and_send,
+                        window,
+                        cx,
+                    )
+                });
+                popup_view_slot = Some(view.clone());
+                cx.new(|cx| Root::new(view, window, cx))
             },
         )?;
-        let controller = popup.update(cx, |_, window, cx| -> Result<_> {
-            let handle = HasWindowHandle::window_handle(window)
-                .map_err(|_| PlatformError::InvalidWindowHandle)?;
-            let controller = WindowController::new(handle)?;
-            window.on_window_should_close(cx, move |_, cx| {
-                cx.foreground_executor()
-                    .spawn(async move { controller.hide() })
-                    .detach();
-                false
-            });
-            Ok(controller)
-        })??;
-        Ok((popup, controller))
+
+        let popup_view = popup_view_slot.context("popup view was not initialized")?;
+
+        let (controller, system_is_dark) =
+            popup_window.update(cx, |_, window, cx| -> Result<_> {
+                let handle = HasWindowHandle::window_handle(window)
+                    .map_err(|_| PlatformError::InvalidWindowHandle)?;
+                let controller = Rc::new(WinWindowController::new(handle)?);
+                let system_is_dark = controller.system_is_dark().unwrap_or(true);
+
+                let close_ctrl = Rc::clone(&controller);
+                let close_view = popup_view.clone();
+                window.on_window_should_close(cx, move |_, cx| {
+                    close_view.update(cx, MainPopupView::on_popup_hidden_external);
+                    let ctrl = Rc::clone(&close_ctrl);
+                    cx.foreground_executor()
+                        .spawn(async move {
+                            let _ = ctrl.hide();
+                        })
+                        .detach();
+                    false
+                });
+
+                Ok((controller, system_is_dark))
+            })??;
+
+        Ok(OpenedPopupWindow {
+            window: popup_window,
+            view: popup_view,
+            controller,
+            system_is_dark,
+        })
     }
 
-    fn setup(cx: &mut AsyncApp) -> Result<()> {
-        let (popup, controller) = cx.update(open_popup)??;
-        // Native show/style calls can synchronously dispatch GPUI window callbacks.
-        if controller.configure()? {
-            popup.update(cx, |_, window, cx| {
-                let theme = Theme::global_mut(cx);
-                theme.background = theme.background.opacity(0.72);
-                window.refresh();
-            })?;
-        }
-        let icon = image::load_from_memory_with_format(ICON, image::ImageFormat::Ico)?.into_rgba8();
-        let (width, height) = icon.dimensions();
-        let icon = Icon::from_rgba(icon.into_raw(), width, height).build()?;
-        cx.update(|cx| -> Result<()> {
-            let tray = Tray::builder()
-                .icon(icon)
-                .title(APP_NAME)
-                .tooltip(APP_NAME)
-                .on_activate(Toggle)
-                .menu(|_| {
-                    vec![
-                        MenuItem::action("Toggle", Toggle),
-                        MenuItem::action("Quit", Quit),
-                    ]
-                })
-                .build(cx)?;
-            let (hotkey, notifications) = Hotkey::start().context("Could not register Win+V")?;
-            cx.set_global(Desktop {
-                window: controller,
-                tray,
-                hotkey: Some(hotkey),
-            });
-            cx.on_action(toggle);
-            cx.on_action(quit);
+    fn setup(boot: BootContext, cx: &mut AsyncApp) -> Result<()> {
+        let initial_paused = boot.coordinator.is_paused();
+        let paused_flag = boot.coordinator.paused_flag();
+        let cmd_tx = boot.coordinator.command_sender();
+        let coordinator_events = boot.coordinator.events().clone();
+        let wake_events = boot.single_instance.wake_events().clone();
+        let hotkey_events = boot.hotkey.as_ref().map(|hk| hk.events().clone());
+        let appearance = boot.appearance;
 
+        let opened =
+            cx.update(|cx| open_popup_window(appearance, initial_paused, &cmd_tx, cx))??;
+
+        // Native DWM/style calls run outside cx.update to avoid re-entrant GPUI callbacks.
+        let backdrop_active = opened
+            .controller
+            .apply_theme_and_backdrop(appearance)
+            .unwrap_or(false);
+
+        let theme_changes = opened.controller.system_theme_changes().clone();
+        cx.update(|cx| -> Result<()> {
+            let palette = ThemePalette::resolve(appearance.theme, opened.system_is_dark);
+            palette.apply_to_gpui_theme(backdrop_active, cx);
+
+            let _ = opened.window.update(cx, |_, window, cx| {
+                opened.view.update(cx, |view, cx| {
+                    view.attach_window_controller(Rc::clone(&opened.controller));
+                    view.set_appearance(appearance, opened.system_is_dark, backdrop_active, cx);
+                });
+                window.refresh();
+            });
+
+            let tray = TrayController::new(&paused_flag, cx)?;
+
+            cx.set_global(DesktopState {
+                popup_window: opened.window,
+                popup_view: opened.view,
+                window_controller: opened.controller,
+                tray,
+                coordinator: boot.coordinator,
+                hotkey: boot.hotkey,
+                _single_instance: boot.single_instance,
+                appearance,
+                system_is_dark: opened.system_is_dark,
+            });
+
+            cx.on_action(on_open_popup_action);
+            cx.on_action(on_toggle_pause_action);
+            cx.on_action(on_open_settings_action);
+            cx.on_action(on_quit_action);
+
+            Ok(())
+        })??;
+
+        spawn_event_bridges(
+            coordinator_events,
+            hotkey_events,
+            wake_events,
+            theme_changes,
+            cx,
+        );
+        Ok(())
+    }
+
+    fn spawn_event_bridges(
+        coordinator_events: crossbeam_channel::Receiver<UiEvent>,
+        hotkey_events: Option<
+            crossbeam_channel::Receiver<raymob_core::ports::HotkeyEvent<WindowTarget>>,
+        >,
+        wake_events: crossbeam_channel::Receiver<()>,
+        theme_changes: crossbeam_channel::Receiver<bool>,
+        cx: &mut AsyncApp,
+    ) {
+        cx.spawn(async move |cx| {
+            loop {
+                let rx = coordinator_events.clone();
+                let Ok(first) = smol::unblock(move || rx.recv()).await else {
+                    break;
+                };
+                let mut batch = vec![first];
+                while let Ok(next) = coordinator_events.try_recv() {
+                    batch.push(next);
+                }
+                if cx
+                    .update(|cx| handle_coordinator_events(batch, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        if let Some(hotkey_rx) = hotkey_events {
             cx.spawn(async move |cx| {
                 loop {
-                    let notifications = notifications.clone();
-                    if smol::unblock(move || notifications.recv()).await.is_err()
-                        || cx.update(|cx| toggle(&Toggle, cx)).is_err()
+                    let rx = hotkey_rx.clone();
+                    let Ok(event) = smol::unblock(move || rx.recv()).await else {
+                        break;
+                    };
+                    if cx
+                        .update(|cx| toggle_popup_with_target(event.target, cx))
+                        .is_err()
                     {
                         break;
                     }
                 }
             })
             .detach();
-            Ok(())
-        })?
-    }
+        }
 
-    fn toggle(_: &Toggle, cx: &mut App) {
-        let window = cx.global::<Desktop>().window;
-        cx.foreground_executor()
-            .spawn(async move {
-                if window.is_visible() {
-                    window.hide();
-                } else {
-                    match window.show_centered(i32::from(WIDTH), i32::from(HEIGHT)) {
-                        Ok(()) | Err(PlatformError::ForegroundDenied) => {}
-                        Err(error) => show_error(&format!("Could not toggle RayMOB:\n{error:#}")),
-                    }
+        cx.spawn(async move |cx| {
+            loop {
+                let rx = wake_events.clone();
+                if smol::unblock(move || rx.recv()).await.is_err() {
+                    break;
                 }
-            })
-            .detach();
+                if cx.update(|cx| show_popup_with_target(None, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |cx| {
+            loop {
+                let rx = theme_changes.clone();
+                let Ok(is_dark) = smol::unblock(move || rx.recv()).await else {
+                    break;
+                };
+                if cx
+                    .update(|cx| apply_system_theme_change(is_dark, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
-    fn quit(_: &Quit, cx: &mut App) {
-        let desktop = cx.global_mut::<Desktop>();
-        drop(desktop.hotkey.take());
-        let tray = desktop.tray.clone();
-        let _ = tray.close(cx);
+    fn handle_coordinator_events(events: Vec<UiEvent>, cx: &mut App) {
+        let popup_view = cx.global::<DesktopState>().popup_view.clone();
+        let mut pause_update = None;
+
+        for event in events {
+            if let UiEvent::PauseChanged { is_paused } = &event {
+                pause_update = Some(*is_paused);
+            }
+            popup_view.update(cx, |view, cx| view.handle_ui_event(event, cx));
+        }
+
+        if let Some(is_paused) = pause_update {
+            let tray = cx.global::<DesktopState>().tray.clone();
+            tray.set_paused(is_paused, cx);
+        }
+    }
+
+    fn toggle_popup_with_target(target: Option<WindowTarget>, cx: &mut App) {
+        let state = cx.global::<DesktopState>();
+        let controller = Rc::clone(&state.window_controller);
+        let popup_window = state.popup_window;
+        let popup_view = state.popup_view.clone();
+
+        if controller.is_visible() {
+            popup_view.update(cx, MainPopupView::on_popup_hidden_external);
+            cx.foreground_executor()
+                .spawn(async move {
+                    let _ = controller.hide();
+                })
+                .detach();
+        } else {
+            let resolved_target = target.or_else(|| controller.capture_target());
+            show_popup_inner(controller, popup_window, popup_view, resolved_target, cx);
+        }
+    }
+
+    fn show_popup_with_target(target: Option<WindowTarget>, cx: &mut App) {
+        let state = cx.global::<DesktopState>();
+        let controller = Rc::clone(&state.window_controller);
+        let popup_window = state.popup_window;
+        let popup_view = state.popup_view.clone();
+        let resolved_target = target.or_else(|| controller.capture_target());
+        show_popup_inner(controller, popup_window, popup_view, resolved_target, cx);
+    }
+
+    fn show_popup_inner(
+        controller: Rc<WinWindowController>,
+        popup_window: WindowHandle<Root>,
+        popup_view: Entity<MainPopupView>,
+        target: Option<WindowTarget>,
+        cx: &mut App,
+    ) {
+        let _ = popup_window.update(cx, |_, window, cx| {
+            popup_view.update(cx, |view, cx| view.on_popup_opened(target, window, cx));
+        });
+
+        let view_on_fail = popup_view;
+        cx.spawn(async move |cx| {
+            let result = controller.show(target.as_ref());
+            match result {
+                Ok(()) => {}
+                Err(PlatformError::ForegroundDenied) => {
+                    let _ = cx.update(|cx| {
+                        view_on_fail.update(cx, MainPopupView::on_popup_hidden_external);
+                    });
+                }
+                Err(error) => {
+                    let _ = cx.update(|cx| {
+                        view_on_fail.update(cx, MainPopupView::on_popup_hidden_external);
+                    });
+                    show_error(&format!("Could not show RayMOB:\n{error:#}"));
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn apply_system_theme_change(is_dark: bool, cx: &mut App) {
+        let (appearance, controller, popup_window, popup_view) = {
+            let state = cx.global_mut::<DesktopState>();
+            state.system_is_dark = is_dark;
+            (
+                state.appearance,
+                Rc::clone(&state.window_controller),
+                state.popup_window,
+                state.popup_view.clone(),
+            )
+        };
+
+        if appearance.theme != ThemeMode::System {
+            return;
+        }
+
+        cx.spawn(async move |cx| {
+            let backdrop_active = controller
+                .apply_theme_and_backdrop(appearance)
+                .unwrap_or_else(|_| controller.backdrop_active());
+            let _ = cx.update(|cx| {
+                let palette = ThemePalette::resolve(appearance.theme, is_dark);
+                palette.apply_to_gpui_theme(backdrop_active, cx);
+                let _ = popup_window.update(cx, |_, window, cx| {
+                    popup_view.update(cx, |view, cx| {
+                        view.set_appearance(appearance, is_dark, backdrop_active, cx);
+                    });
+                    window.refresh();
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn on_open_popup_action(_: &OpenPopup, cx: &mut App) {
+        toggle_popup_with_target(None, cx);
+    }
+
+    fn on_toggle_pause_action(_: &TogglePause, cx: &mut App) {
+        cx.global::<DesktopState>()
+            .coordinator
+            .send(UiCommand::TogglePause);
+    }
+
+    fn on_open_settings_action(_: &OpenSettings, cx: &mut App) {
+        show_popup_with_target(None, cx);
+        let popup_view = cx.global::<DesktopState>().popup_view.clone();
+        popup_view.update(cx, |view, cx| {
+            view.set_notification(UiNotification::info("Settings shortcut: Ctrl+,"), cx);
+        });
+    }
+
+    fn on_quit_action(_: &QuitApp, cx: &mut App) {
+        let tray = {
+            let desktop = cx.global_mut::<DesktopState>();
+            drop(desktop.hotkey.take());
+            desktop.coordinator.shutdown();
+            desktop.tray.clone()
+        };
+        tray.close(cx);
         cx.quit();
     }
 }

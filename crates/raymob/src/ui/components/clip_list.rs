@@ -1,0 +1,435 @@
+use gpui::{FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px, rgba};
+use raymob_core::{
+    domain::{ClipId, ContentType},
+    services::SearchSectionKind,
+};
+
+use crate::ui::theme::ThemePalette;
+
+/// Uniform height shared by both section headers and clip rows (required by GPUI `uniform_list`).
+pub const LIST_ROW_HEIGHT_PX: f32 = 34.0;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipListEntry {
+    pub id: ClipId,
+    pub content_type: ContentType,
+    pub snippet: String,
+    pub is_pinned: bool,
+    pub color_rgba: Option<[u8; 4]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListRow {
+    SectionHeader(SearchSectionKind),
+    Entry(ClipListEntry),
+}
+
+impl ListRow {
+    #[must_use]
+    pub const fn entry_id(&self) -> Option<ClipId> {
+        match self {
+            Self::SectionHeader(_) => None,
+            Self::Entry(entry) => Some(entry.id),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ClipListState {
+    rows: Vec<ListRow>,
+    selected_row: Option<usize>,
+}
+
+impl ClipListState {
+    pub fn set_rows(&mut self, rows: Vec<ListRow>, preserve_id: Option<ClipId>) {
+        self.rows = rows;
+        if let Some(target_id) = preserve_id
+            && let Some(idx) = self
+                .rows
+                .iter()
+                .position(|row| row.entry_id() == Some(target_id))
+        {
+            self.selected_row = Some(idx);
+            return;
+        }
+        self.selected_row = self.first_entry_index();
+    }
+
+    #[must_use]
+    pub fn rows(&self) -> &[ListRow] {
+        &self.rows
+    }
+
+    #[must_use]
+    pub const fn selected_row_index(&self) -> Option<usize> {
+        self.selected_row
+    }
+
+    #[must_use]
+    pub fn selected_id(&self) -> Option<ClipId> {
+        self.selected_row
+            .and_then(|idx| self.rows.get(idx))
+            .and_then(ListRow::entry_id)
+    }
+
+    #[must_use]
+    pub fn selected_entry(&self) -> Option<&ClipListEntry> {
+        self.selected_row
+            .and_then(|idx| self.rows.get(idx))
+            .and_then(|row| match row {
+                ListRow::Entry(entry) => Some(entry),
+                ListRow::SectionHeader(_) => None,
+            })
+    }
+
+    pub fn select_row(&mut self, row_index: usize) -> bool {
+        if self
+            .rows
+            .get(row_index)
+            .and_then(ListRow::entry_id)
+            .is_some()
+            && self.selected_row != Some(row_index)
+        {
+            self.selected_row = Some(row_index);
+            return true;
+        }
+        false
+    }
+
+    pub fn move_next(&mut self) -> bool {
+        let Some(current) = self.selected_row else {
+            return self.jump_first();
+        };
+        if let Some(next) = self.next_entry_after(current) {
+            self.selected_row = Some(next);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn move_prev(&mut self) -> bool {
+        let Some(current) = self.selected_row else {
+            return self.jump_last();
+        };
+        if let Some(prev) = self.prev_entry_before(current) {
+            self.selected_row = Some(prev);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn page_down(&mut self, step: usize) -> bool {
+        if step == 0 {
+            return false;
+        }
+        let Some(mut idx) = self.selected_row else {
+            return self.jump_first();
+        };
+        let mut moved = false;
+        for _ in 0..step {
+            let Some(next) = self.next_entry_after(idx) else {
+                break;
+            };
+            idx = next;
+            moved = true;
+        }
+        if moved {
+            self.selected_row = Some(idx);
+        }
+        moved
+    }
+
+    pub fn page_up(&mut self, step: usize) -> bool {
+        if step == 0 {
+            return false;
+        }
+        let Some(mut idx) = self.selected_row else {
+            return self.jump_last();
+        };
+        let mut moved = false;
+        for _ in 0..step {
+            let Some(prev) = self.prev_entry_before(idx) else {
+                break;
+            };
+            idx = prev;
+            moved = true;
+        }
+        if moved {
+            self.selected_row = Some(idx);
+        }
+        moved
+    }
+
+    pub fn jump_first(&mut self) -> bool {
+        let first = self.first_entry_index();
+        if first.is_some() && first != self.selected_row {
+            self.selected_row = first;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn jump_last(&mut self) -> bool {
+        let last = self.last_entry_index();
+        if last.is_some() && last != self.selected_row {
+            self.selected_row = last;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn first_entry_index(&self) -> Option<usize> {
+        self.rows.iter().position(|row| row.entry_id().is_some())
+    }
+
+    fn last_entry_index(&self) -> Option<usize> {
+        self.rows.iter().rposition(|row| row.entry_id().is_some())
+    }
+
+    fn next_entry_after(&self, index: usize) -> Option<usize> {
+        self.rows
+            .iter()
+            .enumerate()
+            .skip(index.saturating_add(1))
+            .find_map(|(i, row)| row.entry_id().map(|_| i))
+    }
+
+    fn prev_entry_before(&self, index: usize) -> Option<usize> {
+        self.rows[..index]
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, row)| row.entry_id().map(|_| i))
+    }
+}
+
+#[must_use]
+pub const fn section_title(kind: SearchSectionKind) -> &'static str {
+    match kind {
+        SearchSectionKind::Pinned => "PINNED",
+        SearchSectionKind::Today => "TODAY",
+        SearchSectionKind::Yesterday => "YESTERDAY",
+        SearchSectionKind::ThisWeek => "THIS WEEK",
+        SearchSectionKind::Earlier => "EARLIER",
+        SearchSectionKind::Matches => "MATCHES",
+    }
+}
+
+#[must_use]
+const fn type_glyph(content_type: ContentType) -> &'static str {
+    match content_type {
+        ContentType::Text => "T",
+        ContentType::Link => "L",
+        ContentType::Email => "@",
+        ContentType::Color => "C",
+        ContentType::Image => "I",
+        ContentType::File => "F",
+    }
+}
+
+pub fn render_section_header(kind: SearchSectionKind, palette: &ThemePalette) -> impl IntoElement {
+    div()
+        .h(px(LIST_ROW_HEIGHT_PX))
+        .w_full()
+        .px_3()
+        .pb(px(4.0))
+        .flex()
+        .items_end()
+        .child(
+            div()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.text_muted)
+                .child(section_title(kind)),
+        )
+}
+
+pub fn render_entry_row(
+    row_index: usize,
+    entry: &ClipListEntry,
+    is_selected: bool,
+    palette: &ThemePalette,
+) -> gpui::Stateful<gpui::Div> {
+    let badge_color = palette.badge_color(entry.content_type);
+    let badge = if let Some([r, g, b, a]) = entry.color_rgba {
+        div()
+            .w(px(18.0))
+            .h(px(18.0))
+            .flex_shrink_0()
+            .rounded(px(4.0))
+            .bg(rgba(u32::from_be_bytes([r, g, b, a])))
+            .border_1()
+            .border_color(palette.border)
+    } else {
+        div()
+            .w(px(18.0))
+            .h(px(18.0))
+            .flex_shrink_0()
+            .rounded(px(4.0))
+            .bg(badge_color.opacity(0.18))
+            .border_1()
+            .border_color(badge_color.opacity(0.35))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(10.0))
+            .font_weight(FontWeight::BOLD)
+            .text_color(badge_color)
+            .child(type_glyph(entry.content_type))
+    };
+
+    let row_bg = if is_selected {
+        palette.selection_bg
+    } else {
+        gpui::transparent_black()
+    };
+
+    let hover_bg = if is_selected {
+        palette.selection_bg
+    } else {
+        palette.hover_bg
+    };
+
+    let label = if entry.snippet.is_empty() {
+        "(empty)".to_owned()
+    } else {
+        entry.snippet.clone()
+    };
+
+    div()
+        .id(("clip-row", row_index))
+        .h(px(LIST_ROW_HEIGHT_PX))
+        .w_full()
+        .px_2()
+        .py(px(2.0))
+        .cursor_pointer()
+        .child(
+            div()
+                .size_full()
+                .px_2()
+                .rounded(px(6.0))
+                .bg(row_bg)
+                .hover(move |style| style.bg(hover_bg))
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(badge)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(13.0))
+                        .font_weight(if is_selected {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if is_selected {
+                            palette.text_primary
+                        } else {
+                            palette.text_secondary
+                        })
+                        .child(label),
+                )
+                .when(entry.is_pinned, |el| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(palette.accent.opacity(0.16))
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.accent)
+                            .child("PIN"),
+                    )
+                }),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use raymob_core::{
+        domain::{ClipId, ContentType},
+        services::SearchSectionKind,
+    };
+
+    use super::{ClipListEntry, ClipListState, ListRow};
+
+    fn entry(id: i64, pinned: bool) -> ListRow {
+        ListRow::Entry(ClipListEntry {
+            id: ClipId::new(id).expect("positive clip id"),
+            content_type: ContentType::Text,
+            snippet: format!("clip-{id}"),
+            is_pinned: pinned,
+            color_rgba: None,
+        })
+    }
+
+    #[test]
+    fn test_list_navigation_skips_section_headers_and_clamps() {
+        let mut state = ClipListState::default();
+        assert_eq!(state.selected_id(), None);
+        assert!(!state.move_next());
+        assert!(!state.move_prev());
+        assert!(!state.jump_first());
+        assert!(!state.jump_last());
+
+        let rows = vec![
+            ListRow::SectionHeader(SearchSectionKind::Pinned),
+            entry(1, true),
+            entry(2, true),
+            ListRow::SectionHeader(SearchSectionKind::Today),
+            entry(3, false),
+            entry(4, false),
+            ListRow::SectionHeader(SearchSectionKind::Yesterday),
+            entry(5, false),
+        ];
+        state.set_rows(rows, None);
+
+        // Initial selection skips the PINNED section header.
+        assert_eq!(state.selected_row_index(), Some(1));
+        assert_eq!(state.selected_id(), Some(ClipId::new(1).expect("id")));
+
+        // Cannot move before the first entry.
+        assert!(!state.move_prev());
+        assert_eq!(state.selected_id(), Some(ClipId::new(1).expect("id")));
+
+        // Move across entries and skip TODAY / YESTERDAY headers.
+        assert!(state.move_next());
+        assert_eq!(state.selected_id(), Some(ClipId::new(2).expect("id")));
+        assert!(state.move_next());
+        assert_eq!(state.selected_row_index(), Some(4));
+        assert_eq!(state.selected_id(), Some(ClipId::new(3).expect("id")));
+
+        // Page down skips headers and clamps at last entry.
+        assert!(state.page_down(10));
+        assert_eq!(state.selected_row_index(), Some(7));
+        assert_eq!(state.selected_id(), Some(ClipId::new(5).expect("id")));
+        assert!(!state.move_next());
+
+        // Move prev skips YESTERDAY header backwards.
+        assert!(state.move_prev());
+        assert_eq!(state.selected_row_index(), Some(5));
+        assert_eq!(state.selected_id(), Some(ClipId::new(4).expect("id")));
+
+        // Page up by 2 entries lands on clip 2 (skipping TODAY header).
+        assert!(state.page_up(2));
+        assert_eq!(state.selected_row_index(), Some(2));
+        assert_eq!(state.selected_id(), Some(ClipId::new(2).expect("id")));
+
+        // Jump first / jump last.
+        assert!(state.jump_last());
+        assert_eq!(state.selected_id(), Some(ClipId::new(5).expect("id")));
+        assert!(state.jump_first());
+        assert_eq!(state.selected_id(), Some(ClipId::new(1).expect("id")));
+    }
+}
