@@ -1,14 +1,28 @@
+<div align="center">
+
+<img src="./assets/icons/snapmob.svg" alt="SnapMOB Logo" width="88" />
+
 # SnapMOB
 
+**Native, local-first clipboard history application for Windows 11 built with Rust and GPUI.**
+
+[![CI](https://img.shields.io/github/actions/workflow/status/dexter826/snapmob/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/dexter826/snapmob/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/dexter826/snapmob?style=flat-square)](https://github.com/dexter826/snapmob/releases)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg?style=flat-square)](LICENSE)
 [![Platform: Windows 11 x64](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D6.svg?style=flat-square)](Cargo.toml)
 [![Rust: >=1.88](https://img.shields.io/badge/Rust-%3E%3D1.88-orange.svg?style=flat-square)](crates/snapmob/Cargo.toml)
 
-SnapMOB is a local-first clipboard history application for Windows 11 built with Rust and GPUI. It captures, encrypts, indexes, and pastes clipboard items offline through a keyboard-driven two-pane popup.
+[Features](#features) • [Architecture](#architecture) • [Quick Start](#quick-start) • [Configuration](#configuration) • [Shortcuts](#keyboard-shortcuts) • [License](#license)
+
+</div>
+
+---
+
+SnapMOB captures, encrypts, indexes, and pastes clipboard items locally through a keyboard-driven two-pane popup. Download the latest per-user Windows installer from [GitHub Releases](https://github.com/dexter826/snapmob/releases) or build from source below.
 
 ## Features
 
-- **Six content types with rich previews**: Classifies `Text`, `Link`, `Email`, `Color`, `Image`, and `File` entries. Shows offline image thumbnails in the list and optional public HTTPS favicons and Open Graph link cards. Keeps Excel and Office cell copies as `Text` instead of bitmap captures.
+- **Six content types with rich previews**: Classifies `Text`, `Link`, `Email`, `Color`, `Image`, and `File` entries. Shows offline image thumbnails in the list, selectable read-only preview text, click-to-copy color rows (`HEX`/`RGB`/`HSL`), and optional public HTTPS favicons and Open Graph images. Keeps Excel and Office cell copies as `Text` instead of bitmap captures.
 - **Vietnamese-aware fuzzy search**: Matches clipboard text, URLs, emails, color hex codes, file paths, and source application names with `nucleo-matcher` and diacritic folding.
 - **Encrypted local storage**: Stores clipboard history in bundled SQLite (`WAL` mode) with per-field ChaCha20-Poly1305 encryption, encrypted image blobs, and a Windows DPAPI-sealed master key.
 - **Native Windows 11 desktop integration**: Renders a borderless floating popup with DWM rounded corners, `Mica` / `Acrylic` / `Solid` backdrop modes, `Dark` / `Light` / `System` themes, and a System Tray icon hidden from the Taskbar and `Alt+Tab`.
@@ -55,7 +69,7 @@ flowchart LR
 │   ├── icons/            # Multi-resolution snapmob.ico (16–256px), snapmob.svg, tray PNGs, types/*.svg, ui/*.svg
 │   └── manifest/         # Windows application manifest (MOB.SnapMOB, PerMonitorV2, ComCtl v6)
 ├── packaging/wix/        # WiX v5 installer definition (snapmob.wxs) and License.rtf
-└── docs/                 # Design specification and implementation plan
+└── .github/workflows/    # Windows CI quality gate and tagged MSI release workflow
 ```
 
 </details>
@@ -158,6 +172,13 @@ Standard Windows text-editing keys (`Ctrl+X`, `Ctrl+C`, `Ctrl+V`, `Ctrl+A`, `Hom
 - **Local-first storage and optional Link Previews**: Clipboard history stays 100% local and encrypted on your Windows user profile, and SnapMOB sends no telemetry. Optional Link Previews (`privacy.fetch_link_previews`, on by default) fetches public HTTPS favicons and Open Graph metadata with SSRF, private-IP, and sensitive-URL guards, and can be disabled in Settings for strict zero-network operation.
 - **At-rest encryption**: Encrypts clipboard payloads and image blobs with ChaCha20-Poly1305 using a per-user random key sealed by Windows DPAPI (`CRYPTPROTECT_UI_FORBIDDEN`).
 - **Isolated `unsafe` surface**: Limits Win32 FFI to `snapmob-platform` behind RAII guards and panic-safe callbacks; all other workspace crates forbid `unsafe`.
+
+To report a security vulnerability, see [SECURITY.md](SECURITY.md).
+
+## Contributing & Changelog
+
+- Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for architecture rules and PR checks.
+- See [CHANGELOG.md](CHANGELOG.md) for release history.
 
 ## License
 
