@@ -7,7 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [0.1.0] - 2026-12-20
 
 ### Added
-- Native Windows 11 x64 clipboard history application built in Rust and GPUI with a keyboard-driven two-pane popup.
+- Native Windows 10 / 11 x64 clipboard history application built in Rust and GPUI with a keyboard-driven two-pane popup.
 - Automatic classification for six content types (`Text`, `Link`, `Email`, `Color`, `Image`, `File`) with Excel/Office text priority over bitmap captures.
 - Real-time Vietnamese-aware fuzzy search powered by `nucleo-matcher`, live local-timezone date grouping, and content-type filter popover (`Ctrl+P`).
 - Encrypted local storage using bundled SQLite (`WAL` mode), per-field ChaCha20-Poly1305 AEAD, Windows DPAPI-sealed master key, crash-safe recovery, and encrypted `48×48` offline image thumbnails.
