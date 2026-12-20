@@ -207,6 +207,17 @@ impl ClipListState {
     }
 }
 
+/// Computes the `uniform_list` scroll target row so selecting the first entry beneath a
+/// leading section header keeps that section header visible at row `0`.
+#[must_use]
+pub fn scroll_target_for_row(rows: &[ListRow], selected_row: usize) -> usize {
+    if selected_row == 1 && matches!(rows.first(), Some(ListRow::SectionHeader(_))) {
+        0
+    } else {
+        selected_row
+    }
+}
+
 #[must_use]
 pub const fn section_title(kind: SearchSectionKind) -> &'static str {
     match kind {
@@ -362,7 +373,7 @@ mod tests {
         services::SearchSectionKind,
     };
 
-    use super::{ClipListEntry, ClipListState, ListRow};
+    use super::{ClipListEntry, ClipListState, ListRow, scroll_target_for_row};
 
     fn entry(id: i64, pinned: bool) -> ListRow {
         ListRow::Entry(ClipListEntry {
@@ -431,5 +442,24 @@ mod tests {
         assert_eq!(state.selected_id(), Some(ClipId::new(5).expect("id")));
         assert!(state.jump_first());
         assert_eq!(state.selected_id(), Some(ClipId::new(1).expect("id")));
+    }
+
+    #[test]
+    fn test_scroll_target_keeps_leading_section_header_visible() {
+        let rows = vec![
+            ListRow::SectionHeader(SearchSectionKind::Pinned),
+            entry(1, true),
+            entry(2, true),
+            ListRow::SectionHeader(SearchSectionKind::Today),
+            entry(3, false),
+        ];
+
+        assert_eq!(scroll_target_for_row(&rows, 1), 0);
+        assert_eq!(scroll_target_for_row(&rows, 2), 2);
+        assert_eq!(scroll_target_for_row(&rows, 4), 4);
+
+        let no_header_rows = vec![entry(1, false), entry(2, false)];
+        assert_eq!(scroll_target_for_row(&no_header_rows, 0), 0);
+        assert_eq!(scroll_target_for_row(&no_header_rows, 1), 1);
     }
 }

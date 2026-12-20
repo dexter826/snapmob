@@ -250,8 +250,10 @@ mod desktop {
 
                 let close_ctrl = Rc::clone(&controller);
                 let close_view = popup_view.clone();
-                window.on_window_should_close(cx, move |_, cx| {
-                    close_view.update(cx, MainPopupView::on_popup_hidden_external);
+                window.on_window_should_close(cx, move |window, cx| {
+                    close_view.update(cx, |view, cx| {
+                        view.on_popup_hidden_external(Some(window), cx);
+                    });
                     let ctrl = Rc::clone(&close_ctrl);
                     cx.foreground_executor()
                         .spawn(async move {
@@ -415,10 +417,20 @@ mod desktop {
     fn handle_coordinator_events(events: Vec<UiEvent>, cx: &mut App) {
         let popup_view = cx.global::<DesktopState>().popup_view.clone();
         let mut pause_update = None;
+        let mut resurface_popup = false;
 
         for event in events {
-            if let UiEvent::PauseChanged { is_paused } = &event {
-                pause_update = Some(*is_paused);
+            match &event {
+                UiEvent::PauseChanged { is_paused } => {
+                    pause_update = Some(*is_paused);
+                }
+                UiEvent::PasteCompleted {
+                    surface_popup: true,
+                    ..
+                } => {
+                    resurface_popup = true;
+                }
+                _ => {}
             }
             popup_view.update(cx, |view, cx| view.handle_ui_event(event, cx));
         }
@@ -426,6 +438,10 @@ mod desktop {
         if let Some(is_paused) = pause_update {
             let tray = cx.global::<DesktopState>().tray.clone();
             tray.set_paused(is_paused, cx);
+        }
+
+        if resurface_popup {
+            show_popup_with_target(None, cx);
         }
     }
 
@@ -436,7 +452,7 @@ mod desktop {
         let popup_view = state.popup_view.clone();
 
         if controller.is_visible() {
-            popup_view.update(cx, MainPopupView::on_popup_hidden_external);
+            popup_view.update(cx, |view, cx| view.on_popup_hidden_external(None, cx));
             cx.foreground_executor()
                 .spawn(async move {
                     let _ = controller.hide();
@@ -475,12 +491,12 @@ mod desktop {
                 Ok(()) => {}
                 Err(PlatformError::ForegroundDenied) => {
                     let _ = cx.update(|cx| {
-                        view_on_fail.update(cx, MainPopupView::on_popup_hidden_external);
+                        view_on_fail.update(cx, |view, cx| view.on_popup_hidden_external(None, cx));
                     });
                 }
                 Err(error) => {
                     let _ = cx.update(|cx| {
-                        view_on_fail.update(cx, MainPopupView::on_popup_hidden_external);
+                        view_on_fail.update(cx, |view, cx| view.on_popup_hidden_external(None, cx));
                     });
                     show_error(&format!("Could not show RayMOB:\n{error:#}"));
                 }
@@ -542,6 +558,8 @@ mod desktop {
     }
 
     fn on_quit_action(_: &QuitApp, cx: &mut App) {
+        let popup_view = cx.global::<DesktopState>().popup_view.clone();
+        popup_view.update(cx, MainPopupView::release_all_gpu_images);
         let tray = {
             let desktop = cx.global_mut::<DesktopState>();
             drop(desktop.hotkey.take());

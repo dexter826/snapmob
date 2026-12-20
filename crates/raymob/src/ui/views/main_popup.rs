@@ -8,7 +8,7 @@ use gpui::{
 use gpui_component::input::{InputEvent, InputState};
 use raymob_core::{
     config::AppearanceConfig,
-    domain::{ClipId, ClipItem, ClipPayload, ContentType, TypeFilter},
+    domain::{ClipId, ClipItem, ClipPayload, ContentType, RgbaImage, TypeFilter},
     ports::PasteMode,
 };
 use raymob_platform::{WinWindowController, WindowTarget};
@@ -17,7 +17,10 @@ use crate::{
     coordinator::{AppStateSnapshot, UiCommand, UiEvent, UiNotification},
     ui::{
         components::{
-            clip_list::{ClipListState, ListRow, render_entry_row, render_section_header},
+            clip_list::{
+                ClipListState, ListRow, render_entry_row, render_section_header,
+                scroll_target_for_row,
+            },
             footer_bar::render_footer_bar,
             metadata_pane::render_metadata_pane,
             preview_pane::{ImagePreviewState, render_preview_pane},
@@ -121,7 +124,7 @@ impl MainPopupView {
                     .as_ref()
                     .is_none_or(|ctrl| ctrl.should_hide_on_deactivate());
                 if should_hide {
-                    this.hide_popup(Some(UiCommand::PopupHidden), cx);
+                    this.hide_popup(Some(UiCommand::PopupHidden), Some(window), cx);
                 }
             }
         });
@@ -198,15 +201,27 @@ impl MainPopupView {
         cx.notify();
     }
 
-    pub fn on_popup_hidden_external(&mut self, cx: &mut Context<Self>) {
+    pub fn on_popup_hidden_external(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         if !self.popup_visible {
             return;
         }
-        self.clear_preview_on_hide();
+        self.clear_preview_on_hide(window, cx);
         self.popup_visible = false;
         self.set_overlay(ActiveOverlay::None);
         (self.send_command)(UiCommand::PopupHidden);
         cx.notify();
+    }
+
+    /// Releases all GPU sprite-atlas textures held by this view (e.g., on app shutdown).
+    pub fn release_all_gpu_images(&mut self, cx: &mut Context<Self>) {
+        self.replace_image_preview(ImagePreviewState::Loading, None, cx);
+        for (_, old_icon) in self.icon_cache.drain() {
+            cx.drop_image(old_icon, None);
+        }
     }
 
     pub fn handle_ui_event(&mut self, event: UiEvent, cx: &mut Context<Self>) {
@@ -214,15 +229,22 @@ impl MainPopupView {
             UiEvent::StateUpdated(snapshot) => {
                 self.apply_snapshot(snapshot, cx);
             }
-            UiEvent::SelectedItemLoaded { request_id, item } => {
+            UiEvent::SelectedItemLoaded {
+                request_id,
+                item,
+                preserve_preview,
+            } => {
                 if request_id != self.selection_request_id {
                     return;
                 }
                 self.selected_item = item;
-                if let Some(item) = &self.selected_item
-                    && !matches!(item.payload, ClipPayload::Image { .. })
+                if !preserve_preview
+                    && self
+                        .selected_item
+                        .as_ref()
+                        .is_none_or(|item| !matches!(item.payload, ClipPayload::Image { .. }))
                 {
-                    self.image_preview = ImagePreviewState::Loading;
+                    self.replace_image_preview(ImagePreviewState::Loading, None, cx);
                 }
                 cx.notify();
             }
@@ -243,8 +265,9 @@ impl MainPopupView {
                 if !matches_selected {
                     return;
                 }
-                self.image_preview = rgba_to_render_image(&image)
+                let next_preview = rgba_to_render_image(&image)
                     .map_or(ImagePreviewState::Failed, ImagePreviewState::Ready);
+                self.replace_image_preview(next_preview, None, cx);
                 cx.notify();
             }
             UiEvent::PreviewFailed {
@@ -261,16 +284,12 @@ impl MainPopupView {
                     )
                 });
                 if matches_selected {
-                    self.image_preview = ImagePreviewState::Failed;
+                    self.replace_image_preview(ImagePreviewState::Failed, None, cx);
                     cx.notify();
                 }
             }
             UiEvent::IconResolved { icon_key, icon } => {
-                if let Some(render_image) = rgba_to_render_image(&icon) {
-                    if self.icon_cache.len() >= MAX_CACHED_ICONS {
-                        self.icon_cache.clear();
-                    }
-                    self.icon_cache.insert(icon_key, render_image);
+                if self.cache_source_icon(icon_key, &icon, cx) {
                     cx.notify();
                 }
             }
@@ -305,6 +324,38 @@ impl MainPopupView {
         cx.notify();
     }
 
+    fn replace_image_preview(
+        &mut self,
+        next: ImagePreviewState,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if let ImagePreviewState::Ready(old) = std::mem::replace(&mut self.image_preview, next) {
+            cx.drop_image(old, window);
+        }
+    }
+
+    fn cache_source_icon(
+        &mut self,
+        icon_key: String,
+        icon: &RgbaImage,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.icon_cache.contains_key(&icon_key) {
+            return false;
+        }
+        let Some(render_image) = rgba_to_render_image(icon) else {
+            return false;
+        };
+        if self.icon_cache.len() >= MAX_CACHED_ICONS {
+            for (_, old_icon) in self.icon_cache.drain() {
+                cx.drop_image(old_icon, None);
+            }
+        }
+        self.icon_cache.insert(icon_key, render_image);
+        true
+    }
+
     fn apply_snapshot(&mut self, snapshot: AppStateSnapshot, cx: &mut Context<Self>) {
         let prev_selected = self.list_state.selected_id();
         self.total_items = snapshot.total_items;
@@ -312,7 +363,8 @@ impl MainPopupView {
         self.appearance = snapshot.appearance;
         self.palette = ThemePalette::resolve(self.appearance.theme, self.system_is_dark);
 
-        let preserve = if self.reset_selection_on_next_snapshot {
+        let was_reset = self.reset_selection_on_next_snapshot;
+        let preserve = if was_reset {
             self.reset_selection_on_next_snapshot = false;
             None
         } else {
@@ -322,28 +374,47 @@ impl MainPopupView {
 
         let next_selected = self.list_state.selected_id();
         if self.popup_visible {
-            if next_selected != prev_selected
-                || self.selected_item.as_ref().map(|item| item.id) != next_selected
-                || next_selected.is_some()
-            {
-                self.request_selected_detail(next_selected);
+            let selection_changed = next_selected != prev_selected
+                || self.selected_item.as_ref().map(|item| item.id) != next_selected;
+            if selection_changed {
+                self.request_selected_detail(next_selected, false, None, cx);
+            } else if let Some(id) = next_selected {
+                // Keep existing decoded preview intact while refreshing metadata (e.g., pin/count).
+                self.request_selected_detail(Some(id), true, None, cx);
             }
         } else {
             self.selected_item = None;
-            self.image_preview = ImagePreviewState::Loading;
+            self.replace_image_preview(ImagePreviewState::Loading, None, cx);
         }
 
-        if let Some(row_idx) = self.list_state.selected_row_index() {
-            self.list_scroll
-                .scroll_to_item(row_idx, ScrollStrategy::Top);
+        if was_reset {
+            self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        } else if next_selected != prev_selected
+            && let Some(row_idx) = self.list_state.selected_row_index()
+        {
+            let target = scroll_target_for_row(self.list_state.rows(), row_idx);
+            let strategy = if target == 0 {
+                ScrollStrategy::Top
+            } else {
+                ScrollStrategy::Center
+            };
+            self.list_scroll.scroll_to_item(target, strategy);
         }
 
         cx.notify();
     }
 
-    fn request_selected_detail(&mut self, id: Option<ClipId>) {
+    fn request_selected_detail(
+        &mut self,
+        id: Option<ClipId>,
+        refresh_metadata_only: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         self.selection_request_id = self.selection_request_id.wrapping_add(1);
-        self.image_preview = ImagePreviewState::Loading;
+        if !refresh_metadata_only {
+            self.replace_image_preview(ImagePreviewState::Loading, window, cx);
+        }
 
         let Some(id) = id else {
             self.selected_item = None;
@@ -353,12 +424,13 @@ impl MainPopupView {
         (self.send_command)(UiCommand::SelectItem {
             id,
             request_id: self.selection_request_id,
+            refresh_metadata_only,
         });
     }
 
-    fn clear_preview_on_hide(&mut self) {
+    fn clear_preview_on_hide(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         self.selection_request_id = self.selection_request_id.wrapping_add(1);
-        self.image_preview = ImagePreviewState::Loading;
+        self.replace_image_preview(ImagePreviewState::Loading, window, cx);
     }
 
     fn set_overlay(&mut self, overlay: ActiveOverlay) {
@@ -368,8 +440,13 @@ impl MainPopupView {
         }
     }
 
-    fn hide_popup(&mut self, after_hide: Option<UiCommand>, cx: &mut Context<Self>) {
-        self.clear_preview_on_hide();
+    fn hide_popup(
+        &mut self,
+        after_hide: Option<UiCommand>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_preview_on_hide(window, cx);
         self.popup_visible = false;
         self.set_overlay(ActiveOverlay::None);
         let hide_cb = Rc::clone(&self.hide_and_send);
@@ -377,24 +454,34 @@ impl MainPopupView {
         cx.notify();
     }
 
-    fn select_row_index(&mut self, row_index: usize, cx: &mut Context<Self>) {
+    fn select_row_index(&mut self, row_index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.list_state.select_row(row_index) {
             let id = self.list_state.selected_id();
-            self.request_selected_detail(id);
+            self.request_selected_detail(id, false, Some(window), cx);
             cx.notify();
         }
     }
 
-    fn after_keyboard_navigation(&mut self, moved: bool, cx: &mut Context<Self>) {
+    fn after_keyboard_navigation(
+        &mut self,
+        moved: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !moved {
             return;
         }
         if let Some(row_idx) = self.list_state.selected_row_index() {
-            self.list_scroll
-                .scroll_to_item(row_idx, ScrollStrategy::Center);
+            let target = scroll_target_for_row(self.list_state.rows(), row_idx);
+            let strategy = if target == 0 {
+                ScrollStrategy::Top
+            } else {
+                ScrollStrategy::Center
+            };
+            self.list_scroll.scroll_to_item(target, strategy);
         }
         let id = self.list_state.selected_id();
-        self.request_selected_detail(id);
+        self.request_selected_detail(id, false, Some(window), cx);
         cx.notify();
     }
 
@@ -407,7 +494,7 @@ impl MainPopupView {
         cx.notify();
     }
 
-    fn paste_selected(&mut self, mode: PasteMode, cx: &mut Context<Self>) {
+    fn paste_selected(&mut self, mode: PasteMode, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self.list_state.selected_entry() else {
             return;
         };
@@ -417,15 +504,19 @@ impl MainPopupView {
         let id = entry.id;
         let target = self.active_target;
         self.notification = None;
-        self.hide_popup(Some(UiCommand::Paste { id, mode, target }), cx);
+        self.hide_popup(
+            Some(UiCommand::Paste { id, mode, target }),
+            Some(window),
+            cx,
+        );
     }
 
-    fn copy_selected_only(&mut self, cx: &mut Context<Self>) {
+    fn copy_selected_only(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.list_state.selected_id() else {
             return;
         };
         self.notification = None;
-        self.hide_popup(Some(UiCommand::CopyOnly { id }), cx);
+        self.hide_popup(Some(UiCommand::CopyOnly { id }), Some(window), cx);
     }
 
     fn toggle_pin_selected(&mut self, cx: &mut Context<Self>) {
@@ -455,60 +546,60 @@ impl MainPopupView {
             cx.stop_propagation();
             window.prevent_default();
             let moved = self.list_state.move_prev();
-            self.after_keyboard_navigation(moved, cx);
+            self.after_keyboard_navigation(moved, window, cx);
             return;
         }
         if no_mods && key == "down" {
             cx.stop_propagation();
             window.prevent_default();
             let moved = self.list_state.move_next();
-            self.after_keyboard_navigation(moved, cx);
+            self.after_keyboard_navigation(moved, window, cx);
             return;
         }
         if no_mods && key == "pageup" {
             cx.stop_propagation();
             window.prevent_default();
             let moved = self.list_state.page_up(PAGE_JUMP_ROWS);
-            self.after_keyboard_navigation(moved, cx);
+            self.after_keyboard_navigation(moved, window, cx);
             return;
         }
         if no_mods && key == "pagedown" {
             cx.stop_propagation();
             window.prevent_default();
             let moved = self.list_state.page_down(PAGE_JUMP_ROWS);
-            self.after_keyboard_navigation(moved, cx);
+            self.after_keyboard_navigation(moved, window, cx);
             return;
         }
         if ctrl_only && key == "home" {
             cx.stop_propagation();
             window.prevent_default();
             let moved = self.list_state.jump_first();
-            self.after_keyboard_navigation(moved, cx);
+            self.after_keyboard_navigation(moved, window, cx);
             return;
         }
         if ctrl_only && key == "end" {
             cx.stop_propagation();
             window.prevent_default();
             let moved = self.list_state.jump_last();
-            self.after_keyboard_navigation(moved, cx);
+            self.after_keyboard_navigation(moved, window, cx);
             return;
         }
         if no_mods && key == "enter" {
             cx.stop_propagation();
             window.prevent_default();
-            self.paste_selected(PasteMode::Default, cx);
+            self.paste_selected(PasteMode::Default, window, cx);
             return;
         }
         if shift_only && key == "enter" {
             cx.stop_propagation();
             window.prevent_default();
-            self.paste_selected(PasteMode::FilePaths, cx);
+            self.paste_selected(PasteMode::FilePaths, window, cx);
             return;
         }
         if ctrl_only && key == "enter" {
             cx.stop_propagation();
             window.prevent_default();
-            self.copy_selected_only(cx);
+            self.copy_selected_only(window, cx);
             return;
         }
         if ctrl_shift && key.eq_ignore_ascii_case("p") {
@@ -527,7 +618,7 @@ impl MainPopupView {
             cx.stop_propagation();
             window.prevent_default();
             if self.active_overlay == ActiveOverlay::None {
-                self.hide_popup(Some(UiCommand::PopupHidden), cx);
+                self.hide_popup(Some(UiCommand::PopupHidden), Some(window), cx);
             } else {
                 self.set_overlay(ActiveOverlay::None);
                 cx.notify();
@@ -580,14 +671,14 @@ impl MainPopupView {
                                 let is_selected = selected_row == Some(row_index);
                                 let click_view = entity.downgrade();
                                 let el = render_entry_row(row_index, entry, is_selected, &palette)
-                                    .on_click(move |event: &ClickEvent, _window, cx| {
+                                    .on_click(move |event: &ClickEvent, window, cx| {
                                         let Some(entity) = click_view.upgrade() else {
                                             return;
                                         };
                                         entity.update(cx, |this, cx| {
-                                            this.select_row_index(row_index, cx);
+                                            this.select_row_index(row_index, window, cx);
                                             if event.click_count() >= 2 {
-                                                this.paste_selected(PasteMode::Default, cx);
+                                                this.paste_selected(PasteMode::Default, window, cx);
                                             }
                                         });
                                     });

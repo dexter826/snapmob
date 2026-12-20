@@ -81,6 +81,25 @@ impl UiNotification {
     }
 }
 
+/// Returns whether the popup should resurface after a paste attempt so the user sees a
+/// fallback or error notice instead of having it swallowed on the hidden window.
+#[must_use]
+pub fn should_surface_paste_notice(
+    outcome: PasteOutcome,
+    notification: Option<&UiNotification>,
+) -> bool {
+    match outcome {
+        PasteOutcome::CopiedElevatedTarget | PasteOutcome::CopiedTargetGone => true,
+        PasteOutcome::Pasted => false,
+        PasteOutcome::CopiedOnly => notification.is_some_and(|notice| {
+            matches!(
+                notice.kind,
+                NotificationKind::Warning | NotificationKind::Error
+            )
+        }),
+    }
+}
+
 #[must_use]
 pub fn notification_for_paste_outcome(outcome: PasteOutcome) -> Option<UiNotification> {
     match outcome {
@@ -118,6 +137,7 @@ pub enum UiCommand {
     SelectItem {
         id: ClipId,
         request_id: u64,
+        refresh_metadata_only: bool,
     },
     Paste {
         id: ClipId,
@@ -153,6 +173,7 @@ pub enum UiEvent {
     SelectedItemLoaded {
         request_id: u64,
         item: Option<ClipItem>,
+        preserve_preview: bool,
     },
     PreviewDecoded {
         request_id: u64,
@@ -173,6 +194,7 @@ pub enum UiEvent {
     },
     PasteCompleted {
         notification: Option<UiNotification>,
+        surface_popup: bool,
     },
     PauseChanged {
         is_paused: bool,
@@ -195,6 +217,8 @@ pub struct AppCoordinator {
     cmd_tx: Sender<UiCommand>,
     events_rx: Receiver<UiEvent>,
     paused: Arc<AtomicBool>,
+    shutdown_flag: Arc<AtomicBool>,
+    shutdown_tx: Option<Sender<()>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -206,12 +230,21 @@ impl AppCoordinator {
     pub fn start(init: CoordinatorInit) -> Result<Self> {
         let (cmd_tx, cmd_rx) = bounded(COMMAND_CHANNEL_CAPACITY);
         let (events_tx, events_rx) = bounded(EVENT_CHANNEL_CAPACITY);
+        let (shutdown_tx, shutdown_rx) = bounded(1);
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
         let paused = Arc::clone(&init.paused);
+        let worker_shutdown_flag = Arc::clone(&shutdown_flag);
 
         let worker = thread::Builder::new()
             .name("raymob-worker".into())
             .spawn(move || {
-                run_worker_thread(init, &cmd_rx, &events_tx);
+                run_worker_thread(
+                    init,
+                    &cmd_rx,
+                    &events_tx,
+                    &shutdown_rx,
+                    &worker_shutdown_flag,
+                );
             })
             .context("could not spawn raymob-worker thread")?;
 
@@ -219,6 +252,8 @@ impl AppCoordinator {
             cmd_tx,
             events_rx,
             paused,
+            shutdown_flag,
+            shutdown_tx: Some(shutdown_tx),
             worker: Some(worker),
         })
     }
@@ -249,9 +284,12 @@ impl AppCoordinator {
         }
     }
 
+    /// Signals shutdown via a dedicated channel so the worker never deadlocks on a full
+    /// `cmd_tx` or `events_tx`, flushes any pending retention silently, and joins cleanly.
     pub fn shutdown(&mut self) {
+        self.shutdown_flag.store(true, Ordering::Release);
+        drop(self.shutdown_tx.take());
         if let Some(worker) = self.worker.take() {
-            let _ = self.cmd_tx.send(UiCommand::Shutdown);
             let _ = worker.join();
         }
     }
@@ -260,6 +298,23 @@ impl AppCoordinator {
 impl Drop for AppCoordinator {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// Sends a UI event unless shutdown has been requested, preventing quit deadlocks even when
+/// the bounded UI event channel is full and no longer being drained.
+fn emit_event(
+    events_tx: &Sender<UiEvent>,
+    shutdown_rx: &Receiver<()>,
+    shutdown_flag: &AtomicBool,
+    event: UiEvent,
+) {
+    if shutdown_flag.load(Ordering::Acquire) {
+        return;
+    }
+    select! {
+        send(events_tx, event) -> _ => {}
+        recv(shutdown_rx) -> _ => {}
     }
 }
 
@@ -313,36 +368,69 @@ impl RetentionScheduler {
     }
 }
 
-struct WorkerState {
-    data_dir: PathBuf,
-    _config_path: PathBuf,
-    config: Config,
-    service: Option<ClipboardService<SqliteHistoryRepository, EncryptedBlobStore>>,
-    icons: DiskIconCache,
-    crypto: Arc<CryptoBox>,
+/// In-memory search index plus O(1) indexed-item count and cached color swatches.
+#[derive(Default)]
+struct IndexedCatalog {
     index: SearchIndex,
+    indexed_ids: HashSet<ClipId>,
     color_swatches: HashMap<ClipId, [u8; 4]>,
-    paste_engine: WinPasteEngine,
-    app_info: Arc<WinAppInfoProvider>,
-    shell_launcher: WinShellLauncher,
-    _startup_manager: Option<WinStartupManager>,
-    paused: Arc<AtomicBool>,
-    query: String,
-    filter: TypeFilter,
-    retention: RetentionScheduler,
 }
 
-impl WorkerState {
-    fn current_policy(&self) -> RetentionPolicy {
-        RetentionPolicy {
-            retention_days: self.config.history.retention_days,
-            max_items: self.config.history.max_items,
+impl IndexedCatalog {
+    fn upsert(&mut self, item: &ClipItem) {
+        self.index.upsert(item);
+        self.indexed_ids.insert(item.id);
+        if let ClipPayload::Color { rgba, .. } = item.payload {
+            self.color_swatches.insert(item.id, rgba);
+        } else {
+            self.color_swatches.remove(&item.id);
         }
     }
 
-    fn snapshot(&mut self) -> AppStateSnapshot {
+    fn remove(&mut self, id: ClipId) {
+        self.index.remove(id);
+        self.indexed_ids.remove(&id);
+        self.color_swatches.remove(&id);
+    }
+
+    fn total_items(&self) -> usize {
+        self.indexed_ids.len()
+    }
+
+    /// Runs ONE authenticated visit pass to rebuild the index, ID set, color swatches, and
+    /// collect all referenced `BlobId`s atomically.
+    fn rebuild_from_visit<E>(
+        &mut self,
+        visit: impl FnOnce(&mut dyn FnMut(&ClipItem)) -> Result<(), E>,
+    ) -> Result<HashSet<BlobId>, E> {
+        let mut next_index = SearchIndex::default();
+        let mut next_ids = HashSet::new();
+        let mut next_colors = HashMap::new();
+        let mut referenced_blobs = HashSet::new();
+
+        visit(&mut |item| {
+            next_index.upsert(item);
+            next_ids.insert(item.id);
+            match &item.payload {
+                ClipPayload::Color { rgba, .. } => {
+                    next_colors.insert(item.id, *rgba);
+                }
+                ClipPayload::Image { blob_id, .. } => {
+                    referenced_blobs.insert(blob_id.clone());
+                }
+                _ => {}
+            }
+        })?;
+
+        self.index = next_index;
+        self.indexed_ids = next_ids;
+        self.color_swatches = next_colors;
+        Ok(referenced_blobs)
+    }
+
+    fn query_rows(&mut self, query: &str, filter: TypeFilter) -> Vec<ListRow> {
         let today = Local::now().date_naive();
-        let sections = self.index.query(&self.query, self.filter, today);
+        let sections = self.index.query(query, filter, today);
         let mut rows = Vec::new();
         for section in sections {
             if section.ids.is_empty() {
@@ -366,114 +454,118 @@ impl WorkerState {
                 }
             }
         }
+        rows
+    }
+}
+
+trait WorkerBackend {
+    fn retention_scheduler(&self) -> &RetentionScheduler;
+    fn on_command(&mut self, command: UiCommand) -> bool;
+    fn on_clipboard_event(&mut self, event: &ClipboardEvent);
+    fn on_clipboard_disconnected(&mut self);
+    fn on_retention_due(&mut self);
+    fn on_shutdown(&mut self);
+}
+
+struct WorkerState<'a> {
+    data_dir: PathBuf,
+    _config_path: PathBuf,
+    config: Config,
+    service: Option<ClipboardService<SqliteHistoryRepository, EncryptedBlobStore>>,
+    icons: DiskIconCache,
+    crypto: Arc<CryptoBox>,
+    catalog: IndexedCatalog,
+    paste_engine: WinPasteEngine,
+    app_info: Arc<WinAppInfoProvider>,
+    shell_launcher: WinShellLauncher,
+    _startup_manager: Option<WinStartupManager>,
+    paused: Arc<AtomicBool>,
+    query: String,
+    filter: TypeFilter,
+    retention: RetentionScheduler,
+    events_tx: &'a Sender<UiEvent>,
+    shutdown_rx: &'a Receiver<()>,
+    shutdown_flag: &'a AtomicBool,
+}
+
+impl WorkerState<'_> {
+    fn emit(&self, event: UiEvent) {
+        emit_event(self.events_tx, self.shutdown_rx, self.shutdown_flag, event);
+    }
+
+    fn current_policy(&self) -> RetentionPolicy {
+        RetentionPolicy {
+            retention_days: self.config.history.retention_days,
+            max_items: self.config.history.max_items,
+        }
+    }
+
+    fn snapshot(&mut self) -> AppStateSnapshot {
+        let rows = self.catalog.query_rows(&self.query, self.filter);
         AppStateSnapshot {
             rows,
-            total_items: self.total_indexed_count(),
+            total_items: self.catalog.total_items(),
             is_paused: self.paused.load(Ordering::Acquire),
             appearance: self.config.appearance,
         }
     }
 
-    fn total_indexed_count(&mut self) -> usize {
-        let today = Local::now().date_naive();
-        self.index
-            .query("", TypeFilter::All, today)
-            .into_iter()
-            .map(|section| section.ids.len())
-            .sum()
-    }
-
-    fn publish_state(&mut self, events_tx: &Sender<UiEvent>) {
+    fn publish_state(&mut self) {
         let snapshot = self.snapshot();
-        let _ = events_tx.send(UiEvent::StateUpdated(snapshot));
+        self.emit(UiEvent::StateUpdated(snapshot));
     }
 
-    fn upsert_indexed(&mut self, item: &ClipItem) {
-        self.index.upsert(item);
-        if let ClipPayload::Color { rgba, .. } = item.payload {
-            self.color_swatches.insert(item.id, rgba);
-        } else {
-            self.color_swatches.remove(&item.id);
-        }
-    }
-
-    fn remove_indexed(&mut self, id: ClipId) {
-        self.index.remove(id);
-        self.color_swatches.remove(&id);
-    }
-
-    /// Runs ONE authenticated `repo.visit` pass to build `SearchIndex`, track color swatches,
-    /// and collect all referenced `BlobId`s.
     fn rebuild_index_and_collect_blobs(&mut self) -> Result<HashSet<BlobId>, StorageError> {
         let Some(service) = self.service.as_ref() else {
             return Err(StorageError::UncommittedTransaction);
         };
-        let mut next_index = SearchIndex::default();
-        let mut next_colors = HashMap::new();
-        let mut referenced_blobs = HashSet::new();
-
-        service.repository().visit(&mut |item| {
-            next_index.upsert(item);
-            match &item.payload {
-                ClipPayload::Color { rgba, .. } => {
-                    next_colors.insert(item.id, *rgba);
-                }
-                ClipPayload::Image { blob_id, .. } => {
-                    referenced_blobs.insert(blob_id.clone());
-                }
-                _ => {}
-            }
-        })?;
-
-        self.index = next_index;
-        self.color_swatches = next_colors;
-        Ok(referenced_blobs)
+        let repo = service.repository();
+        self.catalog.rebuild_from_visit(|visit| repo.visit(visit))
     }
 
-    fn reopen_storage_and_rebuild(&mut self, events_tx: &Sender<UiEvent>) {
+    fn reopen_storage_and_rebuild(&mut self) {
         tracing::warn!("reopening storage cleanly after unresolved transaction");
         // Drop the old SQLite connection before reopening so locks and transactions are released.
         drop(self.service.take());
         match open_or_recover_storage(&self.data_dir, &WinDpapiSecretStore::new()) {
             Ok(opened) => {
                 if let Some(StorageRecovery::ResetFromBackup { backup_dir }) = opened.recovery {
-                    let _ =
-                        events_tx.send(UiEvent::Notification(UiNotification::warning(format!(
-                            "History storage was reset; previous data backed up to {}",
-                            backup_dir.display()
-                        ))));
+                    self.emit(UiEvent::Notification(UiNotification::warning(format!(
+                        "History storage was reset; previous data backed up to {}",
+                        backup_dir.display()
+                    ))));
                 }
                 self.service = Some(ClipboardService::new(opened.repo, opened.blobs));
                 self.icons = opened.icons;
                 self.crypto = opened.crypto;
                 if let Err(err) = self.rebuild_index_and_collect_blobs() {
                     tracing::error!("failed to rebuild search index after storage reopen: {err}");
-                    let _ = events_tx.send(UiEvent::Notification(UiNotification::error(
+                    self.emit(UiEvent::Notification(UiNotification::error(
                         "Could not refresh clipboard history after storage recovery",
                     )));
                 } else {
-                    self.publish_state(events_tx);
+                    self.publish_state();
                 }
             }
             Err(err) => {
                 tracing::error!("failed to reopen storage: {err}");
-                let _ = events_tx.send(UiEvent::Notification(UiNotification::error(
+                self.emit(UiEvent::Notification(UiNotification::error(
                     "Clipboard storage is temporarily unavailable",
                 )));
             }
         }
     }
 
-    fn handle_storage_error(&mut self, err: &StorageError, events_tx: &Sender<UiEvent>) -> bool {
+    fn handle_storage_error(&mut self, err: &StorageError) -> bool {
         if matches!(err, StorageError::UncommittedTransaction) {
-            self.reopen_storage_and_rebuild(events_tx);
+            self.reopen_storage_and_rebuild();
             true
         } else {
             false
         }
     }
 
-    fn flush_retention(&mut self, events_tx: &Sender<UiEvent>) {
+    fn flush_retention(&mut self, publish_to_ui: bool) {
         let policy = self.current_policy();
         let Some(service) = self.service.as_mut() else {
             self.retention.mark_flushed();
@@ -491,68 +583,24 @@ impl WorkerState {
                 }
                 if !outcome.deleted.is_empty() {
                     for id in outcome.deleted {
-                        self.remove_indexed(id);
+                        self.catalog.remove(id);
                     }
-                    self.publish_state(events_tx);
+                    if publish_to_ui {
+                        self.publish_state();
+                    }
                 }
             }
             Err(err) => {
                 tracing::warn!("retention pass failed: {err}");
                 self.retention.mark_flushed();
-                let _ = self.handle_storage_error(&err, events_tx);
+                if publish_to_ui {
+                    let _ = self.handle_storage_error(&err);
+                }
             }
         }
     }
 
-    fn handle_clipboard_event(&mut self, event: &ClipboardEvent, events_tx: &Sender<UiEvent>) {
-        let max_image_mb = self.config.history.max_image_mb;
-        let hmac_key = *self.crypto.hmac_key();
-        let Some(service) = self.service.as_mut() else {
-            return;
-        };
-        match service.ingest(event, &hmac_key, max_image_mb) {
-            Ok(IngestOutcome::Ignored) => {}
-            Ok(IngestOutcome::ImageExceedsLimit) => {
-                let _ = events_tx.send(UiEvent::Notification(UiNotification::warning(format!(
-                    "Skipped image larger than {max_image_mb} MB limit",
-                ))));
-            }
-            Ok(IngestOutcome::Recorded { item }) => {
-                self.upsert_indexed(&item);
-                self.publish_state(events_tx);
-                if self.retention.record_write(Instant::now()) {
-                    self.flush_retention(events_tx);
-                }
-            }
-            Err(IngestError::Insert {
-                error: InsertError::Unknown(ref storage_err),
-                ..
-            }) => {
-                tracing::warn!("clip insert commit state unknown: {storage_err}; refreshing state");
-                if !self.handle_storage_error(storage_err, events_tx)
-                    && self.rebuild_index_and_collect_blobs().is_ok()
-                {
-                    self.publish_state(events_tx);
-                }
-            }
-            Err(IngestError::Insert {
-                error: InsertError::Uncommitted(ref storage_err),
-                ..
-            }) => {
-                tracing::warn!("clip insert uncommitted: {storage_err}");
-                let _ = self.handle_storage_error(storage_err, events_tx);
-            }
-            Err(IngestError::History(ref storage_err)) => {
-                tracing::warn!("clipboard history lookup failed: {storage_err}");
-                let _ = self.handle_storage_error(storage_err, events_tx);
-            }
-            Err(IngestError::BlobWrite(ref storage_err)) => {
-                tracing::warn!("clipboard image blob write failed: {storage_err}");
-            }
-        }
-    }
-
-    fn handle_select_item(&mut self, id: ClipId, request_id: u64, events_tx: &Sender<UiEvent>) {
+    fn handle_select_item(&mut self, id: ClipId, request_id: u64, refresh_metadata_only: bool) {
         let Some(service) = self.service.as_ref() else {
             return;
         };
@@ -560,26 +608,28 @@ impl WorkerState {
             Ok(item) => item,
             Err(err) => {
                 tracing::warn!("failed to load clip {}: {err}", id.value());
-                let _ = self.handle_storage_error(&err, events_tx);
+                let _ = self.handle_storage_error(&err);
                 return;
             }
         };
 
-        let _ = events_tx.send(UiEvent::SelectedItemLoaded {
+        self.emit(UiEvent::SelectedItemLoaded {
             request_id,
             item: item.clone(),
+            preserve_preview: refresh_metadata_only,
         });
 
         let Some(item) = item else {
             return;
         };
 
-        if let ClipPayload::Image { ref blob_id, .. } = item.payload
+        if !refresh_metadata_only
+            && let ClipPayload::Image { ref blob_id, .. } = item.payload
             && let Some(service) = self.service.as_ref()
         {
             match service.blobs().decode_preview_cached(blob_id) {
                 Ok(image) => {
-                    let _ = events_tx.send(UiEvent::PreviewDecoded {
+                    self.emit(UiEvent::PreviewDecoded {
                         request_id,
                         blob_id: blob_id.clone(),
                         image,
@@ -587,7 +637,7 @@ impl WorkerState {
                 }
                 Err(err) => {
                     tracing::warn!("failed to decode preview {}: {err}", blob_id.as_str());
-                    let _ = events_tx.send(UiEvent::PreviewFailed {
+                    self.emit(UiEvent::PreviewFailed {
                         request_id,
                         blob_id: blob_id.clone(),
                     });
@@ -595,16 +645,18 @@ impl WorkerState {
             }
         }
 
-        self.resolve_source_icon(&item, events_tx);
+        if !refresh_metadata_only {
+            self.resolve_source_icon(&item);
+        }
     }
 
-    fn resolve_source_icon(&mut self, item: &ClipItem, events_tx: &Sender<UiEvent>) {
+    fn resolve_source_icon(&mut self, item: &ClipItem) {
         let Some(icon_key) = item.source_app.icon_key.as_deref() else {
             return;
         };
         match self.icons.read(icon_key) {
             Ok(Some(icon)) => {
-                let _ = events_tx.send(UiEvent::IconResolved {
+                self.emit(UiEvent::IconResolved {
                     icon_key: icon_key.to_owned(),
                     icon: Arc::new(icon),
                 });
@@ -624,7 +676,7 @@ impl WorkerState {
                 if let Err(err) = self.icons.write(icon_key, &icon) {
                     tracing::debug!("icon cache write failed for {icon_key}: {err}");
                 }
-                let _ = events_tx.send(UiEvent::IconResolved {
+                self.emit(UiEvent::IconResolved {
                     icon_key: icon_key.to_owned(),
                     icon: Arc::new(icon),
                 });
@@ -636,12 +688,7 @@ impl WorkerState {
         }
     }
 
-    fn write_item_to_clipboard(
-        &mut self,
-        id: ClipId,
-        mode: PasteMode,
-        events_tx: &Sender<UiEvent>,
-    ) -> Result<bool, String> {
+    fn write_item_to_clipboard(&mut self, id: ClipId, mode: PasteMode) -> Result<bool, String> {
         let item = {
             let Some(service) = self.service.as_ref() else {
                 return Err("Clipboard storage is unavailable".to_owned());
@@ -651,7 +698,7 @@ impl WorkerState {
                 Ok(None) => return Ok(false),
                 Err(err) => {
                     let msg = format!("Could not load clipboard item: {err}");
-                    let _ = self.handle_storage_error(&err, events_tx);
+                    let _ = self.handle_storage_error(&err);
                     return Err(msg);
                 }
             }
@@ -690,124 +737,138 @@ impl WorkerState {
 
         if let Some(service) = self.service.as_mut() {
             match service.promote_on_recall(id, now_unix_ms()) {
-                Ok(Some(promoted)) => self.upsert_indexed(&promoted),
+                Ok(Some(promoted)) => self.catalog.upsert(&promoted),
                 Ok(None) => {}
                 Err(err) => {
                     tracing::warn!("promote_on_recall failed: {err}");
-                    let _ = self.handle_storage_error(&err, events_tx);
+                    let _ = self.handle_storage_error(&err);
                 }
             }
         }
         Ok(true)
     }
 
-    fn handle_paste_command(
-        &mut self,
-        id: ClipId,
-        mode: PasteMode,
-        target: Option<WindowTarget>,
-        events_tx: &Sender<UiEvent>,
-    ) {
+    fn handle_paste_command(&mut self, id: ClipId, mode: PasteMode, target: Option<WindowTarget>) {
         if let Some(service) = self.service.as_ref() {
             service.blobs().shrink_cache_on_hide();
         }
-        match self.write_item_to_clipboard(id, mode, events_tx) {
+        match self.write_item_to_clipboard(id, mode) {
             Ok(true) => {
-                self.publish_state(events_tx);
+                self.publish_state();
                 match self.paste_engine.paste_to(target.as_ref()) {
                     Ok(outcome) => {
                         let notification = notification_for_paste_outcome(outcome);
-                        let _ = events_tx.send(UiEvent::PasteCompleted { notification });
+                        let surface_popup =
+                            should_surface_paste_notice(outcome, notification.as_ref());
+                        self.emit(UiEvent::PasteCompleted {
+                            notification,
+                            surface_popup,
+                        });
                     }
                     Err(err) => {
                         tracing::warn!("paste failed: {err}");
-                        let _ = events_tx.send(UiEvent::PasteCompleted {
-                            notification: Some(UiNotification::warning(
-                                "Could not paste automatically — copied to clipboard",
-                            )),
+                        let notification = Some(UiNotification::warning(
+                            "Could not paste automatically — copied to clipboard",
+                        ));
+                        let surface_popup = should_surface_paste_notice(
+                            PasteOutcome::CopiedOnly,
+                            notification.as_ref(),
+                        );
+                        self.emit(UiEvent::PasteCompleted {
+                            notification,
+                            surface_popup,
                         });
                     }
                 }
             }
             Ok(false) => {}
             Err(message) => {
-                let _ = events_tx.send(UiEvent::Notification(UiNotification::error(message)));
+                self.emit(UiEvent::PasteCompleted {
+                    notification: Some(UiNotification::error(message)),
+                    surface_popup: true,
+                });
             }
         }
     }
 
-    fn handle_copy_only_command(&mut self, id: ClipId, events_tx: &Sender<UiEvent>) {
+    fn handle_copy_only_command(&mut self, id: ClipId) {
         if let Some(service) = self.service.as_ref() {
             service.blobs().shrink_cache_on_hide();
         }
-        match self.write_item_to_clipboard(id, PasteMode::Default, events_tx) {
+        match self.write_item_to_clipboard(id, PasteMode::Default) {
             Ok(true) => {
-                self.publish_state(events_tx);
-                let _ = events_tx.send(UiEvent::Notification(UiNotification::info(
+                self.publish_state();
+                self.emit(UiEvent::Notification(UiNotification::info(
                     "Copied to clipboard",
                 )));
             }
             Ok(false) => {}
             Err(message) => {
-                let _ = events_tx.send(UiEvent::Notification(UiNotification::error(message)));
+                self.emit(UiEvent::Notification(UiNotification::error(message)));
             }
         }
     }
 
-    fn handle_delete_item(&mut self, id: ClipId, events_tx: &Sender<UiEvent>) {
+    fn handle_delete_item(&mut self, id: ClipId) {
         let Some(service) = self.service.as_mut() else {
             return;
         };
         match service.delete_item(id) {
             Ok(outcome) => {
                 for deleted_id in outcome.deleted {
-                    self.remove_indexed(deleted_id);
+                    self.catalog.remove(deleted_id);
                 }
-                self.publish_state(events_tx);
+                self.publish_state();
             }
             Err(err) => {
                 tracing::warn!("delete_item failed: {err}");
-                let _ = self.handle_storage_error(&err, events_tx);
+                let _ = self.handle_storage_error(&err);
             }
         }
     }
 
-    fn handle_delete_all(&mut self, scope: DeleteAllScope, events_tx: &Sender<UiEvent>) {
+    fn handle_delete_all(&mut self, scope: DeleteAllScope) {
         let Some(service) = self.service.as_mut() else {
             return;
         };
         match service.delete_all(scope) {
             Ok(outcome) => {
                 for deleted_id in outcome.deleted {
-                    self.remove_indexed(deleted_id);
+                    self.catalog.remove(deleted_id);
                 }
-                self.publish_state(events_tx);
+                self.publish_state();
             }
             Err(err) => {
                 tracing::warn!("delete_all failed: {err}");
-                let _ = self.handle_storage_error(&err, events_tx);
+                let _ = self.handle_storage_error(&err);
             }
         }
     }
 
-    fn handle_toggle_pin(&mut self, id: ClipId, events_tx: &Sender<UiEvent>) {
+    fn handle_toggle_pin(&mut self, id: ClipId) {
         let Some(service) = self.service.as_mut() else {
             return;
         };
         match service.toggle_pin(id) {
             Ok(Some(updated)) => {
-                self.upsert_indexed(&updated);
-                self.publish_state(events_tx);
+                self.catalog.upsert(&updated);
+                self.publish_state();
             }
             Ok(None) => {}
             Err(err) => {
                 tracing::warn!("toggle_pin failed: {err}");
-                let _ = self.handle_storage_error(&err, events_tx);
+                let _ = self.handle_storage_error(&err);
             }
         }
     }
+}
 
-    fn handle_command(&mut self, command: UiCommand, events_tx: &Sender<UiEvent>) -> bool {
+impl WorkerBackend for WorkerState<'_> {
+    fn retention_scheduler(&self) -> &RetentionScheduler {
+        &self.retention
+    }
+
+    fn on_command(&mut self, command: UiCommand) -> bool {
         match command {
             UiCommand::PopupOpened { target } => {
                 let display_name = target.as_ref().and_then(|win| {
@@ -817,13 +878,13 @@ impl WorkerState {
                         .flatten()
                         .map(|info| info.display_name)
                 });
-                let _ = events_tx.send(UiEvent::ActiveTargetResolved {
+                self.emit(UiEvent::ActiveTargetResolved {
                     target,
                     display_name,
                 });
                 self.query.clear();
                 self.filter = TypeFilter::All;
-                self.publish_state(events_tx);
+                self.publish_state();
             }
             UiCommand::PopupHidden => {
                 if let Some(service) = self.service.as_ref() {
@@ -833,59 +894,128 @@ impl WorkerState {
             UiCommand::QueryChanged { query, filter } => {
                 self.query = query;
                 self.filter = filter;
-                self.publish_state(events_tx);
+                self.publish_state();
             }
-            UiCommand::SelectItem { id, request_id } => {
-                self.handle_select_item(id, request_id, events_tx);
+            UiCommand::SelectItem {
+                id,
+                request_id,
+                refresh_metadata_only,
+            } => {
+                self.handle_select_item(id, request_id, refresh_metadata_only);
             }
             UiCommand::Paste { id, mode, target } => {
-                self.handle_paste_command(id, mode, target, events_tx);
+                self.handle_paste_command(id, mode, target);
             }
             UiCommand::CopyOnly { id } => {
-                self.handle_copy_only_command(id, events_tx);
+                self.handle_copy_only_command(id);
             }
             UiCommand::TogglePin { id } => {
-                self.handle_toggle_pin(id, events_tx);
+                self.handle_toggle_pin(id);
             }
             UiCommand::TogglePause => {
                 let next = !self.paused.load(Ordering::Acquire);
                 self.paused.store(next, Ordering::Release);
-                let _ = events_tx.send(UiEvent::PauseChanged { is_paused: next });
-                self.publish_state(events_tx);
+                self.emit(UiEvent::PauseChanged { is_paused: next });
+                self.publish_state();
             }
             UiCommand::SetPaused(paused) => {
                 self.paused.store(paused, Ordering::Release);
-                let _ = events_tx.send(UiEvent::PauseChanged { is_paused: paused });
-                self.publish_state(events_tx);
+                self.emit(UiEvent::PauseChanged { is_paused: paused });
+                self.publish_state();
             }
             UiCommand::DeleteItem { id } => {
-                self.handle_delete_item(id, events_tx);
+                self.handle_delete_item(id);
             }
             UiCommand::DeleteAll { scope } => {
-                self.handle_delete_all(scope, events_tx);
+                self.handle_delete_all(scope);
             }
             UiCommand::OpenUrl { url } => {
                 if let Err(err) = self.shell_launcher.open_url(&url) {
-                    let _ = events_tx.send(UiEvent::Notification(UiNotification::error(format!(
+                    self.emit(UiEvent::Notification(UiNotification::error(format!(
                         "Could not open URL: {err}"
                     ))));
                 }
             }
             UiCommand::RevealInExplorer { path } => {
                 if let Err(err) = self.shell_launcher.reveal_in_explorer(&path) {
-                    let _ = events_tx.send(UiEvent::Notification(UiNotification::error(format!(
+                    self.emit(UiEvent::Notification(UiNotification::error(format!(
                         "Could not reveal file in Explorer: {err}"
                     ))));
                 }
             }
             UiCommand::Shutdown => {
-                if self.retention.is_dirty() {
-                    self.flush_retention(events_tx);
-                }
+                self.on_shutdown();
                 return false;
             }
         }
         true
+    }
+
+    fn on_clipboard_event(&mut self, event: &ClipboardEvent) {
+        let max_image_mb = self.config.history.max_image_mb;
+        let hmac_key = *self.crypto.hmac_key();
+        let Some(service) = self.service.as_mut() else {
+            return;
+        };
+        match service.ingest(event, &hmac_key, max_image_mb) {
+            Ok(IngestOutcome::Ignored) => {}
+            Ok(IngestOutcome::ImageExceedsLimit) => {
+                self.emit(UiEvent::Notification(UiNotification::warning(format!(
+                    "Skipped image larger than {max_image_mb} MB limit",
+                ))));
+            }
+            Ok(IngestOutcome::Recorded { item }) => {
+                self.catalog.upsert(&item);
+                self.publish_state();
+                if self.retention.record_write(Instant::now()) {
+                    self.flush_retention(true);
+                }
+            }
+            Err(IngestError::Insert {
+                error: InsertError::Unknown(ref storage_err),
+                ..
+            }) => {
+                tracing::warn!("clip insert commit state unknown: {storage_err}; refreshing state");
+                if !self.handle_storage_error(storage_err)
+                    && self.rebuild_index_and_collect_blobs().is_ok()
+                {
+                    self.publish_state();
+                }
+            }
+            Err(IngestError::Insert {
+                error: InsertError::Uncommitted(ref storage_err),
+                ..
+            }) => {
+                tracing::warn!("clip insert uncommitted: {storage_err}");
+                let _ = self.handle_storage_error(storage_err);
+            }
+            Err(IngestError::History(ref storage_err)) => {
+                tracing::warn!("clipboard history lookup failed: {storage_err}");
+                let _ = self.handle_storage_error(storage_err);
+            }
+            Err(IngestError::BlobWrite(ref storage_err)) => {
+                tracing::warn!("clipboard image blob write failed: {storage_err}");
+            }
+        }
+    }
+
+    fn on_clipboard_disconnected(&mut self) {
+        tracing::warn!("clipboard watcher channel disconnected; monitoring stopped");
+        self.emit(UiEvent::Notification(UiNotification::warning(
+            "Clipboard monitoring stopped unexpectedly",
+        )));
+    }
+
+    fn on_retention_due(&mut self) {
+        self.flush_retention(true);
+    }
+
+    fn on_shutdown(&mut self) {
+        if self.retention.is_dirty() {
+            // Never publish UI events during shutdown so worker.join() cannot deadlock on a
+            // full UI channel.
+            self.flush_retention(false);
+        }
     }
 }
 
@@ -893,6 +1023,8 @@ fn run_worker_thread(
     init: CoordinatorInit,
     cmd_rx: &Receiver<UiCommand>,
     events_tx: &Sender<UiEvent>,
+    shutdown_rx: &Receiver<()>,
+    shutdown_flag: &AtomicBool,
 ) {
     let app_info = Arc::new(WinAppInfoProvider::new());
     let startup_manager = std::env::current_exe().ok().map(WinStartupManager::new);
@@ -904,8 +1036,7 @@ fn run_worker_thread(
         service: Some(ClipboardService::new(init.storage.repo, init.storage.blobs)),
         icons: init.storage.icons,
         crypto: init.storage.crypto,
-        index: SearchIndex::default(),
-        color_swatches: HashMap::new(),
+        catalog: IndexedCatalog::default(),
         paste_engine: WinPasteEngine::new(Arc::clone(&init.suppressor)),
         app_info: Arc::clone(&app_info),
         shell_launcher: WinShellLauncher::new(),
@@ -914,10 +1045,13 @@ fn run_worker_thread(
         query: String::new(),
         filter: TypeFilter::All,
         retention: RetentionScheduler::new(DEFAULT_RETENTION_DELAY, DEFAULT_RETENTION_BURST_CAP),
+        events_tx,
+        shutdown_rx,
+        shutdown_flag,
     };
 
     for notification in init.initial_notifications {
-        let _ = events_tx.send(UiEvent::Notification(notification));
+        state.emit(UiEvent::Notification(notification));
     }
 
     // Startup step 4: ONE authenticated repo.visit pass BEFORE starting the clipboard watcher.
@@ -928,15 +1062,15 @@ fn run_worker_thread(
             {
                 tracing::warn!("startup orphan blob sweep failed: {err}");
             }
-            state.flush_retention(events_tx);
-            state.publish_state(events_tx);
+            state.flush_retention(true);
+            state.publish_state();
         }
         Err(err) => {
             tracing::error!("startup history visit failed: {err}");
-            let _ = events_tx.send(UiEvent::Notification(UiNotification::error(
+            state.emit(UiEvent::Notification(UiNotification::error(
                 "Could not load clipboard history on startup",
             )));
-            state.publish_state(events_tx);
+            state.publish_state();
         }
     }
 
@@ -950,7 +1084,7 @@ fn run_worker_thread(
         Ok(watcher) => Some(watcher),
         Err(err) => {
             tracing::error!("could not start WinClipboardWatcher: {err}");
-            let _ = events_tx.send(UiEvent::Notification(UiNotification::error(
+            state.emit(UiEvent::Notification(UiNotification::error(
                 "Clipboard monitoring could not start",
             )));
             None
@@ -960,58 +1094,75 @@ fn run_worker_thread(
     let (_never_tx, never_rx) = bounded::<ClipboardEvent>(1);
     let clip_rx = watcher.as_ref().map_or(&never_rx, ClipboardWatcher::events);
 
-    run_worker_loop(&mut state, cmd_rx, clip_rx, events_tx);
+    run_worker_loop(&mut state, cmd_rx, clip_rx, shutdown_rx);
 
     drop(watcher);
 }
 
-fn run_worker_loop(
-    state: &mut WorkerState,
+/// Production event/timer/shutdown loop shared directly by `"raymob-worker"` and unit tests.
+fn run_worker_loop<B: WorkerBackend>(
+    backend: &mut B,
     cmd_rx: &Receiver<UiCommand>,
     clip_rx: &Receiver<ClipboardEvent>,
-    events_tx: &Sender<UiEvent>,
+    shutdown_rx: &Receiver<()>,
 ) {
+    let (_never_tx, never_rx) = bounded::<ClipboardEvent>(1);
+    let mut active_clip_rx = clip_rx;
+
     loop {
-        if let Some(remaining) = state.retention.time_until_deadline(Instant::now()) {
+        if let Some(remaining) = backend
+            .retention_scheduler()
+            .time_until_deadline(Instant::now())
+        {
             select! {
+                recv(shutdown_rx) -> _ => {
+                    backend.on_shutdown();
+                    break;
+                }
                 recv(cmd_rx) -> msg => {
                     if let Ok(command) = msg {
-                        if !state.handle_command(command, events_tx) {
+                        if !backend.on_command(command) {
                             break;
                         }
                     } else {
-                        if state.retention.is_dirty() {
-                            state.flush_retention(events_tx);
-                        }
+                        backend.on_shutdown();
                         break;
                     }
                 }
-                recv(clip_rx) -> msg => {
+                recv(active_clip_rx) -> msg => {
                     if let Ok(event) = msg {
-                        state.handle_clipboard_event(&event, events_tx);
+                        backend.on_clipboard_event(&event);
+                    } else {
+                        backend.on_clipboard_disconnected();
+                        active_clip_rx = &never_rx;
                     }
                 }
                 recv(after(remaining)) -> _ => {
-                    state.flush_retention(events_tx);
+                    backend.on_retention_due();
                 }
             }
         } else {
             select! {
+                recv(shutdown_rx) -> _ => {
+                    backend.on_shutdown();
+                    break;
+                }
                 recv(cmd_rx) -> msg => {
                     if let Ok(command) = msg {
-                        if !state.handle_command(command, events_tx) {
+                        if !backend.on_command(command) {
                             break;
                         }
                     } else {
-                        if state.retention.is_dirty() {
-                            state.flush_retention(events_tx);
-                        }
+                        backend.on_shutdown();
                         break;
                     }
                 }
-                recv(clip_rx) -> msg => {
+                recv(active_clip_rx) -> msg => {
                     if let Ok(event) = msg {
-                        state.handle_clipboard_event(&event, events_tx);
+                        backend.on_clipboard_event(&event);
+                    } else {
+                        backend.on_clipboard_disconnected();
+                        active_clip_rx = &never_rx;
                     }
                 }
             }
@@ -1025,94 +1176,35 @@ pub fn now_unix_ms() -> i64 {
 }
 
 #[cfg(test)]
-#[derive(Clone, Copy)]
-struct RetentionWorkerConfig {
-    policy: RetentionPolicy,
-    hmac_key: [u8; 32],
-    delay: Duration,
-    burst_cap: usize,
-}
-
-/// Generic coalesced ingestion/retention worker loop used by tests to verify the
-/// trailing retention timer without touching Win32 clipboard or SQLite.
-#[cfg(test)]
-fn run_coalesced_retention_worker<R, B>(
-    mut service: ClipboardService<R, B>,
-    config: RetentionWorkerConfig,
-    clip_rx: &Receiver<ClipboardEvent>,
-    stop_rx: &Receiver<()>,
-    flushed_tx: &Sender<Vec<ClipId>>,
-) where
-    R: HistoryRepository,
-    B: BlobStore,
-{
-    let mut scheduler = RetentionScheduler::new(config.delay, config.burst_cap);
-
-    let flush = |service: &mut ClipboardService<R, B>, scheduler: &mut RetentionScheduler| {
-        if let Ok(outcome) = service.run_retention(config.policy, now_unix_ms()) {
-            scheduler.mark_flushed();
-            let _ = flushed_tx.send(outcome.deleted);
-        }
-    };
-
-    loop {
-        if let Some(remaining) = scheduler.time_until_deadline(Instant::now()) {
-            select! {
-                recv(stop_rx) -> _ => break,
-                recv(clip_rx) -> msg => {
-                    let Ok(event) = msg else { break };
-                    if matches!(service.ingest(&event, &config.hmac_key, 20), Ok(IngestOutcome::Recorded { .. }))
-                        && scheduler.record_write(Instant::now())
-                    {
-                        flush(&mut service, &mut scheduler);
-                    }
-                }
-                recv(after(remaining)) -> _ => {
-                    flush(&mut service, &mut scheduler);
-                }
-            }
-        } else {
-            select! {
-                recv(stop_rx) -> _ => break,
-                recv(clip_rx) -> msg => {
-                    let Ok(event) = msg else { break };
-                    if matches!(service.ingest(&event, &config.hmac_key, 20), Ok(IngestOutcome::Recorded { .. }))
-                        && scheduler.record_write(Instant::now())
-                    {
-                        flush(&mut service, &mut scheduler);
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use std::{
         collections::HashMap,
-        sync::{Arc, Mutex},
+        fmt,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
         thread,
-        time::Duration,
+        time::{Duration, Instant},
     };
 
-    use crossbeam_channel::bounded;
+    use crossbeam_channel::{Receiver, Sender, bounded};
     use raymob_core::{
         domain::{
-            BlobId, ClipId, ClipItem, ClipboardSnapshot, ContentHash, ExeName, RgbaImage,
-            SourceAppInfo,
+            BlobId, ClipId, ClipItem, ClipPayload, ClipboardSnapshot, ContentHash, ContentType,
+            ExeName, RgbaImage, SourceAppInfo,
         },
         ports::{
             BlobStore, BlobWrite, ClipboardEvent, DeletedClip, HistoryRepository, InsertError,
             NewClip, PasteOutcome, RetentionEntry,
         },
-        services::{ClipboardService, RetentionPolicy},
+        services::{ClipboardService, IngestOutcome, RetentionPolicy},
     };
-    use std::fmt;
 
     use super::{
-        ADMIN_PASTE_NOTICE, NotificationKind, RetentionWorkerConfig,
-        notification_for_paste_outcome, run_coalesced_retention_worker,
+        ADMIN_PASTE_NOTICE, IndexedCatalog, NotificationKind, RetentionScheduler, UiCommand,
+        UiEvent, UiNotification, WorkerBackend, emit_event, notification_for_paste_outcome,
+        now_unix_ms, run_worker_loop, should_surface_paste_notice,
     };
 
     #[derive(Debug)]
@@ -1239,6 +1331,130 @@ mod tests {
         }
     }
 
+    struct TestWorkerBackend<'a> {
+        service: ClipboardService<SharedMemoryRepo, NoopBlobs>,
+        policy: RetentionPolicy,
+        hmac_key: [u8; 32],
+        retention: RetentionScheduler,
+        events_tx: &'a Sender<UiEvent>,
+        shutdown_rx: &'a Receiver<()>,
+        shutdown_flag: &'a AtomicBool,
+        flushed_tx: &'a Sender<Vec<ClipId>>,
+        commands_handled: Arc<AtomicUsize>,
+        disconnects_seen: Arc<AtomicUsize>,
+    }
+
+    impl TestWorkerBackend<'_> {
+        fn flush_retention(&mut self, publish_to_ui: bool) {
+            if let Ok(outcome) = self.service.run_retention(self.policy, now_unix_ms()) {
+                self.retention.mark_flushed();
+                let _ = self.flushed_tx.try_send(outcome.deleted);
+                if publish_to_ui {
+                    emit_event(
+                        self.events_tx,
+                        self.shutdown_rx,
+                        self.shutdown_flag,
+                        UiEvent::Notification(UiNotification::info("retention flushed")),
+                    );
+                }
+            }
+        }
+    }
+
+    impl WorkerBackend for TestWorkerBackend<'_> {
+        fn retention_scheduler(&self) -> &RetentionScheduler {
+            &self.retention
+        }
+
+        fn on_command(&mut self, command: UiCommand) -> bool {
+            self.commands_handled.fetch_add(1, Ordering::AcqRel);
+            if matches!(command, UiCommand::Shutdown) {
+                self.on_shutdown();
+                return false;
+            }
+            true
+        }
+
+        fn on_clipboard_event(&mut self, event: &ClipboardEvent) {
+            if matches!(
+                self.service.ingest(event, &self.hmac_key, 20),
+                Ok(IngestOutcome::Recorded { .. })
+            ) {
+                emit_event(
+                    self.events_tx,
+                    self.shutdown_rx,
+                    self.shutdown_flag,
+                    UiEvent::Notification(UiNotification::info("recorded")),
+                );
+                if self.retention.record_write(Instant::now()) {
+                    self.flush_retention(true);
+                }
+            }
+        }
+
+        fn on_clipboard_disconnected(&mut self) {
+            self.disconnects_seen.fetch_add(1, Ordering::AcqRel);
+            emit_event(
+                self.events_tx,
+                self.shutdown_rx,
+                self.shutdown_flag,
+                UiEvent::Notification(UiNotification::warning(
+                    "Clipboard monitoring stopped unexpectedly",
+                )),
+            );
+        }
+
+        fn on_retention_due(&mut self) {
+            self.flush_retention(true);
+        }
+
+        fn on_shutdown(&mut self) {
+            if self.retention.is_dirty() {
+                self.flush_retention(false);
+            }
+        }
+    }
+
+    fn make_text_event(label: &str, copied_at_ms: i64) -> ClipboardEvent {
+        ClipboardEvent {
+            snapshot: ClipboardSnapshot {
+                has_unicode_text: true,
+                unicode_text: Some(label.to_owned()),
+                ..ClipboardSnapshot::default()
+            },
+            source_app: SourceAppInfo {
+                exe_name: ExeName::parse("notepad.exe").expect("exe"),
+                display_name: "Notepad".to_owned(),
+                exe_path: None,
+                icon_key: None,
+            },
+            copied_at_ms,
+        }
+    }
+
+    fn make_clip_item(id: i64, text: &str) -> ClipItem {
+        ClipItem {
+            id: ClipId::new(id).expect("positive id"),
+            content_hash: ContentHash::new([u8::try_from(id).expect("small id"); 32]),
+            content_type: ContentType::Text,
+            payload: ClipPayload::Text {
+                text: text.to_owned(),
+                char_count: text.chars().count(),
+                word_count: text.split_whitespace().count(),
+            },
+            source_app: SourceAppInfo {
+                exe_name: ExeName::parse("notepad.exe").expect("exe"),
+                display_name: "Notepad".to_owned(),
+                exe_path: None,
+                icon_key: None,
+            },
+            is_pinned: false,
+            times_copied: 1,
+            first_copied_at: 1_700_000_000_000 + id,
+            last_copied_at: 1_700_000_000_000 + id,
+        }
+    }
+
     #[test]
     fn test_admin_paste_notice_copy() {
         let expected = "Target window runs as Administrator — copied to clipboard, press Ctrl+V";
@@ -1251,50 +1467,113 @@ mod tests {
     }
 
     #[test]
+    fn test_paste_notice_resurface_policy() {
+        let admin_notice = notification_for_paste_outcome(PasteOutcome::CopiedElevatedTarget);
+        assert!(should_surface_paste_notice(
+            PasteOutcome::CopiedElevatedTarget,
+            admin_notice.as_ref()
+        ));
+
+        let gone_notice = notification_for_paste_outcome(PasteOutcome::CopiedTargetGone);
+        assert!(should_surface_paste_notice(
+            PasteOutcome::CopiedTargetGone,
+            gone_notice.as_ref()
+        ));
+
+        assert!(!should_surface_paste_notice(PasteOutcome::Pasted, None));
+
+        let copied_info = notification_for_paste_outcome(PasteOutcome::CopiedOnly);
+        assert!(!should_surface_paste_notice(
+            PasteOutcome::CopiedOnly,
+            copied_info.as_ref()
+        ));
+
+        let paste_err =
+            UiNotification::warning("Could not paste automatically — copied to clipboard");
+        assert!(should_surface_paste_notice(
+            PasteOutcome::CopiedOnly,
+            Some(&paste_err)
+        ));
+    }
+
+    #[test]
+    fn test_indexed_catalog_tracks_total_items_in_o1() {
+        let mut catalog = IndexedCatalog::default();
+        assert_eq!(catalog.total_items(), 0);
+
+        let item1 = make_clip_item(1, "hello world");
+        let item2 = make_clip_item(2, "rust gpui");
+        catalog.upsert(&item1);
+        catalog.upsert(&item2);
+        assert_eq!(catalog.total_items(), 2);
+
+        // Updating an existing ClipId (duplicate or pin toggle) must not inflate total_items.
+        let mut item1_dup = item1.clone();
+        item1_dup.times_copied = 2;
+        catalog.upsert(&item1_dup);
+        assert_eq!(catalog.total_items(), 2);
+
+        // Removing an entry decrements total_items; removing a missing ID is a no-op.
+        catalog.remove(item1.id);
+        catalog.remove(item1.id);
+        assert_eq!(catalog.total_items(), 1);
+
+        // Rebuilding resets total_items accurately.
+        let rebuilt = [
+            make_clip_item(10, "a"),
+            make_clip_item(11, "b"),
+            make_clip_item(12, "c"),
+        ];
+        catalog
+            .rebuild_from_visit::<MockError>(|visit| {
+                for item in &rebuilt {
+                    visit(item);
+                }
+                Ok(())
+            })
+            .expect("rebuild");
+        assert_eq!(catalog.total_items(), 3);
+    }
+
+    #[test]
     fn test_coordinator_trailing_retention_flush_runs_after_burst() {
         let repo = SharedMemoryRepo::default();
         let repo_probe = repo.clone();
-        let service = ClipboardService::new(repo, NoopBlobs);
-        let policy = RetentionPolicy {
-            retention_days: 30,
-            max_items: 3,
-        };
+        let (cmd_tx, cmd_rx) = bounded(16);
         let (clip_tx, clip_rx) = bounded(16);
-        let (stop_tx, stop_rx) = bounded(1);
+        let (events_tx, _events_rx) = bounded(64);
+        let (shutdown_tx, shutdown_rx) = bounded(1);
         let (flushed_tx, flushed_rx) = bounded(4);
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let worker_flag = Arc::clone(&shutdown_flag);
 
         let handle = thread::spawn(move || {
-            run_coalesced_retention_worker(
-                service,
-                RetentionWorkerConfig {
-                    policy,
-                    hmac_key: [7u8; 32],
-                    delay: Duration::from_millis(80),
-                    burst_cap: 32,
+            let mut backend = TestWorkerBackend {
+                service: ClipboardService::new(repo, NoopBlobs),
+                policy: RetentionPolicy {
+                    retention_days: 30,
+                    max_items: 3,
                 },
-                &clip_rx,
-                &stop_rx,
-                &flushed_tx,
-            );
+                hmac_key: [7u8; 32],
+                retention: RetentionScheduler::new(Duration::from_millis(80), 32),
+                events_tx: &events_tx,
+                shutdown_rx: &shutdown_rx,
+                shutdown_flag: &worker_flag,
+                flushed_tx: &flushed_tx,
+                commands_handled: Arc::new(AtomicUsize::new(0)),
+                disconnects_seen: Arc::new(AtomicUsize::new(0)),
+            };
+            run_worker_loop(&mut backend, &cmd_rx, &clip_rx, &shutdown_rx);
         });
 
-        let base_ms = chrono::Utc::now().timestamp_millis();
+        let base_ms = now_unix_ms();
         for idx in 0..5i64 {
-            let event = ClipboardEvent {
-                snapshot: ClipboardSnapshot {
-                    has_unicode_text: true,
-                    unicode_text: Some(format!("burst-item-{idx}")),
-                    ..ClipboardSnapshot::default()
-                },
-                source_app: SourceAppInfo {
-                    exe_name: ExeName::parse("notepad.exe").expect("exe"),
-                    display_name: "Notepad".to_owned(),
-                    exe_path: None,
-                    icon_key: None,
-                },
-                copied_at_ms: base_ms + idx * 10,
-            };
-            clip_tx.send(event).expect("send clip");
+            clip_tx
+                .send(make_text_event(
+                    &format!("burst-item-{idx}"),
+                    base_ms + idx * 10,
+                ))
+                .expect("send clip");
         }
 
         // No further clipboard event is sent; the trailing timer must flush automatically.
@@ -1304,7 +1583,188 @@ mod tests {
         assert_eq!(deleted.len(), 2);
         assert_eq!(repo_probe.len(), 3);
 
-        let _ = stop_tx.send(());
+        shutdown_flag.store(true, Ordering::Release);
+        drop(shutdown_tx);
+        drop(cmd_tx);
         handle.join().expect("worker exit");
+    }
+
+    #[test]
+    fn test_worker_loop_burst_cap_flushes_immediately() {
+        let repo = SharedMemoryRepo::default();
+        let repo_probe = repo.clone();
+        let (_cmd_tx, cmd_rx) = bounded(16);
+        let (clip_tx, clip_rx) = bounded(16);
+        let (events_tx, _events_rx) = bounded(64);
+        let (shutdown_tx, shutdown_rx) = bounded(1);
+        let (flushed_tx, flushed_rx) = bounded(4);
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let worker_flag = Arc::clone(&shutdown_flag);
+
+        let handle = thread::spawn(move || {
+            let mut backend = TestWorkerBackend {
+                service: ClipboardService::new(repo, NoopBlobs),
+                policy: RetentionPolicy {
+                    retention_days: 30,
+                    max_items: 2,
+                },
+                hmac_key: [9u8; 32],
+                // Very long trailing delay (60s), tiny burst cap (4) -> must flush immediately!
+                retention: RetentionScheduler::new(Duration::from_secs(60), 4),
+                events_tx: &events_tx,
+                shutdown_rx: &shutdown_rx,
+                shutdown_flag: &worker_flag,
+                flushed_tx: &flushed_tx,
+                commands_handled: Arc::new(AtomicUsize::new(0)),
+                disconnects_seen: Arc::new(AtomicUsize::new(0)),
+            };
+            run_worker_loop(&mut backend, &cmd_rx, &clip_rx, &shutdown_rx);
+        });
+
+        let base_ms = now_unix_ms();
+        for idx in 0..4i64 {
+            clip_tx
+                .send(make_text_event(
+                    &format!("cap-item-{idx}"),
+                    base_ms + idx * 10,
+                ))
+                .expect("send clip");
+        }
+
+        let deleted = flushed_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("burst cap must flush immediately without waiting for 60s delay");
+        assert_eq!(deleted.len(), 2);
+        assert_eq!(repo_probe.len(), 2);
+
+        shutdown_flag.store(true, Ordering::Release);
+        drop(shutdown_tx);
+        handle.join().expect("worker exit");
+    }
+
+    #[test]
+    fn test_worker_loop_shutdown_flushes_dirty_retention_without_deadlocking_on_full_events() {
+        let repo = SharedMemoryRepo::default();
+        let repo_probe = repo.clone();
+        let (_cmd_tx, cmd_rx) = bounded(1);
+        let (clip_tx, clip_rx) = bounded(16);
+        // Tiny 1-slot event channel that is NEVER drained to reproduce the quit deadlock scenario.
+        let (events_tx, _events_rx) = bounded(1);
+        let (shutdown_tx, shutdown_rx) = bounded(1);
+        let (flushed_tx, flushed_rx) = bounded(4);
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let worker_flag = Arc::clone(&shutdown_flag);
+
+        let handle = thread::spawn(move || {
+            let mut backend = TestWorkerBackend {
+                service: ClipboardService::new(repo, NoopBlobs),
+                policy: RetentionPolicy {
+                    retention_days: 30,
+                    max_items: 2,
+                },
+                hmac_key: [11u8; 32],
+                retention: RetentionScheduler::new(Duration::from_secs(60), 32),
+                events_tx: &events_tx,
+                shutdown_rx: &shutdown_rx,
+                shutdown_flag: &worker_flag,
+                flushed_tx: &flushed_tx,
+                commands_handled: Arc::new(AtomicUsize::new(0)),
+                disconnects_seen: Arc::new(AtomicUsize::new(0)),
+            };
+            run_worker_loop(&mut backend, &cmd_rx, &clip_rx, &shutdown_rx);
+        });
+
+        let base_ms = now_unix_ms();
+        for idx in 0..4i64 {
+            clip_tx
+                .send(make_text_event(
+                    &format!("full-item-{idx}"),
+                    base_ms + idx * 10,
+                ))
+                .expect("send clip");
+        }
+        // Give the worker a brief moment to fill events_tx and block on emit_event.
+        thread::sleep(Duration::from_millis(50));
+
+        // Signal shutdown while events_rx is completely full and unconsumed.
+        shutdown_flag.store(true, Ordering::Release);
+        drop(shutdown_tx);
+
+        // Worker must unblock immediately, flush dirty retention silently, and exit.
+        let (done_tx, done_rx) = bounded(1);
+        thread::spawn(move || {
+            handle.join().expect("worker join");
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("shutdown must not deadlock when events_rx is full");
+
+        // Dirty retention was flushed on shutdown (at least the ingested items above max_items).
+        assert!(repo_probe.len() <= 2);
+        let _ = flushed_rx.try_recv();
+    }
+
+    #[test]
+    fn test_worker_loop_handles_disconnected_clip_rx_without_spinning() {
+        let repo = SharedMemoryRepo::default();
+        let (cmd_tx, cmd_rx) = bounded(16);
+        let (clip_tx, clip_rx) = bounded::<ClipboardEvent>(4);
+        let (events_tx, events_rx) = bounded(16);
+        let (shutdown_tx, shutdown_rx) = bounded(1);
+        let (flushed_tx, _flushed_rx) = bounded(4);
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let worker_flag = Arc::clone(&shutdown_flag);
+        let commands_handled = Arc::new(AtomicUsize::new(0));
+        let disconnects_seen = Arc::new(AtomicUsize::new(0));
+        let worker_cmds = Arc::clone(&commands_handled);
+        let worker_disc = Arc::clone(&disconnects_seen);
+
+        let handle = thread::spawn(move || {
+            let mut backend = TestWorkerBackend {
+                service: ClipboardService::new(repo, NoopBlobs),
+                policy: RetentionPolicy {
+                    retention_days: 30,
+                    max_items: 10,
+                },
+                hmac_key: [13u8; 32],
+                retention: RetentionScheduler::new(Duration::from_secs(60), 32),
+                events_tx: &events_tx,
+                shutdown_rx: &shutdown_rx,
+                shutdown_flag: &worker_flag,
+                flushed_tx: &flushed_tx,
+                commands_handled: worker_cmds,
+                disconnects_seen: worker_disc,
+            };
+            run_worker_loop(&mut backend, &cmd_rx, &clip_rx, &shutdown_rx);
+        });
+
+        // Disconnect the clipboard watcher channel.
+        drop(clip_tx);
+
+        // Expect exactly one disconnect warning notification (not a spin storm).
+        let first = events_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("disconnect notice");
+        assert!(matches!(first, UiEvent::Notification(_)));
+
+        // Wait briefly and verify disconnect callback fired ONLY ONCE (proving zero busy-spin).
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(disconnects_seen.load(Ordering::Acquire), 1);
+
+        // Subsequent commands and shutdown still execute cleanly.
+        cmd_tx.send(UiCommand::PopupHidden).expect("send cmd");
+        cmd_tx.send(UiCommand::Shutdown).expect("send shutdown");
+
+        let (done_tx, done_rx) = bounded(1);
+        thread::spawn(move || {
+            handle.join().expect("worker exit");
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker must exit cleanly after clip_rx disconnect");
+        assert_eq!(commands_handled.load(Ordering::Acquire), 2);
+        drop(shutdown_tx);
     }
 }
