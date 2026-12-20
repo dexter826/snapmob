@@ -19,6 +19,19 @@
     <Property Id="ARPCOMMENTS" Value="RayMOB Clipboard History" />
 
     <!--
+      RayMOB runs as a background tray app whose hidden popup intercepts WM_CLOSE to stay alive.
+      Stop only the current user's running raymob.exe before InstallValidate on uninstall, repair,
+      or MajorUpgrade so Windows Installer never encounters a locked binary or Files-In-Use prompt.
+    -->
+    <CustomAction
+      Id="StopRunningRayMob"
+      Directory="System64Folder"
+      ExeCommand="&quot;[System64Folder]taskkill.exe&quot; /F /FI &quot;USERNAME eq [LogonUser]&quot; /IM raymob.exe"
+      Execute="immediate"
+      Impersonate="yes"
+      Return="ignore" />
+
+    <!--
       Remove only RayMOB's runtime-created HKCU\...\Run\RayMOB startup value on true uninstall.
       Windows Installer's RemoveRegistry table runs on component install (which would wipe the
       user's startup setting during MajorUpgrade and skip uninstall), so a deferred per-user
@@ -34,8 +47,12 @@
 
     <InstallExecuteSequence>
       <Custom
+        Action="StopRunningRayMob"
+        Before="InstallValidate"
+        Condition="Installed OR WIX_UPGRADE_DETECTED" />
+      <Custom
         Action="RemoveStartupRunValue"
-        Before="RemoveFiles"
+        After="RemoveFiles"
         Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>
 

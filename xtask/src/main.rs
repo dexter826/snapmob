@@ -291,14 +291,24 @@ fn embed_and_verify_manifest(
     version: &str,
 ) -> Result<()> {
     let manifest_path = root.join(MANIFEST_RELATIVE_PATH);
-    if !manifest_path.is_file() {
-        bail!(
-            "application manifest not found at {}",
+    let source_manifest = fs::read_to_string(&manifest_path).with_context(|| {
+        format!(
+            "could not read application manifest at {}",
             manifest_path.display()
-        );
-    }
+        )
+    })?;
+    let synced_manifest = synchronize_manifest_version(&source_manifest, version)
+        .context("could not synchronize application manifest version")?;
 
-    let manifest_arg = manifest_path.display().to_string();
+    let staged_manifest_path = root.join("target/msi/stage/raymob.exe.manifest");
+    fs::write(&staged_manifest_path, synced_manifest).with_context(|| {
+        format!(
+            "could not write staged manifest to {}",
+            staged_manifest_path.display()
+        )
+    })?;
+
+    let manifest_arg = staged_manifest_path.display().to_string();
     let output_resource = format!("-outputresource:{};#1", staged_exe.display());
     run_command(
         mt_path,
@@ -328,29 +338,308 @@ fn embed_and_verify_manifest(
     Ok(())
 }
 
+struct XmlTagSpan {
+    end: usize,
+    attr_start: usize,
+    attr_end: usize,
+    self_closing: bool,
+}
+
+struct XmlAttr {
+    name: String,
+    value: String,
+    val_start: usize,
+    val_end: usize,
+}
+
 fn validate_embedded_manifest_xml(xml: &str, expected_version: &str) -> Result<()> {
-    if !xml.contains("MOB.RayMOB") {
-        bail!("embedded manifest is missing assemblyIdentity name \"MOB.RayMOB\"");
-    }
+    let clean = strip_xml_comments(xml)?;
+    validate_xml_structure(&clean)?;
 
     let expected_quad = to_quad_version(expected_version);
-    let expected_version_attr = format!("version=\"{expected_quad}\"");
-    if !xml.contains(&expected_version_attr) {
+    let identities = collect_assembly_identities(&clean)?;
+
+    let has_app_identity = identities.iter().any(|attrs| {
+        attr_value(attrs, "name") == Some("MOB.RayMOB")
+            && attr_value(attrs, "version") == Some(expected_quad.as_str())
+    });
+    if !has_app_identity {
         bail!(
-            "embedded manifest assemblyIdentity version does not match {expected_quad} \
-             (expected `{expected_version_attr}`)"
+            "embedded manifest is missing <assemblyIdentity> with name=\"MOB.RayMOB\" \
+             and version=\"{expected_quad}\""
         );
     }
 
-    if !xml.contains("Microsoft.Windows.Common-Controls") || !xml.contains("6.0.0.0") {
-        bail!("embedded manifest is missing Microsoft.Windows.Common-Controls 6.0.0.0 dependency");
+    let has_common_controls = identities.iter().any(|attrs| {
+        attr_value(attrs, "name") == Some("Microsoft.Windows.Common-Controls")
+            && attr_value(attrs, "version") == Some("6.0.0.0")
+    });
+    if !has_common_controls {
+        bail!(
+            "embedded manifest is missing <assemblyIdentity> with \
+             name=\"Microsoft.Windows.Common-Controls\" and version=\"6.0.0.0\""
+        );
     }
 
-    if !xml.contains("PerMonitorV2") {
-        bail!("embedded manifest is missing PerMonitorV2 dpiAwareness");
+    let dpi_values = extract_element_text_values(&clean, "dpiAwareness")?;
+    if !dpi_values.iter().any(|value| value == "PerMonitorV2") {
+        bail!("embedded manifest is missing <dpiAwareness>PerMonitorV2</dpiAwareness>");
     }
 
     Ok(())
+}
+
+fn synchronize_manifest_version(manifest_xml: &str, version: &str) -> Result<String> {
+    let expected_quad = to_quad_version(version);
+    let tags = find_opening_tags(manifest_xml, "assemblyIdentity")?;
+    let mut replacement_span: Option<(usize, usize)> = None;
+
+    for tag in tags {
+        let attrs = parse_xml_attributes(&manifest_xml[tag.attr_start..tag.attr_end])?;
+        if attr_value(&attrs, "name") == Some("MOB.RayMOB") {
+            let ver_attr = attrs
+                .iter()
+                .find(|attr| attr.name == "version")
+                .context("MOB.RayMOB <assemblyIdentity> is missing version attribute")?;
+            replacement_span = Some((
+                tag.attr_start + ver_attr.val_start,
+                tag.attr_start + ver_attr.val_end,
+            ));
+            break;
+        }
+    }
+
+    let (start, end) = replacement_span
+        .context("manifest is missing <assemblyIdentity> with name=\"MOB.RayMOB\"")?;
+    let mut updated = String::with_capacity(manifest_xml.len() + expected_quad.len());
+    updated.push_str(&manifest_xml[..start]);
+    updated.push_str(&expected_quad);
+    updated.push_str(&manifest_xml[end..]);
+
+    validate_embedded_manifest_xml(&updated, version)?;
+    Ok(updated)
+}
+
+fn strip_xml_comments(xml: &str) -> Result<String> {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(start) = rest.find("<!--") {
+        let before = &rest[..start];
+        if before.contains("-->") {
+            bail!("malformed XML: unexpected comment terminator `-->`");
+        }
+        out.push_str(before);
+        let after_open = &rest[start + 4..];
+        let Some(end) = after_open.find("-->") else {
+            bail!("malformed XML: unclosed comment `<!--`");
+        };
+        rest = &after_open[end + 3..];
+    }
+    if rest.contains("-->") {
+        bail!("malformed XML: unexpected comment terminator `-->`");
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn validate_xml_structure(clean_xml: &str) -> Result<()> {
+    let mut in_tag = false;
+    let mut quote: Option<u8> = None;
+
+    for byte in clean_xml.bytes() {
+        match (in_tag, quote, byte) {
+            (false, _, b'<') => in_tag = true,
+            (false, _, b'>') => bail!("malformed XML: unexpected `>` outside tag"),
+            (true, None, b'"' | b'\'') => quote = Some(byte),
+            (true, Some(q), b) if b == q => quote = None,
+            (true, None, b'<') => bail!("malformed XML: unclosed tag before `<`"),
+            (true, None, b'>') => in_tag = false,
+            _ => {}
+        }
+    }
+
+    if in_tag || quote.is_some() {
+        bail!("malformed XML: truncated tag or unterminated attribute quote");
+    }
+
+    let assembly_opens = find_opening_tags(clean_xml, "assembly")?;
+    if assembly_opens.is_empty() || !clean_xml.contains("</assembly>") {
+        bail!("malformed XML: missing balanced <assembly>...</assembly> root element");
+    }
+
+    Ok(())
+}
+
+fn find_opening_tags(xml: &str, tag_name: &str) -> Result<Vec<XmlTagSpan>> {
+    let bytes = xml.as_bytes();
+    let mut spans = Vec::new();
+    let mut pos = 0;
+
+    while pos < bytes.len() {
+        if bytes[pos] != b'<' {
+            pos += 1;
+            continue;
+        }
+        // ASCII `<` (0x3C) is always a UTF-8 character boundary.
+        if xml[pos..].starts_with("<!--") {
+            let Some(end_rel) = xml[pos + 4..].find("-->") else {
+                bail!("malformed XML: unclosed comment `<!--`");
+            };
+            pos = pos + 4 + end_rel + 3;
+            continue;
+        }
+
+        let tag_end = find_tag_close(bytes, pos + 1)?;
+        let inner = &xml[pos + 1..tag_end];
+        let trimmed = inner.trim_start();
+
+        if !trimmed.starts_with('/') && !trimmed.starts_with('?') && !trimmed.starts_with('!') {
+            let name_len = trimmed
+                .find(|c: char| c.is_ascii_whitespace() || c == '/')
+                .unwrap_or(trimmed.len());
+            if &trimmed[..name_len] == tag_name {
+                let lead_ws = inner.len() - trimmed.len();
+                let attr_start = pos + 1 + lead_ws + name_len;
+                let trimmed_end = inner.trim_end();
+                let self_closing = trimmed_end.ends_with('/');
+                let attr_end = if self_closing {
+                    pos + 1 + trimmed_end.len() - 1
+                } else {
+                    tag_end
+                };
+                spans.push(XmlTagSpan {
+                    end: tag_end + 1,
+                    attr_start,
+                    attr_end,
+                    self_closing,
+                });
+            }
+        }
+
+        pos = tag_end + 1;
+    }
+
+    Ok(spans)
+}
+
+fn find_tag_close(bytes: &[u8], mut pos: usize) -> Result<usize> {
+    let mut quote: Option<u8> = None;
+    while pos < bytes.len() {
+        match (quote, bytes[pos]) {
+            (None, b'"' | b'\'') => quote = Some(bytes[pos]),
+            (Some(q), b) if b == q => quote = None,
+            (None, b'<') => bail!("malformed XML: unexpected `<` inside tag"),
+            (None, b'>') => return Ok(pos),
+            _ => {}
+        }
+        pos += 1;
+    }
+    bail!("malformed XML: unclosed tag `<`")
+}
+
+fn parse_xml_attributes(raw: &str) -> Result<Vec<XmlAttr>> {
+    let bytes = raw.as_bytes();
+    let mut attrs = Vec::new();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+
+        let name_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let name = &raw[name_start..i];
+        if name.is_empty() {
+            bail!("malformed XML attribute in `{raw}`");
+        }
+
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            bail!("malformed XML: missing `=` after attribute `{name}`");
+        }
+        i += 1;
+
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || (bytes[i] != b'"' && bytes[i] != b'\'') {
+            bail!("malformed XML: missing opening quote for attribute `{name}`");
+        }
+        let quote = bytes[i];
+        i += 1;
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != quote {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            bail!("malformed XML: unterminated quote for attribute `{name}`");
+        }
+        let val_end = i;
+        i += 1;
+
+        attrs.push(XmlAttr {
+            name: name.to_owned(),
+            value: raw[val_start..val_end].to_owned(),
+            val_start,
+            val_end,
+        });
+    }
+
+    Ok(attrs)
+}
+
+fn attr_value<'a>(attrs: &'a [XmlAttr], name: &str) -> Option<&'a str> {
+    attrs
+        .iter()
+        .find(|attr| attr.name == name)
+        .map(|attr| attr.value.as_str())
+}
+
+fn collect_assembly_identities(clean_xml: &str) -> Result<Vec<Vec<XmlAttr>>> {
+    let tags = find_opening_tags(clean_xml, "assemblyIdentity")?;
+    let mut results = Vec::with_capacity(tags.len());
+    for tag in tags {
+        if !tag.self_closing {
+            let after = clean_xml[tag.end..].trim_start();
+            if !after.starts_with("</assemblyIdentity>") {
+                bail!("malformed XML: non-self-closing <assemblyIdentity> missing closing tag");
+            }
+        }
+        results.push(parse_xml_attributes(
+            &clean_xml[tag.attr_start..tag.attr_end],
+        )?);
+    }
+    Ok(results)
+}
+
+fn extract_element_text_values(clean_xml: &str, tag_name: &str) -> Result<Vec<String>> {
+    let closing_tag = format!("</{tag_name}>");
+    let tags = find_opening_tags(clean_xml, tag_name)?;
+    let mut values = Vec::with_capacity(tags.len());
+
+    for tag in tags {
+        if tag.self_closing {
+            continue;
+        }
+        let rest = &clean_xml[tag.end..];
+        let Some(next_lt) = rest.find('<') else {
+            bail!("malformed XML: unclosed <{tag_name}> element");
+        };
+        if !rest[next_lt..].starts_with(&closing_tag) {
+            bail!("malformed XML: expected {closing_tag} closing <{tag_name}>");
+        }
+        values.push(rest[..next_lt].trim().to_owned());
+    }
+
+    Ok(values)
 }
 
 fn to_quad_version(version: &str) -> String {
@@ -459,23 +748,47 @@ fn parse_ico_resolutions(bytes: &[u8]) -> Result<Vec<(u16, u16)>> {
 mod tests {
     use super::*;
 
+    const SAMPLE_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+    <assemblyIdentity type="win32" name="MOB.RayMOB" version="0.1.0.0" processorArchitecture="amd64" />
+    <dependency>
+        <dependentAssembly>
+            <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls"
+                version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" />
+        </dependentAssembly>
+    </dependency>
+    <application xmlns="urn:schemas-microsoft-com:asm.v3">
+        <windowsSettings>
+            <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true</dpiAware>
+            <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+        </windowsSettings>
+    </application>
+</assembly>"#;
+
     #[test]
     fn test_read_workspace_version_from_cargo_toml() {
+        let synthetic = "[workspace.package]\nversion = \"1.2.3\"\n";
+        assert_eq!(
+            read_workspace_version(synthetic).expect("parse synthetic version"),
+            "1.2.3"
+        );
+        assert!(read_workspace_version("[workspace.package]\nversion = \"\"\n").is_err());
+
         let root = workspace_root().expect("workspace root");
         let cargo_toml =
             fs::read_to_string(root.join("Cargo.toml")).expect("read workspace Cargo.toml");
         let version = read_workspace_version(&cargo_toml).expect("parse workspace version");
-        assert_eq!(version, "0.1.0");
+        assert_eq!(version, env!("CARGO_PKG_VERSION"));
     }
 
     #[test]
     fn test_build_wix_args_includes_required_defines_and_output() {
         let args = build_wix_args(
             Path::new("packaging/wix/raymob.wxs"),
-            "0.1.0",
+            "0.2.0",
             Path::new("target/msi/stage/raymob.exe"),
             Path::new("assets/icons/raymob.ico"),
-            Path::new("target/msi/RayMOB-0.1.0-x64.msi"),
+            Path::new("target/msi/RayMOB-0.2.0-x64.msi"),
         );
         assert_eq!(
             args,
@@ -485,45 +798,146 @@ mod tests {
                 "-arch",
                 "x64",
                 "-d",
-                "Version=0.1.0",
+                "Version=0.2.0",
                 "-d",
                 "BinaryPath=target/msi/stage/raymob.exe",
                 "-d",
                 "IconPath=assets/icons/raymob.ico",
                 "-o",
-                "target/msi/RayMOB-0.1.0-x64.msi",
+                "target/msi/RayMOB-0.2.0-x64.msi",
             ]
         );
     }
 
     #[test]
-    fn test_validate_embedded_manifest_xml() {
-        let root = workspace_root().expect("workspace root");
-        let valid = fs::read_to_string(root.join(MANIFEST_RELATIVE_PATH)).expect("read manifest");
-        validate_embedded_manifest_xml(&valid, "0.1.0").expect("valid manifest passes");
+    fn test_synchronize_manifest_version_updates_only_app_identity() {
+        let synced =
+            synchronize_manifest_version(SAMPLE_MANIFEST, "0.2.0").expect("sync manifest version");
+        validate_embedded_manifest_xml(&synced, "0.2.0")
+            .expect("synced manifest validates for 0.2.0");
+        assert!(
+            validate_embedded_manifest_xml(&synced, "0.1.0").is_err(),
+            "old version should no longer match after sync"
+        );
+    }
 
-        let missing_identity = valid.replace("MOB.RayMOB", "Other.App");
+    #[test]
+    fn test_validate_embedded_manifest_xml() {
+        validate_embedded_manifest_xml(SAMPLE_MANIFEST, "0.1.0").expect("valid manifest passes");
+
+        // mt.exe expands self-closing assemblyIdentity tags to explicit closing tags.
+        let mt_expanded = SAMPLE_MANIFEST
+            .replace(
+                "processorArchitecture=\"amd64\" />",
+                "processorArchitecture=\"amd64\"></assemblyIdentity>",
+            )
+            .replace(
+                "publicKeyToken=\"6595b64144ccf1df\" />",
+                "publicKeyToken=\"6595b64144ccf1df\"></assemblyIdentity>",
+            );
+        // mt.exe prefixes extracted manifests with a UTF-8 BOM (\u{feff}) and expands tags.
+        let mt_expanded_with_bom = format!("\u{feff}<!-- tiếng Việt -->\n{mt_expanded}");
+        validate_embedded_manifest_xml(&mt_expanded_with_bom, "0.1.0")
+            .expect("UTF-8 BOM and multibyte comments must validate cleanly");
+        synchronize_manifest_version(&mt_expanded_with_bom, "0.3.0")
+            .expect("UTF-8 BOM and multibyte comments must synchronize cleanly");
+
+        let root = workspace_root().expect("workspace root");
+        let repo_manifest =
+            fs::read_to_string(root.join(MANIFEST_RELATIVE_PATH)).expect("read repo manifest");
+        let synced_repo = synchronize_manifest_version(&repo_manifest, env!("CARGO_PKG_VERSION"))
+            .expect("sync repo manifest");
+        validate_embedded_manifest_xml(&synced_repo, env!("CARGO_PKG_VERSION"))
+            .expect("repo manifest synced to workspace version passes");
+
+        let missing_identity = SAMPLE_MANIFEST.replace("MOB.RayMOB", "Other.App");
         assert!(
             validate_embedded_manifest_xml(&missing_identity, "0.1.0").is_err(),
             "missing MOB.RayMOB must fail"
         );
 
-        let wrong_version = valid.replace("0.1.0.0", "0.2.0.0");
+        let wrong_version = SAMPLE_MANIFEST.replace("0.1.0.0", "0.2.0.0");
         assert!(
             validate_embedded_manifest_xml(&wrong_version, "0.1.0").is_err(),
             "mismatched assemblyIdentity version must fail"
         );
 
-        let wrong_common_controls = valid.replace("6.0.0.0", "5.0.0.0");
+        let wrong_common_controls = SAMPLE_MANIFEST.replace("6.0.0.0", "5.0.0.0");
         assert!(
             validate_embedded_manifest_xml(&wrong_common_controls, "0.1.0").is_err(),
             "wrong Common-Controls version must fail"
         );
 
-        let missing_dpi = valid.replace("PerMonitorV2", "System");
+        let missing_dpi = SAMPLE_MANIFEST.replace("PerMonitorV2", "System");
         assert!(
             validate_embedded_manifest_xml(&missing_dpi, "0.1.0").is_err(),
             "missing PerMonitorV2 must fail"
+        );
+    }
+
+    #[test]
+    fn test_validate_embedded_manifest_rejects_swapped_commented_wrong_tag_and_malformed_xml() {
+        // 1. Swapped versions across MOB.RayMOB and Microsoft.Windows.Common-Controls.
+        let swapped = SAMPLE_MANIFEST
+            .replace("version=\"0.1.0.0\"", "version=\"TEMP_VER\"")
+            .replace("version=\"6.0.0.0\"", "version=\"0.1.0.0\"")
+            .replace("version=\"TEMP_VER\"", "version=\"6.0.0.0\"");
+        assert!(
+            validate_embedded_manifest_xml(&swapped, "0.1.0").is_err(),
+            "swapped versions between assemblyIdentity elements must fail"
+        );
+
+        // 2. Commented-out identity or dpiAwareness must be ignored and fail validation.
+        let commented_identity = SAMPLE_MANIFEST.replace(
+            "<assemblyIdentity type=\"win32\" name=\"MOB.RayMOB\" version=\"0.1.0.0\" processorArchitecture=\"amd64\" />",
+            "<!-- <assemblyIdentity type=\"win32\" name=\"MOB.RayMOB\" version=\"0.1.0.0\" processorArchitecture=\"amd64\" /> -->",
+        );
+        assert!(
+            validate_embedded_manifest_xml(&commented_identity, "0.1.0").is_err(),
+            "commented-out MOB.RayMOB identity must fail"
+        );
+
+        let commented_dpi = SAMPLE_MANIFEST.replace(
+            "<dpiAwareness xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">PerMonitorV2</dpiAwareness>",
+            "<!-- <dpiAwareness xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">PerMonitorV2</dpiAwareness> -->",
+        );
+        assert!(
+            validate_embedded_manifest_xml(&commented_dpi, "0.1.0").is_err(),
+            "commented-out dpiAwareness must fail"
+        );
+
+        // 3. PerMonitorV2 inside wrong tag (<dpiAware> instead of <dpiAwareness>).
+        let wrong_dpi_tag = SAMPLE_MANIFEST
+            .replace(
+                "<dpiAware xmlns=\"http://schemas.microsoft.com/SMI/2005/WindowsSettings\">true</dpiAware>",
+                "<dpiAware xmlns=\"http://schemas.microsoft.com/SMI/2005/WindowsSettings\">PerMonitorV2</dpiAware>",
+            )
+            .replace(
+                "<dpiAwareness xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">PerMonitorV2</dpiAwareness>",
+                "",
+            );
+        assert!(
+            validate_embedded_manifest_xml(&wrong_dpi_tag, "0.1.0").is_err(),
+            "PerMonitorV2 inside <dpiAware> rather than <dpiAwareness> must fail"
+        );
+
+        // 4. Truncated / malformed XML.
+        let truncated = SAMPLE_MANIFEST.replace("</assembly>", "");
+        assert!(
+            validate_embedded_manifest_xml(&truncated, "0.1.0").is_err(),
+            "truncated XML missing </assembly> must fail"
+        );
+
+        let unclosed_comment = format!("{SAMPLE_MANIFEST}\n<!-- unclosed");
+        assert!(
+            validate_embedded_manifest_xml(&unclosed_comment, "0.1.0").is_err(),
+            "unclosed XML comment must fail"
+        );
+
+        let unclosed_dpi = SAMPLE_MANIFEST.replace("</dpiAwareness>", "");
+        assert!(
+            validate_embedded_manifest_xml(&unclosed_dpi, "0.1.0").is_err(),
+            "unclosed <dpiAwareness> tag must fail"
         );
     }
 

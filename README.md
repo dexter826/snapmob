@@ -116,7 +116,7 @@ The MSI installs into `%LocalAppData%\Programs\RayMOB` without UAC elevation, cr
 | `%LOCALAPPDATA%\RayMOB\history.db` | Encrypted SQLite clipboard history database (`WAL` mode) |
 | `%LOCALAPPDATA%\RayMOB\blobs\` | Encrypted binary image payloads |
 | `%LOCALAPPDATA%\RayMOB\icons\` | Cached source-application icons |
-| `%LOCALAPPDATA%\RayMOB\key.dpapi` | Windows DPAPI-sealed master encryption key |
+| `%LOCALAPPDATA%\RayMOB\master.key` | Windows DPAPI-sealed master encryption key |
 
 ## Security & Offline Posture
 
