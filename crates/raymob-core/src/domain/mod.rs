@@ -11,8 +11,9 @@ pub use item::{
     SourceAppInfo, TypeFilter,
 };
 pub use link_preview::{
-    LinkPreviewData, LinkPreviewScope, ParsedLinkMeta, classify_link_preview_scope,
-    extract_host_lowercase, is_public_ip, parse_link_metadata, resolve_https_url,
+    HttpsUrlParts, LinkPreviewData, LinkPreviewScope, ParsedLinkMeta, classify_link_preview_scope,
+    extract_host_lowercase, is_public_ip, parse_https_url_parts, parse_link_metadata,
+    resolve_https_url,
 };
 pub use types::{
     BlobId, ClipId, ColorValue, ContentHash, EmailAddress, ExeName, HotkeyChord, HotkeyKey,

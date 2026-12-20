@@ -371,8 +371,8 @@ impl WorkerBackend for WorkerState<'_> {
             UiCommand::RequestImageThumbnails(blob_ids) => {
                 self.handle_request_image_thumbnails(blob_ids);
             }
-            UiCommand::RequestLinkFavicons(pairs) => {
-                self.handle_request_link_favicons(pairs);
+            UiCommand::RequestLinkFavicons(hosts) => {
+                self.handle_request_link_favicons(hosts);
             }
             UiCommand::UpdateConfig(next_config) => {
                 self.handle_update_config(next_config);

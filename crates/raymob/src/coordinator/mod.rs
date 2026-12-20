@@ -28,7 +28,8 @@ pub use protocol::{
 
 const EVENT_CHANNEL_CAPACITY: usize = 128;
 
-/// Owns the single background storage & clipboard worker thread (`"raymob-worker"`).
+/// Owns the background storage & clipboard worker (`"raymob-worker"`), which also manages the
+/// dedicated HTTPS link-preview worker (`"raymob-link-preview"`).
 pub struct AppCoordinator {
     cmd_tx: Sender<UiCommand>,
     events_rx: Receiver<UiEvent>,
@@ -39,7 +40,8 @@ pub struct AppCoordinator {
 }
 
 impl AppCoordinator {
-    /// Spawns the single `"raymob-worker"` thread and returns the coordinator handle.
+    /// Spawns `"raymob-worker"` (and its `"raymob-link-preview"` child worker) and returns the
+    /// coordinator handle.
     ///
     /// # Errors
     /// Returns an error if the worker thread cannot be spawned.

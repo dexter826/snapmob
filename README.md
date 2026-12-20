@@ -22,10 +22,13 @@ RayMOB uses a four-crate Hexagonal (Ports and Adapters) architecture plus an `xt
 
 ```mermaid
 flowchart LR
-    UI["raymob (GPUI Views & Tray)"] --> Coord["AppCoordinator (Single Worker)"]
+    UI["raymob (GPUI Views & Tray)"] --> Coord["AppCoordinator (raymob-worker)"]
+    Coord --> LinkWorker["LinkPreviewWorker (raymob-link-preview)"]
     Coord --> Core["raymob-core (Domain, Search, Retention, Config)"]
-    Coord --> Storage["raymob-storage (Encrypted SQLite & Blobs)"]
-    Coord --> Platform["raymob-platform (Win32 FFI Adapters)"]
+    Coord --> Storage["raymob-storage (Encrypted SQLite, Blobs & Caches)"]
+    Coord --> Platform["raymob-platform (Win32 FFI & WinHTTP Adapters)"]
+    LinkWorker --> Storage
+    LinkWorker --> Platform
     UI --> Platform
     Storage --> Core
     Platform --> Core
@@ -36,9 +39,9 @@ flowchart LR
 | Crate | Path | Safety | Role |
 | :--- | :--- | :---: | :--- |
 | `raymob-core` | [`crates/raymob-core`](./crates/raymob-core) | `#![forbid(unsafe_code)]` | Validated domain types, six-type classifier, HMAC deduplication, Hexagonal ports, fuzzy search, retention policy, and TOML config store |
-| `raymob-storage` | [`crates/raymob-storage`](./crates/raymob-storage) | `#![forbid(unsafe_code)]` | Bundled SQLite `WAL` repository, ChaCha20-Poly1305 AEAD crypto, crash-safe recovery, encrypted image blobs, and icon cache |
-| `raymob-platform` | [`crates/raymob-platform`](./crates/raymob-platform) | Isolated Win32 FFI | RAII Win32 handles, clipboard watcher/writer, dual-layer hotkey manager, `SendInput` paste engine, DPAPI secret store, DWM backdrop, and startup registry |
-| `raymob` | [`crates/raymob`](./crates/raymob) | `#![forbid(unsafe_code)]` | Desktop binary (`raymob.exe`), GPUI two-pane popup, inline overlays, Settings view, System Tray controller, and single-worker coordinator |
+| `raymob-storage` | [`crates/raymob-storage`](./crates/raymob-storage) | `#![forbid(unsafe_code)]` | Bundled SQLite `WAL` repository, ChaCha20-Poly1305 AEAD crypto, crash-safe recovery, encrypted image blobs and thumbnails, source-icon cache, and `DiskLinkPreviewCache` |
+| `raymob-platform` | [`crates/raymob-platform`](./crates/raymob-platform) | Isolated Win32 FFI | RAII Win32 handles, clipboard watcher/writer, dual-layer hotkey manager, `SendInput` paste engine, DPAPI secret store, DWM backdrop, startup registry, and WinHTTP link-preview fetcher |
+| `raymob` | [`crates/raymob`](./crates/raymob) | `#![forbid(unsafe_code)]` | Desktop binary (`raymob.exe`), GPUI two-pane popup, inline overlays, Settings view, System Tray controller, and dual background workers (`AppCoordinator` + `LinkPreviewWorker`) |
 | `xtask` | [`xtask`](./xtask) | `#![forbid(unsafe_code)]` | Workspace quality gate (`check`) and MSI packaging pipeline (`msi`) |
 
 <details>
@@ -49,7 +52,7 @@ flowchart LR
 ├── crates/               # Four application/library workspace crates
 ├── xtask/                # Quality gate and WiX v5 MSI build pipeline
 ├── assets/
-│   ├── icons/            # Multi-resolution raymob.ico (16–256px), tray PNGs, SVG type icons
+│   ├── icons/            # Multi-resolution raymob.ico (16–256px), raymob.svg, tray PNGs, types/*.svg, ui/*.svg
 │   └── manifest/         # Windows application manifest (MOB.RayMOB, PerMonitorV2, ComCtl v6)
 ├── packaging/wix/        # WiX v5 installer definition (raymob.wxs) and License.rtf
 └── docs/                 # Design specification and implementation plan
@@ -126,7 +129,7 @@ RayMOB stores user settings in `%APPDATA%\RayMOB\config.toml` (`schema_version =
 | :--- | :--- |
 | `%APPDATA%\RayMOB\config.toml` | Application configuration |
 | `%LOCALAPPDATA%\RayMOB\history.db` | Encrypted SQLite clipboard database (`WAL` mode) |
-| `%LOCALAPPDATA%\RayMOB\blobs\` | Encrypted binary image payloads |
+| `%LOCALAPPDATA%\RayMOB\blobs\` | Encrypted binary image payloads and `.thumb.enc` thumbnails |
 | `%LOCALAPPDATA%\RayMOB\icons\` | Cached 32×32 source-application icons |
 | `%LOCALAPPDATA%\RayMOB\link_previews\` | Cached website favicons and Open Graph link previews |
 | `%LOCALAPPDATA%\RayMOB\master.key` | Windows DPAPI-sealed master encryption key |

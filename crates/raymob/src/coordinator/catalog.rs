@@ -6,7 +6,7 @@ use std::{
 use chrono::{Local, NaiveDate};
 use raymob_core::{
     domain::{
-        BlobId, ClipId, ClipItem, ClipPayload, ContentType, HttpUrl, LinkPreviewScope, TypeFilter,
+        BlobId, ClipId, ClipItem, ClipPayload, ContentType, LinkPreviewScope, TypeFilter,
         classify_link_preview_scope, extract_host_lowercase,
     },
     services::SearchIndex,
@@ -74,7 +74,7 @@ pub(super) struct IndexedCatalog {
     indexed_ids: HashSet<ClipId>,
     color_swatches: HashMap<ClipId, [u8; 4]>,
     image_blobs: HashMap<ClipId, BlobId>,
-    link_meta: HashMap<ClipId, (Option<String>, Option<HttpUrl>)>,
+    link_meta: HashMap<ClipId, (Option<String>, bool)>,
 }
 
 impl IndexedCatalog {
@@ -94,9 +94,9 @@ impl IndexedCatalog {
             }
             ClipPayload::Link { url } => {
                 let host = extract_host_lowercase(url);
-                let preview_url = (classify_link_preview_scope(url) != LinkPreviewScope::Blocked)
-                    .then(|| url.clone());
-                self.link_meta.insert(item.id, (host, preview_url));
+                let can_fetch_favicon =
+                    host.is_some() && classify_link_preview_scope(url) != LinkPreviewScope::Blocked;
+                self.link_meta.insert(item.id, (host, can_fetch_favicon));
                 self.color_swatches.remove(&item.id);
                 self.image_blobs.remove(&item.id);
             }
@@ -146,10 +146,9 @@ impl IndexedCatalog {
                 }
                 ClipPayload::Link { url } => {
                     let host = extract_host_lowercase(url);
-                    let preview_url = (classify_link_preview_scope(url)
-                        != LinkPreviewScope::Blocked)
-                        .then(|| url.clone());
-                    next_link_meta.insert(item.id, (host, preview_url));
+                    let can_fetch_favicon = host.is_some()
+                        && classify_link_preview_scope(url) != LinkPreviewScope::Blocked;
+                    next_link_meta.insert(item.id, (host, can_fetch_favicon));
                 }
                 _ => {}
             }
@@ -192,10 +191,12 @@ impl IndexedCatalog {
                     } else {
                         row.snippet.clone()
                     };
-                    let (link_host, link_url) = self
+                    let (link_host, can_fetch_favicon) = self
                         .link_meta
                         .get(&id)
-                        .map_or((None, None), |(host, url)| (host.clone(), url.clone()));
+                        .map_or((None, false), |(host, can_fetch)| {
+                            (host.clone(), *can_fetch)
+                        });
                     rows.push(ListRow::Entry(ClipListEntry {
                         id,
                         content_type: row.content_type,
@@ -204,7 +205,7 @@ impl IndexedCatalog {
                         color_rgba: self.color_swatches.get(&id).copied(),
                         image_blob_id: self.image_blobs.get(&id).cloned(),
                         link_host,
-                        link_url,
+                        can_fetch_favicon,
                     }));
                 }
             }

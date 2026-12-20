@@ -151,6 +151,8 @@ mod tests {
             total_items,
             is_paused: false,
             appearance: Config::default().appearance,
+            is_unfiltered: true,
+            link_media_epoch: 0,
         })
     }
 

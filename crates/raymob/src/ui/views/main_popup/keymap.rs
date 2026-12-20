@@ -50,6 +50,7 @@ impl MainPopupView {
         if self.list_state.select_row(row_index) {
             let id = self.list_state.selected_id();
             self.request_selected_detail(id, false, Some(window), cx);
+            self.request_missing_list_media();
             cx.notify();
         }
     }
@@ -72,6 +73,7 @@ impl MainPopupView {
             };
             self.list_scroll.scroll_to_item(target, strategy);
         }
+        self.request_missing_list_media();
         let id = self.list_state.selected_id();
         self.request_selected_detail(id, false, Some(window), cx);
         cx.notify();

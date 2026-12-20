@@ -6,10 +6,12 @@ use raymob_core::domain::{
 };
 
 use super::{
-    ActiveOverlay, DeleteTriggerOutcome, EscapeOutcome, events::should_refresh_metadata_only,
-    footer_shows_actions, notification_dismiss_duration, resolve_delete_shortcut,
-    resolve_escape_action, resolve_overlay_dismiss, should_clear_notification_on_hide,
-    should_render_settings_body,
+    ActiveOverlay, DeleteTriggerOutcome, EscapeOutcome,
+    events::should_refresh_metadata_only,
+    footer_shows_actions,
+    media::{BoundedImageCache, BoundedKeySet, compute_media_request_window},
+    notification_dismiss_duration, resolve_delete_shortcut, resolve_escape_action,
+    resolve_overlay_dismiss, should_clear_notification_on_hide, should_render_settings_body,
 };
 use crate::{
     coordinator::NotificationKind,
@@ -192,4 +194,57 @@ fn test_notification_dismiss_duration_and_hide_policy() {
     );
     assert!(!should_clear_notification_on_hide(false));
     assert!(should_clear_notification_on_hide(true));
+}
+
+#[test]
+fn test_bounded_image_cache_evicts_single_oldest_and_supports_retain() {
+    let mut cache = BoundedImageCache::new(3);
+    assert_eq!(cache.insert("a", 1), (None, None));
+    assert_eq!(cache.insert("b", 2), (None, None));
+    assert_eq!(cache.insert("c", 3), (None, None));
+    // Updating "a" refreshes its recency without evicting anything.
+    assert_eq!(cache.insert("a", 10), (Some(1), None));
+    assert_eq!(cache.len(), 3);
+    // Overflow evicts ONLY the single oldest ("b"), keeping "c" and "a" intact.
+    assert_eq!(cache.insert("d", 4), (None, Some(("b", 2))));
+    assert_eq!(cache.len(), 3);
+    assert_eq!(cache.get(&"a"), Some(&10));
+    assert_eq!(cache.get(&"c"), Some(&3));
+    assert_eq!(cache.get(&"d"), Some(&4));
+    assert!(!cache.contains_key(&"b"));
+
+    let removed = cache.retain_and_collect_removed(|k| *k == "a");
+    assert_eq!(removed.len(), 2);
+    assert_eq!(cache.len(), 1);
+    assert_eq!(cache.get(&"a"), Some(&10));
+}
+
+#[test]
+fn test_bounded_key_set_caps_and_retains() {
+    let mut set = BoundedKeySet::new(3);
+    assert!(set.insert("k1"));
+    assert!(set.insert("k2"));
+    assert!(set.insert("k3"));
+    assert!(!set.insert("k1"));
+    // 4th distinct insert evicts "k1".
+    assert!(set.insert("k4"));
+    assert_eq!(set.len(), 3);
+    assert!(set.insert("k1"));
+    set.remove(&"k1");
+    assert_eq!(set.len(), 2);
+    set.retain(|k| *k == "k4");
+    assert_eq!(set.len(), 1);
+}
+
+#[test]
+fn test_compute_media_request_window_tracks_scroll_and_deferred_target() {
+    assert_eq!(compute_media_request_window(0, 0, 16, None), 0..0);
+    assert_eq!(compute_media_request_window(10, 0, 16, None), 0..10);
+    // Scrolled to row 50 with 16 visible rows -> overscan 8 above, 16 below.
+    assert_eq!(compute_media_request_window(200, 50, 16, None), 42..82);
+    // Deferred scroll target overrides stale scroll_top_row (e.g., Ctrl+End).
+    assert_eq!(
+        compute_media_request_window(200, 0, 16, Some(195)),
+        187..200
+    );
 }

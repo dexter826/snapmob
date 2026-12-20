@@ -1,11 +1,10 @@
-use std::{
-    borrow::Cow,
-    sync::{Arc, OnceLock},
-};
+use std::{borrow::Cow, sync::Arc};
 
 use gpui::{AssetSource, Hsla, IntoElement, RenderImage, Result, SharedString, Styled, px, svg};
-use image::{Frame, ImageFormat};
-use raymob_core::domain::{ContentType, TypeFilter};
+use image::ImageFormat;
+use raymob_core::domain::{ContentType, RgbaImage, TypeFilter};
+
+use super::rgba_to_render_image;
 
 const BRAND_ICON_PNG: &[u8] = include_bytes!("../../../../assets/icons/tray_normal.png");
 
@@ -156,28 +155,22 @@ pub fn render_icon(icon: UiIcon, size_px: f32, color: Hsla) -> impl IntoElement 
         .text_color(color)
 }
 
-/// Returns the statically decoded Capture Frame brand icon for the footer bar.
+/// Decodes the embedded Capture Frame brand icon PNG into a GPUI `RenderImage`.
 #[must_use]
-pub fn brand_icon_render_image() -> Option<Arc<RenderImage>> {
-    static BRAND_ICON: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
-    BRAND_ICON.get_or_init(decode_brand_icon).clone()
-}
-
-fn decode_brand_icon() -> Option<Arc<RenderImage>> {
-    let mut bgra = image::load_from_memory_with_format(BRAND_ICON_PNG, ImageFormat::Png)
+pub fn load_brand_icon_render_image() -> Option<Arc<RenderImage>> {
+    let rgba = image::load_from_memory_with_format(BRAND_ICON_PNG, ImageFormat::Png)
         .ok()?
         .into_rgba8();
-    for pixel in bgra.pixels_mut() {
-        pixel.0.swap(0, 2);
-    }
-    Some(Arc::new(RenderImage::new(vec![Frame::new(bgra)])))
+    let (width, height) = rgba.dimensions();
+    let domain_rgba = RgbaImage::new(width, height, rgba.into_raw()).ok()?;
+    rgba_to_render_image(&domain_rgba)
 }
 
 #[cfg(test)]
 mod tests {
     use gpui::AssetSource as _;
 
-    use super::{EmbeddedAssets, UiIcon, brand_icon_render_image};
+    use super::{EmbeddedAssets, UiIcon, load_brand_icon_render_image};
 
     #[test]
     fn test_all_ui_icons_load_valid_svg_bytes() {
@@ -220,7 +213,7 @@ mod tests {
 
     #[test]
     fn test_brand_icon_render_image_decodes() {
-        let image = brand_icon_render_image().expect("embedded Capture Frame PNG decodes");
+        let image = load_brand_icon_render_image().expect("embedded Capture Frame PNG decodes");
         let size = image.size(0);
         assert_eq!(size.width.0, 32);
         assert_eq!(size.height.0, 32);

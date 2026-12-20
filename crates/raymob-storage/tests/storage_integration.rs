@@ -1016,6 +1016,10 @@ fn cover_thumbnail_center_crops_and_handles_small_images() -> TestResult {
         build_cover_thumbnail(&one_px, 0),
         Err(StorageError::InvalidImage)
     ));
+    assert!(matches!(
+        build_cover_thumbnail(&one_px, 6_000),
+        Err(StorageError::ImageExceedsLimit)
+    ));
     Ok(())
 }
 
@@ -1130,10 +1134,15 @@ fn disk_link_preview_cache_roundtrips_favicons_pages_and_clear() -> TestResult {
     };
     assert_eq!(cache.read_page(url)?, None);
     cache.write_page(url, &page)?;
-    assert_eq!(cache.read_page(url)?, Some(page.clone()));
+    let hit_first = cache.read_page(url)?.expect("cached page hit");
+    let hit_second = cache.read_page(url)?.expect("second cached page hit");
+    assert_eq!(hit_first.as_ref(), &page);
+    assert!(Arc::ptr_eq(&hit_first, &hit_second));
     assert_eq!(
-        DiskLinkPreviewCache::new(cache_dir.clone()).read_page(url)?,
-        Some(page)
+        DiskLinkPreviewCache::new(cache_dir.clone())
+            .read_page(url)?
+            .as_deref(),
+        Some(&page)
     );
 
     // Overwriting page without OG image clears stale .png on disk.
@@ -1144,8 +1153,10 @@ fn disk_link_preview_cache_roundtrips_favicons_pages_and_clear() -> TestResult {
     };
     cache.write_page(url, &no_img_page)?;
     assert_eq!(
-        DiskLinkPreviewCache::new(cache_dir.clone()).read_page(url)?,
-        Some(no_img_page)
+        DiskLinkPreviewCache::new(cache_dir.clone())
+            .read_page(url)?
+            .as_deref(),
+        Some(&no_img_page)
     );
 
     // Oversized OG image is rejected.
@@ -1166,5 +1177,71 @@ fn disk_link_preview_cache_roundtrips_favicons_pages_and_clear() -> TestResult {
     assert_eq!(cache.read_page(url)?, None);
     assert!(!cache_dir.join("favicons").exists());
     assert!(!cache_dir.join("pages").exists());
+    Ok(())
+}
+
+#[test]
+fn disk_link_preview_cache_handles_high_entropy_og_png_and_prunes_disk_entries() -> TestResult {
+    let root = TempDir::new()?;
+    let cache_dir = root.path().join("link_previews");
+    let cache = DiskLinkPreviewCache::new(cache_dir.clone());
+
+    // 640x360 high-entropy RGBA8 PNG (>512 KiB encoded, <1 MiB limit) roundtrips cleanly.
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut noisy = Vec::with_capacity(640 * 360 * 4);
+    for _ in 0..(640 * 360) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let bytes = state.to_le_bytes();
+        noisy.extend_from_slice(&[bytes[0], bytes[1], bytes[2], 255]);
+    }
+    let high_entropy_og = RgbaImage::new(640, 360, noisy)?;
+    let url = "https://example.com/high-entropy-card";
+    let page = CachedLinkPage {
+        title: Some("High Entropy".to_owned()),
+        description: Some("Lossless 640x360 PNG".to_owned()),
+        og_image: Some(high_entropy_og),
+    };
+    cache.write_page(url, &page)?;
+    assert_eq!(
+        DiskLinkPreviewCache::new(cache_dir.clone())
+            .read_page(url)?
+            .as_deref(),
+        Some(&page)
+    );
+
+    // Writing >256 favicons prunes disk directory to <=256 files.
+    let icon = RgbaImage::new(32, 32, vec![77; 32 * 32 * 4])?;
+    for idx in 0..265 {
+        cache.write_favicon(&format!("host{idx}.example.com"), &icon)?;
+    }
+    let favicon_files = fs::read_dir(cache_dir.join("favicons"))?
+        .filter_map(Result::ok)
+        .count();
+    assert!(
+        favicon_files <= 256,
+        "expected <=256 favicon files on disk, got {favicon_files}"
+    );
+    assert!(cache.read_favicon("host264.example.com")?.is_some());
+
+    // Writing >128 page sets prunes disk directory to <=128 page sets.
+    cache.clear()?;
+    for idx in 0..135 {
+        let entry = CachedLinkPage {
+            title: Some(format!("Page {idx}")),
+            description: None,
+            og_image: None,
+        };
+        cache.write_page(&format!("https://example.com/p/{idx}"), &entry)?;
+    }
+    let page_files = fs::read_dir(cache_dir.join("pages"))?
+        .filter_map(Result::ok)
+        .count();
+    assert!(
+        page_files <= 128,
+        "expected <=128 page metadata files on disk, got {page_files}"
+    );
+    assert!(cache.read_page("https://example.com/p/134")?.is_some());
     Ok(())
 }

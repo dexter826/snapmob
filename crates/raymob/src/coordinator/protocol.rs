@@ -105,6 +105,8 @@ pub struct AppStateSnapshot {
     pub total_items: usize,
     pub is_paused: bool,
     pub appearance: AppearanceConfig,
+    pub is_unfiltered: bool,
+    pub link_media_epoch: u64,
 }
 
 #[derive(Debug)]
@@ -147,7 +149,7 @@ pub enum UiCommand {
         path: PathBuf,
     },
     RequestImageThumbnails(Vec<BlobId>),
-    RequestLinkFavicons(Vec<(String, HttpUrl)>),
+    RequestLinkFavicons(Vec<String>),
     UpdateConfig(Config),
     #[cfg(test)]
     Shutdown,
@@ -184,10 +186,12 @@ pub enum UiEvent {
     FaviconLoaded {
         host: String,
         image: Arc<RenderImage>,
+        epoch: u64,
     },
     LinkPreviewLoaded {
         url: String,
         preview: LinkPreviewRender,
+        epoch: u64,
     },
     IconResolved {
         icon_key: String,

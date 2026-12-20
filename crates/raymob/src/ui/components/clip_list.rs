@@ -5,7 +5,7 @@ use gpui::{
     prelude::*, px, rgba,
 };
 use raymob_core::{
-    domain::{BlobId, ClipId, ContentType, HttpUrl},
+    domain::{BlobId, ClipId, ContentType},
     services::SearchSectionKind,
 };
 
@@ -31,7 +31,7 @@ pub struct ClipListEntry {
     pub color_rgba: Option<[u8; 4]>,
     pub image_blob_id: Option<BlobId>,
     pub link_host: Option<String>,
-    pub link_url: Option<HttpUrl>,
+    pub can_fetch_favicon: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -437,7 +437,7 @@ mod tests {
             color_rgba: None,
             image_blob_id: None,
             link_host: None,
-            link_url: None,
+            can_fetch_favicon: false,
         })
     }
 

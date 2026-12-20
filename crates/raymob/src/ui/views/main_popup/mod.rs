@@ -7,11 +7,7 @@ mod settings_actions;
 #[cfg(test)]
 mod tests;
 
-use std::{
-    collections::{HashMap, HashSet},
-    rc::Rc,
-    sync::Arc,
-};
+use std::{rc::Rc, sync::Arc};
 
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, RenderImage, ScrollStrategy, Subscription,
@@ -26,6 +22,10 @@ use raymob_core::{
 use raymob_platform::{WinWindowController, WindowTarget};
 
 use events::{notification_dismiss_duration, should_clear_notification_on_hide};
+use media::{
+    BoundedImageCache, BoundedKeySet, MAX_CACHED_FAVICONS, MAX_CACHED_ICONS,
+    MAX_CACHED_LINK_PREVIEWS, MAX_CACHED_THUMBNAILS, MAX_REQUESTED_TRACKING,
+};
 use overlays::{
     ActiveOverlay, EscapeOutcome, footer_shows_actions, resolve_escape_action,
     should_render_settings_body,
@@ -37,6 +37,7 @@ use settings_actions::NumericSettingField;
 use crate::{
     coordinator::{LinkPreviewRender, UiCommand, UiNotification},
     ui::{
+        assets::load_brand_icon_render_image,
         components::{
             action_panel::ActionPanelState, clip_list::ClipListState,
             confirm_dialog::ConfirmDialogState, preview_pane::ImagePreviewState,
@@ -76,15 +77,32 @@ pub(super) struct NotificationState {
     pub(super) seen_while_visible: bool,
 }
 
-#[derive(Default)]
-pub(super) struct MediaCacheState {
-    pub(super) image_preview: ImagePreviewState,
-    pub(super) icon_cache: HashMap<String, Arc<RenderImage>>,
-    pub(super) image_thumbnails: HashMap<BlobId, Arc<RenderImage>>,
-    pub(super) requested_thumbnails: HashSet<BlobId>,
-    pub(super) favicons: HashMap<String, Arc<RenderImage>>,
-    pub(super) requested_favicon_hosts: HashSet<String>,
-    pub(super) link_previews: HashMap<String, LinkPreviewRender>,
+struct MediaCacheState {
+    brand_icon: Option<Arc<RenderImage>>,
+    image_preview: ImagePreviewState,
+    icon_cache: BoundedImageCache<String, Arc<RenderImage>>,
+    image_thumbnails: BoundedImageCache<BlobId, Arc<RenderImage>>,
+    requested_thumbnails: BoundedKeySet<BlobId>,
+    favicons: BoundedImageCache<String, Arc<RenderImage>>,
+    requested_favicon_hosts: BoundedKeySet<String>,
+    link_previews: BoundedImageCache<String, LinkPreviewRender>,
+    link_media_epoch: u64,
+}
+
+impl MediaCacheState {
+    fn new() -> Self {
+        Self {
+            brand_icon: load_brand_icon_render_image(),
+            image_preview: ImagePreviewState::default(),
+            icon_cache: BoundedImageCache::new(MAX_CACHED_ICONS),
+            image_thumbnails: BoundedImageCache::new(MAX_CACHED_THUMBNAILS),
+            requested_thumbnails: BoundedKeySet::new(MAX_REQUESTED_TRACKING),
+            favicons: BoundedImageCache::new(MAX_CACHED_FAVICONS),
+            requested_favicon_hosts: BoundedKeySet::new(MAX_REQUESTED_TRACKING),
+            link_previews: BoundedImageCache::new(MAX_CACHED_LINK_PREVIEWS),
+            link_media_epoch: 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -144,7 +162,7 @@ pub struct MainPopupView {
     pub(super) active_target_name: Option<String>,
     pub(super) selected_item: Option<ClipItem>,
     pub(super) selection_request_id: u64,
-    pub(super) media: MediaCacheState,
+    media: MediaCacheState,
     pub(super) notification: NotificationState,
     pub(super) appearance: AppearanceState,
     pub(super) send_command: CommandSender,
@@ -198,7 +216,7 @@ impl MainPopupView {
             active_target_name: None,
             selected_item: None,
             selection_request_id: 0,
-            media: MediaCacheState::default(),
+            media: MediaCacheState::new(),
             notification: NotificationState::default(),
             appearance,
             send_command: init.send_command,
@@ -342,6 +360,7 @@ impl MainPopupView {
             .update(cx, |state, cx| state.set_value("", window, cx));
         window.focus(&self.search_input.focus_handle(cx));
         self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.request_missing_list_media();
 
         (self.send_command)(UiCommand::PopupOpened { target });
         cx.notify();
@@ -387,6 +406,9 @@ impl MainPopupView {
 
     /// Releases all GPU sprite-atlas textures held by this view (e.g., on app shutdown).
     pub fn release_all_gpu_images(&mut self, cx: &mut Context<Self>) {
+        if let Some(brand_icon) = self.media.brand_icon.take() {
+            cx.drop_image(brand_icon, None);
+        }
         self.replace_image_preview(ImagePreviewState::Loading, None, cx);
         for (_, old_icon) in self.media.icon_cache.drain() {
             cx.drop_image(old_icon, None);

@@ -23,7 +23,7 @@ use crate::{
 };
 
 const MIB: usize = 1024 * 1024;
-const MAX_PIXELS_BYTES: usize = 128 * MIB;
+pub(crate) const MAX_PIXELS_BYTES: usize = 128 * MIB;
 const MAX_PNG_BYTES: usize = 136 * MIB;
 pub(crate) const MAX_IMAGE_SIDE: u32 = 16_384;
 const CACHE_ENTRIES: NonZeroUsize = NonZeroUsize::new(24).expect("nonzero cache capacity");
@@ -129,7 +129,12 @@ impl EncryptedBlobStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let full = self.read(id)?;
                 let generated = build_cover_thumbnail(&full, THUMB_SIDE)?;
-                let _ = self.write_thumbnail(id, &generated);
+                if self.thumb_cache.lock().generation == generation && self.path(id).exists() {
+                    let _ = self.write_thumbnail(id, &generated);
+                    if self.thumb_cache.lock().generation != generation || !self.path(id).exists() {
+                        let _ = fs::remove_file(self.thumb_path(id));
+                    }
+                }
                 generated
             }
             Err(error) => return Err(error.into()),
@@ -352,7 +357,7 @@ pub(crate) fn encode_png(image: &RgbaImage, limit: usize) -> Result<Vec<u8>, Sto
     Ok(std::mem::take(&mut *output.bytes))
 }
 
-fn rgba_size(
+pub(crate) fn rgba_size(
     width: u32,
     height: u32,
     max_side: u32,

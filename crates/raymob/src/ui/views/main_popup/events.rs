@@ -118,11 +118,15 @@ impl MainPopupView {
             UiEvent::ImageThumbnailFailed { blob_id } => {
                 self.media.requested_thumbnails.insert(blob_id);
             }
-            UiEvent::FaviconLoaded { host, image } => {
-                self.handle_favicon_loaded(host, image, window, cx);
+            UiEvent::FaviconLoaded { host, image, epoch } => {
+                self.handle_favicon_loaded(host, image, epoch, window, cx);
             }
-            UiEvent::LinkPreviewLoaded { url, preview } => {
-                self.handle_link_preview_loaded(url, preview, window, cx);
+            UiEvent::LinkPreviewLoaded {
+                url,
+                preview,
+                epoch,
+            } => {
+                self.handle_link_preview_loaded(url, preview, epoch, window, cx);
             }
             UiEvent::IconResolved { icon_key, icon } => {
                 if self.cache_source_icon(icon_key, &icon, Some(window), cx) {
@@ -222,10 +226,18 @@ impl MainPopupView {
         };
         self.list_state.set_rows(snapshot.rows, preserve);
 
+        if snapshot.link_media_epoch > self.media.link_media_epoch {
+            self.media.link_media_epoch = snapshot.link_media_epoch;
+            self.clear_link_media(Some(window), cx);
+        }
+
         if self.total_items == 0 && self.list_state.rows().is_empty() {
             self.clear_image_thumbnails(Some(window), cx);
             self.clear_link_media(Some(window), cx);
         } else {
+            if snapshot.is_unfiltered {
+                self.prune_stale_list_media(Some(window), cx);
+            }
             self.request_missing_list_media();
         }
 
@@ -287,12 +299,13 @@ impl MainPopupView {
 
     pub(super) fn clear_preview_on_hide(
         &mut self,
-        window: Option<&mut Window>,
+        mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         self.selection_request_id = self.selection_request_id.wrapping_add(1);
         self.selected_item = None;
-        self.replace_image_preview(ImagePreviewState::Loading, window, cx);
+        self.replace_image_preview(ImagePreviewState::Loading, window.as_deref_mut(), cx);
+        self.clear_link_previews(window, cx);
     }
 
     pub(super) fn clear_notification(&mut self) {

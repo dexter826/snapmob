@@ -287,6 +287,7 @@ pub(super) fn toggle_row(
     palette: &ThemePalette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let hover = palette.hover_bg;
     div()
         .id(id)
         .min_h(px(34.0))
@@ -297,6 +298,7 @@ pub(super) fn toggle_row(
         .border_1()
         .border_color(palette.border)
         .cursor_pointer()
+        .hover(move |style| style.bg(hover))
         .on_click(on_click)
         .flex()
         .items_center()

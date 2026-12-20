@@ -1,16 +1,21 @@
 use raymob_core::domain::RgbaImage;
 
-use crate::{StorageError, blobs::MAX_IMAGE_SIDE};
+use crate::{
+    StorageError,
+    blobs::{MAX_IMAGE_SIDE, MAX_PIXELS_BYTES, rgba_size},
+};
 
 /// Center-crop to the largest square and resize to `side x side` RGBA8 pixels.
 ///
 /// # Errors
-/// Returns [`StorageError::InvalidImage`] if `side` is zero or exceeds the image limit,
+/// Returns [`StorageError::InvalidImage`] if `side` is zero or exceeds `MAX_IMAGE_SIDE`,
+/// [`StorageError::ImageExceedsLimit`] if the RGBA output buffer exceeds `MAX_PIXELS_BYTES`,
 /// or an allocation error if the output buffer cannot be reserved.
 pub fn build_cover_thumbnail(image: &RgbaImage, side: u32) -> Result<RgbaImage, StorageError> {
     if side == 0 || side > MAX_IMAGE_SIDE {
         return Err(StorageError::InvalidImage);
     }
+    let out_bytes = rgba_size(side, side, MAX_IMAGE_SIDE, MAX_PIXELS_BYTES)?;
     let src_w = image.width();
     let src_h = image.height();
     let crop = src_w.min(src_h);
@@ -20,8 +25,6 @@ pub fn build_cover_thumbnail(image: &RgbaImage, side: u32) -> Result<RgbaImage, 
     let crop_x = (src_w - crop) / 2;
     let crop_y = (src_h - crop) / 2;
 
-    let out_bytes = usize::try_from(u64::from(side) * u64::from(side) * 4)
-        .map_err(|_| StorageError::ImageExceedsLimit)?;
     let mut out = Vec::new();
     out.try_reserve_exact(out_bytes)?;
 

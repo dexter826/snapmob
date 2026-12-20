@@ -1,4 +1,7 @@
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{Arc, atomic::Ordering},
+};
 
 use raymob_core::{
     domain::{BlobId, HttpUrl},
@@ -8,7 +11,7 @@ use raymob_core::{
 use super::{protocol::UiEvent, worker::WorkerState};
 use crate::ui::rgba_to_render_image;
 
-const MAX_THUMBNAIL_BATCH: usize = 32;
+const MAX_THUMBNAIL_BATCH: usize = 16;
 const MAX_FAVICON_BATCH: usize = 32;
 
 impl WorkerState<'_> {
@@ -85,6 +88,9 @@ impl WorkerState<'_> {
             return;
         };
         for blob_id in blob_ids.into_iter().take(MAX_THUMBNAIL_BATCH) {
+            if self.shutdown_flag.load(Ordering::Acquire) {
+                break;
+            }
             match service.blobs().decode_thumbnail_cached(&blob_id) {
                 Ok(thumb) => {
                     if let Some(image) = rgba_to_render_image(&thumb) {
@@ -105,15 +111,15 @@ impl WorkerState<'_> {
         }
     }
 
-    pub(super) fn handle_request_link_favicons(&self, pairs: Vec<(String, HttpUrl)>) {
+    pub(super) fn handle_request_link_favicons(&self, hosts: Vec<String>) {
         if !self.config.privacy.fetch_link_previews {
             return;
         }
         let Some(link_worker) = self.link_worker.as_ref() else {
             return;
         };
-        for (host, url) in pairs.into_iter().take(MAX_FAVICON_BATCH) {
-            link_worker.request_favicon(url, host);
+        for host in hosts.into_iter().take(MAX_FAVICON_BATCH) {
+            link_worker.request_favicon(host);
         }
     }
 

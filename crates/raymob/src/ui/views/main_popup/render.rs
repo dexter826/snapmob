@@ -62,8 +62,8 @@ impl MainPopupView {
                 let selected_row = this.list_state.selected_row_index();
                 let palette = this.appearance.palette;
                 let media = ListMediaMaps {
-                    image_thumbnails: &this.media.image_thumbnails,
-                    favicons: &this.media.favicons,
+                    image_thumbnails: this.media.image_thumbnails.as_map(),
+                    favicons: this.media.favicons.as_map(),
                 };
 
                 range
@@ -103,6 +103,14 @@ impl MainPopupView {
                     .collect()
             })
             .track_scroll(self.list_scroll.clone())
+            .on_scroll_wheel(cx.listener(|_this, _event, window, cx| {
+                let weak = cx.entity().downgrade();
+                window.defer(cx, move |_window, cx| {
+                    if let Some(view) = weak.upgrade() {
+                        view.update(cx, |this, _cx| this.request_missing_list_media());
+                    }
+                });
+            }))
             .size_full()
             .into_any_element()
         };
@@ -327,6 +335,7 @@ impl Render for MainPopupView {
                 FooterActionsMode::CloseHint
             },
             notification: self.notification.current.as_ref(),
+            brand_icon: self.media.brand_icon.as_ref(),
         };
 
         div()

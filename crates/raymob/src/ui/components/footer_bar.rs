@@ -1,11 +1,13 @@
+use std::sync::Arc;
+
 use gpui::{
-    App, ClickEvent, FontWeight, IntoElement, ObjectFit, ParentElement, Styled, StyledImage,
-    Window, div, img, prelude::*, px,
+    App, ClickEvent, FontWeight, IntoElement, ObjectFit, ParentElement, RenderImage, Styled,
+    StyledImage, Window, div, img, prelude::*, px,
 };
 
 use crate::{
     coordinator::{NotificationKind, UiNotification},
-    ui::{assets::brand_icon_render_image, theme::ThemePalette},
+    ui::theme::ThemePalette,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -19,6 +21,7 @@ pub struct FooterBarProps<'a> {
     pub is_paused: bool,
     pub actions_mode: FooterActionsMode,
     pub notification: Option<&'a UiNotification>,
+    pub brand_icon: Option<&'a Arc<RenderImage>>,
 }
 
 pub fn render_footer_bar(
@@ -29,7 +32,7 @@ pub fn render_footer_bar(
     let left_status = if let Some(notice) = props.notification {
         render_notification_pill(notice, palette).into_any_element()
     } else {
-        render_brand_status(props.is_paused, palette).into_any_element()
+        render_brand_status(props.brand_icon, props.is_paused, palette).into_any_element()
     };
 
     let right_hints = match props.actions_mode {
@@ -114,9 +117,13 @@ fn render_notification_pill(notice: &UiNotification, palette: &ThemePalette) -> 
         )
 }
 
-fn render_brand_status(is_paused: bool, palette: &ThemePalette) -> impl IntoElement {
-    let brand_mark = if let Some(brand_img) = brand_icon_render_image() {
-        img(brand_img)
+fn render_brand_status(
+    brand_icon: Option<&Arc<RenderImage>>,
+    is_paused: bool,
+    palette: &ThemePalette,
+) -> impl IntoElement {
+    let brand_mark = if let Some(brand_img) = brand_icon {
+        img(Arc::clone(brand_img))
             .w(px(16.0))
             .h(px(16.0))
             .object_fit(ObjectFit::Contain)
@@ -233,6 +240,8 @@ fn render_action_hints(
 
 pub(crate) fn keycap(label: &'static str, palette: &ThemePalette) -> impl IntoElement {
     div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .px(px(5.0))
         .py(px(1.0))
         .rounded(px(4.0))

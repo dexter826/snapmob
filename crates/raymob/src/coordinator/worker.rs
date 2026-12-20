@@ -87,6 +87,11 @@ impl WorkerState<'_> {
             total_items: self.catalog.total_items(),
             is_paused: self.paused.load(Ordering::Acquire),
             appearance: self.config.appearance,
+            is_unfiltered: self.query.is_empty() && self.filter == TypeFilter::All,
+            link_media_epoch: self
+                .link_worker
+                .as_ref()
+                .map_or(0, LinkPreviewWorker::media_epoch),
         }
     }
 

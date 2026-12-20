@@ -931,21 +931,18 @@ fn test_catalog_populates_image_and_link_metadata_and_decodes_thumbnails() {
         .iter()
         .find(|e| e.link_host.as_deref() == Some("example.com"))
         .expect("public link entry");
-    assert_eq!(
-        public_link
-            .link_url
-            .as_ref()
-            .map(raymob_core::domain::HttpUrl::as_str),
-        Some("https://example.com/article")
+    assert!(
+        public_link.can_fetch_favicon,
+        "public HTTPS link must allow favicon fetch"
     );
 
     let blocked_link = entries
         .iter()
         .find(|e| e.link_host.as_deref() == Some("insecure.example.com"))
         .expect("http link entry");
-    assert_eq!(
-        blocked_link.link_url, None,
-        "non-HTTPS link must have link_url = None"
+    assert!(
+        !blocked_link.can_fetch_favicon,
+        "non-HTTPS link must have can_fetch_favicon = false"
     );
 
     worker.on_command(UiCommand::RequestImageThumbnails(vec![blob_id.clone()]));

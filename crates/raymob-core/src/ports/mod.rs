@@ -1,5 +1,6 @@
 use std::error::Error;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use crossbeam_channel::Receiver;
 use thiserror::Error;
@@ -312,5 +313,12 @@ pub trait ShellLauncher {
 }
 
 pub trait LinkPreviewFetcher: Send + Sync {
-    fn fetch(&self, url: &HttpUrl, scope: LinkPreviewScope) -> Option<LinkPreviewData>;
+    fn fetch(
+        &self,
+        url: &HttpUrl,
+        scope: LinkPreviewScope,
+        cancel: &AtomicBool,
+    ) -> Option<LinkPreviewData>;
+
+    fn cancel_inflight(&self) {}
 }
