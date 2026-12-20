@@ -56,22 +56,71 @@ pub(crate) fn format_explorer_select_arg(path: &Path) -> Result<String, Platform
             "explorer path must be non-empty without NUL, quotes, or line breaks",
         ));
     }
-    let normalized = if let Some(stripped) = raw.strip_prefix(r"\\?\") {
-        if let Some(unc) = stripped.strip_prefix(r"UNC\") {
-            format!("\\\\{unc}")
+
+    let cleaned = if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        if stripped
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"))
+        {
+            normalize_unc_explorer_path(&stripped[4..])?
         } else {
-            stripped.to_owned()
+            normalize_non_unc_explorer_path(stripped)?
         }
+    } else if let Some(unc) = raw.strip_prefix(r"\\") {
+        normalize_unc_explorer_path(unc)?
     } else {
-        raw.to_owned()
+        normalize_non_unc_explorer_path(raw)?
     };
-    // Strip trailing backslashes on non-root paths so the closing `"` cannot be escaped as `\"`.
-    let cleaned = if normalized.len() > 3 && !normalized.starts_with(r"\\") {
-        normalized.trim_end_matches('\\')
-    } else {
-        normalized.as_str()
-    };
+
     Ok(format!("/select,\"{cleaned}\""))
+}
+
+fn normalize_unc_explorer_path(rest: &str) -> Result<String, PlatformError> {
+    if rest.trim().is_empty() || rest.starts_with('\\') {
+        return Err(PlatformError::InvalidArgument(
+            "UNC path must specify server and share",
+        ));
+    }
+    let trimmed = rest.trim_end_matches('\\');
+    let Some((server, share_and_more)) = trimmed.split_once('\\') else {
+        return Err(PlatformError::InvalidArgument(
+            "UNC path must specify both server and share",
+        ));
+    };
+    if server.trim().is_empty() || share_and_more.trim_matches('\\').trim().is_empty() {
+        return Err(PlatformError::InvalidArgument(
+            "UNC path server and share must be non-empty",
+        ));
+    }
+    Ok(format!("\\\\{trimmed}"))
+}
+
+fn normalize_non_unc_explorer_path(path: &str) -> Result<String, PlatformError> {
+    if path.trim().is_empty() {
+        return Err(PlatformError::InvalidArgument(
+            "explorer path must not be empty after stripping prefix",
+        ));
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = &path[..2];
+        let after_drive = &path[2..];
+        if after_drive.starts_with('\\') {
+            let trimmed = after_drive.trim_end_matches('\\');
+            if trimmed.is_empty() {
+                return Ok(format!("{drive}\\"));
+            }
+            return Ok(format!("{drive}{trimmed}"));
+        }
+        return Ok(format!("{drive}{}", after_drive.trim_end_matches('\\')));
+    }
+    let trimmed = path.trim_end_matches('\\');
+    if trimmed.trim().is_empty() {
+        return Err(PlatformError::InvalidArgument(
+            "explorer path must not consist only of separators",
+        ));
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn shell_execute_open(file: PCWSTR, parameters: PCWSTR) -> Result<(), PlatformError> {
@@ -120,8 +169,47 @@ mod tests {
             .expect("trailing backslash on directory is trimmed");
         assert_eq!(trailing_slash, "/select,\"C:\\My Folder\"");
 
+        // Drive roots (single or multiple backslashes, normal or verbatim) normalize to `X:\`.
+        for root in [r"C:\", r"C:\\", r"C:\\\", r"\\?\C:\", r"\\?\C:\\"] {
+            assert_eq!(
+                format_explorer_select_arg(Path::new(root)).expect("drive root preserved"),
+                "/select,\"C:\\\"",
+                "root={root:?}"
+            );
+        }
+
+        // UNC paths and verbatim UNC paths trim trailing backslashes cleanly.
+        for (input, expected) in [
+            (r"\\server\share", "/select,\"\\\\server\\share\""),
+            (r"\\server\share\", "/select,\"\\\\server\\share\""),
+            (
+                r"\\server\share\folder\",
+                "/select,\"\\\\server\\share\\folder\"",
+            ),
+            (r"\\?\UNC\server\share\", "/select,\"\\\\server\\share\""),
+            (
+                r"\\?\UNC\server\share\folder\",
+                "/select,\"\\\\server\\share\\folder\"",
+            ),
+        ] {
+            assert_eq!(
+                format_explorer_select_arg(Path::new(input)).expect("UNC path formats cleanly"),
+                expected,
+                "input={input:?}"
+            );
+        }
+
         for invalid in [
             "",
+            "   ",
+            r"\\?\",
+            r"\\?\   ",
+            r"\\?\UNC\",
+            r"\\?\UNC\   ",
+            r"\\",
+            r"\\\",
+            r"\\server",
+            r"\\?\UNC\server\",
             "C:\\bad\"quote\\doc.txt",
             "C:\\bad\0nul\\doc.txt",
             "C:\\bad\nline\\doc.txt",

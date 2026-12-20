@@ -7,12 +7,11 @@ use raymob_core::ports::{SecretStore, SecretStoreError};
 use windows::{
     Win32::{
         Foundation::{
-            CRYPT_E_ASN1_BADARGS, CRYPT_E_ASN1_BADPDU, CRYPT_E_ASN1_BADREAL, CRYPT_E_ASN1_BADTAG,
+            CRYPT_E_ASN1_BADPDU, CRYPT_E_ASN1_BADREAL, CRYPT_E_ASN1_BADTAG,
             CRYPT_E_ASN1_CONSTRAINT, CRYPT_E_ASN1_CORRUPT, CRYPT_E_ASN1_EOD, CRYPT_E_ASN1_LARGE,
             CRYPT_E_ASN1_OVERFLOW, CRYPT_E_ASN1_UTF8, CRYPT_E_BAD_MSG, CRYPT_E_INVALID_MSG_TYPE,
             CRYPT_E_UNEXPECTED_MSG_TYPE, ERROR_INVALID_DATA, ERROR_INVALID_PARAMETER, NTE_BAD_DATA,
-            NTE_BAD_HASH, NTE_BAD_KEY, NTE_BAD_KEY_STATE, NTE_BAD_KEYSET, NTE_BAD_PROV_TYPE,
-            NTE_NO_KEY,
+            NTE_BAD_HASH, NTE_BAD_KEY, NTE_BAD_KEY_STATE, NTE_NO_KEY,
         },
         Security::Cryptography::{
             CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
@@ -128,13 +127,10 @@ fn is_unreadable_dpapi_hresult(code: HRESULT) -> bool {
                 | NTE_BAD_KEY
                 | NTE_BAD_KEY_STATE
                 | NTE_NO_KEY
-                | NTE_BAD_PROV_TYPE
-                | NTE_BAD_KEYSET
                 | CRYPT_E_ASN1_EOD
                 | CRYPT_E_ASN1_CORRUPT
                 | CRYPT_E_ASN1_LARGE
                 | CRYPT_E_ASN1_BADTAG
-                | CRYPT_E_ASN1_BADARGS
                 | CRYPT_E_ASN1_BADREAL
                 | CRYPT_E_ASN1_BADPDU
                 | CRYPT_E_ASN1_CONSTRAINT
@@ -162,8 +158,9 @@ mod tests {
 
     use raymob_core::ports::SecretStore;
     use windows::Win32::Foundation::{
-        CRYPT_E_ASN1_MEMORY, E_ACCESSDENIED, E_OUTOFMEMORY, ERROR_NOT_ENOUGH_MEMORY,
-        ERROR_SHARING_VIOLATION, NTE_FAIL, WIN32_ERROR,
+        CRYPT_E_ASN1_BADARGS, CRYPT_E_ASN1_MEMORY, E_ACCESSDENIED, E_OUTOFMEMORY,
+        ERROR_NOT_ENOUGH_MEMORY, ERROR_SHARING_VIOLATION, NTE_BAD_KEYSET, NTE_BAD_PROV_TYPE,
+        NTE_FAIL, WIN32_ERROR,
     };
 
     use super::*;
@@ -248,6 +245,9 @@ mod tests {
             // RPC_S_SERVER_UNAVAILABLE (1722)
             WIN32_ERROR(1722).to_hresult(),
             CRYPT_E_ASN1_MEMORY,
+            CRYPT_E_ASN1_BADARGS,
+            NTE_BAD_PROV_TYPE,
+            NTE_BAD_KEYSET,
             NTE_FAIL,
         ] {
             let err = classify_unprotect_hresult(code);

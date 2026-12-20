@@ -127,23 +127,34 @@ impl AppInfoProvider for WinAppInfoProvider {
             return Ok(None);
         }
 
+        let mut last_error = None;
+
         if let Some(icon) = extract_private_icon(exe_path) {
-            if let Some(rgba) = hicon_to_rgba_32(&icon)? {
-                return Ok(Some(rgba));
+            match hicon_to_rgba_32(&icon) {
+                Ok(Some(rgba)) => return Ok(Some(rgba)),
+                Ok(None) => {}
+                Err(err) => last_error = Some(err),
             }
         }
 
-        if let Some(rgba) = extract_appx_manifest_logo_32(exe_path)? {
-            return Ok(Some(rgba));
+        match extract_appx_manifest_logo_32(exe_path) {
+            Ok(Some(rgba)) => return Ok(Some(rgba)),
+            Ok(None) => {}
+            Err(err) => last_error = Some(err),
         }
 
         if let Some(icon) = extract_shell_icon(exe_path) {
-            if let Some(rgba) = hicon_to_rgba_32(&icon)? {
-                return Ok(Some(rgba));
+            match hicon_to_rgba_32(&icon) {
+                Ok(Some(rgba)) => return Ok(Some(rgba)),
+                Ok(None) => {}
+                Err(err) => last_error = Some(err),
             }
         }
 
-        Ok(None)
+        match last_error {
+            Some(err) => Err(err),
+            None => Ok(None),
+        }
     }
 }
 
@@ -771,8 +782,14 @@ pub(crate) fn resolve_appx_logo_path(package_root: &Path, relative_logo: &str) -
     }
 
     let parent_dir = exact.parent()?;
-    let stem = exact.file_stem()?.to_str()?.to_ascii_lowercase();
-    let ext = exact.extension()?.to_str()?.to_ascii_lowercase();
+    let stem = exact.file_stem()?.to_str()?;
+    let ext = exact.extension()?.to_str()?;
+    resolve_appx_logo_variant_in_dir(parent_dir, stem, ext)
+}
+
+fn resolve_appx_logo_variant_in_dir(parent_dir: &Path, stem: &str, ext: &str) -> Option<PathBuf> {
+    let stem = stem.to_ascii_lowercase();
+    let ext = ext.to_ascii_lowercase();
     let prefix = format!("{stem}.");
     let suffix = format!(".{ext}");
 
@@ -787,10 +804,12 @@ pub(crate) fn resolve_appx_logo_path(package_root: &Path, relative_logo: &str) -
             continue;
         };
         let lower = name.to_ascii_lowercase();
-        if !lower.starts_with(&prefix) || !lower.ends_with(&suffix) {
+        let Some(qualifiers) = lower
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(&suffix))
+        else {
             continue;
-        }
-        let qualifiers = &lower[prefix.len()..lower.len() - suffix.len()];
+        };
         let score = score_appx_logo_qualifiers(qualifiers);
         if best
             .as_ref()
@@ -923,6 +942,69 @@ mod tests {
         assert_eq!((extracted.width(), extracted.height()), (32, 32));
         // Should pick the green unplated variant over the contrast-black variant.
         assert_eq!(&extracted.rgba()[..4], &[10, 200, 120, 255]);
+    }
+
+    #[test]
+    fn test_resolve_appx_logo_variant_does_not_panic_on_exact_stem_dot_ext() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let assets = temp.path().join("Assets");
+        fs::create_dir_all(&assets).expect("create Assets dir");
+        // Simulates a case-sensitive folder or TOCTOU where `logo.png` is visited by read_dir.
+        fs::write(assets.join("logo.png"), b"not-empty").expect("write lowercase exact file");
+        fs::write(assets.join("Logo.scale-100.png"), b"not-empty").expect("write scaled variant");
+
+        let chosen = resolve_appx_logo_variant_in_dir(&assets, "Logo", "png")
+            .expect("should select valid qualified variant without panicking");
+        assert_eq!(
+            chosen.file_name().and_then(OsStr::to_str),
+            Some("Logo.scale-100.png")
+        );
+
+        let only_exact = tempfile::tempdir().expect("tempdir");
+        fs::write(only_exact.path().join("logo.png"), b"not-empty").expect("write exact file");
+        assert_eq!(
+            resolve_appx_logo_variant_in_dir(only_exact.path(), "Logo", "png"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_extract_icon_falls_through_on_non_png_or_unreadable_appx_logo() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let assets = temp.path().join("Assets");
+        fs::create_dir_all(&assets).expect("create Assets dir");
+        fs::write(
+            temp.path().join("AppxManifest.xml"),
+            r#"<Package><Applications><Application><uap:VisualElements Square44x44Logo="Assets\Logo.jpg" /></Application></Applications></Package>"#,
+        )
+        .expect("write AppxManifest.xml");
+        // Non-PNG bytes cause Tier 2 (AppxManifest) PNG decode to fail; Tier 3 (SHGetFileInfoW)
+        // must still succeed rather than aborting with Err.
+        fs::write(assets.join("Logo.jpg"), b"\xFF\xD8\xFF\xE0not-a-png").expect("write jpg");
+        let fake_exe = temp.path().join("DemoNonPng.exe");
+        fs::write(&fake_exe, b"not-a-pe-executable").expect("write dummy exe");
+
+        let provider = WinAppInfoProvider::new();
+        let extracted = provider
+            .extract_icon_rgba_32(&fake_exe)
+            .expect("non-PNG Appx logo must fall through to shell icon tier")
+            .expect("shell icon fallback returns 32x32 RGBA icon");
+        assert_eq!((extracted.width(), extracted.height()), (32, 32));
+
+        // Also test an oversized AppxManifest.xml (> 512 KiB) falling through cleanly.
+        let oversized = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            oversized.path().join("AppxManifest.xml"),
+            vec![b' '; usize::try_from(MAX_MANIFEST_BYTES + 64).expect("fits usize")],
+        )
+        .expect("write oversized manifest");
+        let exe2 = oversized.path().join("DemoBigManifest.exe");
+        fs::write(&exe2, b"not-a-pe-executable").expect("write dummy exe");
+        let extracted2 = provider
+            .extract_icon_rgba_32(&exe2)
+            .expect("oversized AppxManifest must fall through to shell icon tier")
+            .expect("shell icon fallback returns 32x32 RGBA icon");
+        assert_eq!((extracted2.width(), extracted2.height()), (32, 32));
     }
 
     #[test]

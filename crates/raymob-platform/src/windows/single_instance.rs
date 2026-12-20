@@ -2,6 +2,7 @@
 #![allow(unsafe_code)]
 
 use std::{
+    marker::PhantomData,
     panic::catch_unwind,
     sync::Arc,
     thread::{self, JoinHandle},
@@ -174,7 +175,7 @@ fn notify_existing_instance(class_name: &HSTRING, window_title: &HSTRING) {
     }
 }
 
-struct WakeWindowResources {
+struct WakeWindowResources<'a> {
     // Struct fields drop in declaration order:
     // 1. Clear GWLP_USERDATA while both HWND and WakeWindowState are live.
     _user_data: UserDataGuard,
@@ -182,6 +183,8 @@ struct WakeWindowResources {
     _hwnd: OwnedHwnd,
     // 3. Unregister the window class once no windows remain.
     _class: OwnedWindowClass,
+    // 4. Tie resource lifetime to the borrowed WakeWindowState stored in GWLP_USERDATA.
+    _state: PhantomData<&'a WakeWindowState>,
 }
 
 fn run_wake_thread(
@@ -229,11 +232,11 @@ fn run_wake_thread(
     }
 }
 
-fn create_wake_window(
+fn create_wake_window<'a>(
     class_name: &HSTRING,
     window_title: &HSTRING,
-    state: &WakeWindowState,
-) -> Result<WakeWindowResources, PlatformError> {
+    state: &'a WakeWindowState,
+) -> Result<WakeWindowResources<'a>, PlatformError> {
     // SAFETY: Passing None returns the HMODULE of the current executable, valid until exit.
     let module = unsafe { GetModuleHandleW(None) }?;
     let instance = HINSTANCE(module.0);
@@ -289,6 +292,7 @@ fn create_wake_window(
         _user_data: user_data,
         _hwnd: owned_hwnd,
         _class: owned_class,
+        _state: PhantomData,
     })
 }
 
@@ -304,8 +308,10 @@ unsafe extern "system" fn wake_wnd_proc(
         }
         // SAFETY: `hwnd` is a live window owned by this thread.
         let raw_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WakeWindowState;
-        // SAFETY: GWLP_USERDATA is either null or points to `WakeWindowState` alive on this
-        // thread's stack because `UserDataGuard` clears it to 0 before HWND or state drops.
+        // SAFETY: GWLP_USERDATA is either null or points to the heap-allocated `WakeWindowState`
+        // (`Box<WakeWindowState>`) owned by `run_wake_thread` on this thread;
+        // `WakeWindowResources<'a>` binds its lifetime to that borrow and `UserDataGuard` clears
+        // GWLP_USERDATA to 0 before HWND destruction or `state` drop.
         if let Some(state) = unsafe { raw_ptr.as_ref() } {
             let _ = state.wake_tx.try_send(());
         }
@@ -364,5 +370,24 @@ mod tests {
     fn test_single_instance_rejects_invalid_mutex_name() {
         assert!(SingleInstanceGuard::acquire_or_notify_named("").is_err());
         assert!(SingleInstanceGuard::acquire_or_notify_named("Local\\Bad\0Name").is_err());
+    }
+
+    #[test]
+    fn test_wake_window_resources_binds_state_lifetime() {
+        fn assert_bound<'a>(
+            class_name: &HSTRING,
+            window_title: &HSTRING,
+            state: &'a WakeWindowState,
+        ) -> Result<WakeWindowResources<'a>, PlatformError> {
+            create_wake_window(class_name, window_title, state)
+        }
+
+        let (wake_tx, _wake_rx) = bounded(1);
+        let state = Box::new(WakeWindowState { wake_tx });
+        let (class_name, window_title) = wake_window_names(&unique_mutex_name("lifetime"));
+        let resources =
+            assert_bound(&class_name, &window_title, &state).expect("create wake window");
+        drop(resources);
+        drop(state);
     }
 }
