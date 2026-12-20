@@ -1,10 +1,10 @@
-# RayMOB
+# SnapMOB
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg?style=flat-square)](LICENSE)
 [![Platform: Windows 11 x64](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D6.svg?style=flat-square)](Cargo.toml)
-[![Rust: >=1.88](https://img.shields.io/badge/Rust-%3E%3D1.88-orange.svg?style=flat-square)](crates/raymob/Cargo.toml)
+[![Rust: >=1.88](https://img.shields.io/badge/Rust-%3E%3D1.88-orange.svg?style=flat-square)](crates/snapmob/Cargo.toml)
 
-RayMOB is a local-first clipboard history application for Windows 11 built with Rust and GPUI. It captures, encrypts, indexes, and pastes clipboard items offline through a keyboard-driven two-pane popup.
+SnapMOB is a local-first clipboard history application for Windows 11 built with Rust and GPUI. It captures, encrypts, indexes, and pastes clipboard items offline through a keyboard-driven two-pane popup.
 
 ## Features
 
@@ -14,19 +14,19 @@ RayMOB is a local-first clipboard history application for Windows 11 built with 
 - **Native Windows 11 desktop integration**: Renders a borderless floating popup with DWM rounded corners, `Mica` / `Acrylic` / `Solid` backdrop modes, `Dark` / `Light` / `System` themes, and a System Tray icon hidden from the Taskbar and `Alt+Tab`.
 - **Dual-layer global hotkey and safe paste**: Binds `Win`-key chords via `WH_KEYBOARD_LL` and standard chords via `RegisterHotKey`. Pastes via `SendInput` and warns when a target window runs elevated (UIPI).
 - **Privacy filtering**: Skips Windows clipboard privacy formats (`ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory`) and user-configured excluded executables.
-- **Per-user MSI packaging**: Builds a non-elevated WiX v5 installer with `WixUI_Minimal`, a **Launch RayMOB** finish option, silent running-instance shutdown, upgrade preservation, and startup-key cleanup on uninstall.
+- **Per-user MSI packaging**: Builds a non-elevated WiX v5 installer with `WixUI_Minimal`, a **Launch SnapMOB** finish option, silent running-instance shutdown, upgrade preservation, and startup-key cleanup on uninstall.
 
 ## Architecture
 
-RayMOB uses a four-crate Hexagonal (Ports and Adapters) architecture plus an `xtask` automation crate. Only `raymob-platform` contains `unsafe` Win32 FFI code; `raymob-core`, `raymob-storage`, `raymob`, and `xtask` enforce `#![forbid(unsafe_code)]`.
+SnapMOB uses a four-crate Hexagonal (Ports and Adapters) architecture plus an `xtask` automation crate. Only `snapmob-platform` contains `unsafe` Win32 FFI code; `snapmob-core`, `snapmob-storage`, `snapmob`, and `xtask` enforce `#![forbid(unsafe_code)]`.
 
 ```mermaid
 flowchart LR
-    UI["raymob (GPUI Views & Tray)"] --> Coord["AppCoordinator (raymob-worker)"]
-    Coord --> LinkWorker["LinkPreviewWorker (raymob-link-preview)"]
-    Coord --> Core["raymob-core (Domain, Search, Retention, Config)"]
-    Coord --> Storage["raymob-storage (Encrypted SQLite, Blobs & Caches)"]
-    Coord --> Platform["raymob-platform (Win32 FFI & WinHTTP Adapters)"]
+    UI["snapmob (GPUI Views & Tray)"] --> Coord["AppCoordinator (snapmob-worker)"]
+    Coord --> LinkWorker["LinkPreviewWorker (snapmob-link-preview)"]
+    Coord --> Core["snapmob-core (Domain, Search, Retention, Config)"]
+    Coord --> Storage["snapmob-storage (Encrypted SQLite, Blobs & Caches)"]
+    Coord --> Platform["snapmob-platform (Win32 FFI & WinHTTP Adapters)"]
     LinkWorker --> Storage
     LinkWorker --> Platform
     UI --> Platform
@@ -38,10 +38,10 @@ flowchart LR
 
 | Crate | Path | Safety | Role |
 | :--- | :--- | :---: | :--- |
-| `raymob-core` | [`crates/raymob-core`](./crates/raymob-core) | `#![forbid(unsafe_code)]` | Validated domain types, six-type classifier, HMAC deduplication, Hexagonal ports, fuzzy search, retention policy, and TOML config store |
-| `raymob-storage` | [`crates/raymob-storage`](./crates/raymob-storage) | `#![forbid(unsafe_code)]` | Bundled SQLite `WAL` repository, ChaCha20-Poly1305 AEAD crypto, crash-safe recovery, encrypted image blobs and thumbnails, source-icon cache, and `DiskLinkPreviewCache` |
-| `raymob-platform` | [`crates/raymob-platform`](./crates/raymob-platform) | Isolated Win32 FFI | RAII Win32 handles, clipboard watcher/writer, dual-layer hotkey manager, `SendInput` paste engine, DPAPI secret store, DWM backdrop, startup registry, and WinHTTP link-preview fetcher |
-| `raymob` | [`crates/raymob`](./crates/raymob) | `#![forbid(unsafe_code)]` | Desktop binary (`raymob.exe`), GPUI two-pane popup, inline overlays, Settings view, System Tray controller, and dual background workers (`AppCoordinator` + `LinkPreviewWorker`) |
+| `snapmob-core` | [`crates/snapmob-core`](./crates/snapmob-core) | `#![forbid(unsafe_code)]` | Validated domain types, six-type classifier, HMAC deduplication, Hexagonal ports, fuzzy search, retention policy, and TOML config store |
+| `snapmob-storage` | [`crates/snapmob-storage`](./crates/snapmob-storage) | `#![forbid(unsafe_code)]` | Bundled SQLite `WAL` repository, ChaCha20-Poly1305 AEAD crypto, crash-safe recovery, encrypted image blobs and thumbnails, source-icon cache, and `DiskLinkPreviewCache` |
+| `snapmob-platform` | [`crates/snapmob-platform`](./crates/snapmob-platform) | Isolated Win32 FFI | RAII Win32 handles, clipboard watcher/writer, dual-layer hotkey manager, `SendInput` paste engine, DPAPI secret store, DWM backdrop, startup registry, and WinHTTP link-preview fetcher |
+| `snapmob` | [`crates/snapmob`](./crates/snapmob) | `#![forbid(unsafe_code)]` | Desktop binary (`snapmob.exe`), GPUI two-pane popup, inline overlays, Settings view, System Tray controller, and dual background workers (`AppCoordinator` + `LinkPreviewWorker`) |
 | `xtask` | [`xtask`](./xtask) | `#![forbid(unsafe_code)]` | Workspace quality gate (`check`) and MSI packaging pipeline (`msi`) |
 
 <details>
@@ -52,9 +52,9 @@ flowchart LR
 ├── crates/               # Four application/library workspace crates
 ├── xtask/                # Quality gate and WiX v5 MSI build pipeline
 ├── assets/
-│   ├── icons/            # Multi-resolution raymob.ico (16–256px), raymob.svg, tray PNGs, types/*.svg, ui/*.svg
-│   └── manifest/         # Windows application manifest (MOB.RayMOB, PerMonitorV2, ComCtl v6)
-├── packaging/wix/        # WiX v5 installer definition (raymob.wxs) and License.rtf
+│   ├── icons/            # Multi-resolution snapmob.ico (16–256px), snapmob.svg, tray PNGs, types/*.svg, ui/*.svg
+│   └── manifest/         # Windows application manifest (MOB.SnapMOB, PerMonitorV2, ComCtl v6)
+├── packaging/wix/        # WiX v5 installer definition (snapmob.wxs) and License.rtf
 └── docs/                 # Design specification and implementation plan
 ```
 
@@ -62,7 +62,7 @@ flowchart LR
 
 ## Tech Stack
 
-- **Language**: Rust (Edition 2024; workspace MSRV `1.85`, `raymob` binary MSRV `1.88`)
+- **Language**: Rust (Edition 2024; workspace MSRV `1.85`, `snapmob` binary MSRV `1.88`)
 - **UI**: GPUI `0.2.2`, `gpui-component 0.5.1`, `gpui-tray 0.3.0`
 - **Windows API**: `windows 0.61`
 - **Storage & Crypto**: `rusqlite` (bundled SQLite `WAL`), ChaCha20-Poly1305 AEAD, Windows DPAPI
@@ -97,17 +97,17 @@ Run all commands from the workspace root ([`.cargo/config.toml`](./.cargo/config
 
 | Command | Purpose |
 | :--- | :--- |
-| `cargo run --locked -p raymob` | Build and launch RayMOB in development mode (opens popup immediately) |
-| `cargo run --locked -p raymob -- --minimized` | Start RayMOB quietly in the System Tray without opening the popup |
+| `cargo run --locked -p snapmob` | Build and launch SnapMOB in development mode (opens popup immediately) |
+| `cargo run --locked -p snapmob -- --minimized` | Start SnapMOB quietly in the System Tray without opening the popup |
 | `cargo xtask check` | Run `cargo fmt --check`, strict `clippy --workspace --all-targets --locked -- -D warnings`, and `cargo test --locked --workspace` |
-| `cargo xtask msi` | Run full `check`, validate `raymob.ico`, build release binary, embed and verify manifest `#1` via `mt.exe`, and compile `target/msi/RayMOB-<version>-x64.msi` |
+| `cargo xtask msi` | Run full `check`, validate `snapmob.ico`, build release binary, embed and verify manifest `#1` via `mt.exe`, and compile `target/msi/SnapMOB-<version>-x64.msi` |
 
 > [!NOTE]
-> Interactive launches (Start Menu, MSI Finish, or direct `.exe`) open the popup immediately. The **Launch at startup** registry entry passes `--minimized` so RayMOB starts quietly in the System Tray.
+> Interactive launches (Start Menu, MSI Finish, or direct `.exe`) open the popup immediately. The **Launch at startup** registry entry passes `--minimized` so SnapMOB starts quietly in the System Tray.
 
 ## Configuration
 
-RayMOB stores user settings in `%APPDATA%\RayMOB\config.toml` (`schema_version = 1`). All fields are also editable inside the inline Settings view (`Ctrl+,`). Unknown TOML keys are rejected, and malformed files are backed up before resetting to defaults.
+SnapMOB stores user settings in `%APPDATA%\SnapMOB\config.toml` (`schema_version = 1`). All fields are also editable inside the inline Settings view (`Ctrl+,`). Unknown TOML keys are rejected, and malformed files are backed up before resetting to defaults.
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
@@ -121,18 +121,18 @@ RayMOB stores user settings in `%APPDATA%\RayMOB\config.toml` (`schema_version =
 | `appearance.backdrop` | `string` | `"mica"` | Window surface: `"mica"`, `"acrylic"`, or `"solid"` |
 | `privacy.excluded_apps` | `string[]` | `["1Password.exe", "Bitwarden.exe", "KeePass.exe", "KeePassXC.exe"]` | Executable names ignored during clipboard capture |
 | `privacy.fetch_link_previews` | `bool` | `true` | Fetch website favicons and Open Graph previews for public HTTPS links (skips sensitive URLs and private IPs) |
-| `system.launch_at_startup` | `bool` | `false` | Registers `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\RayMOB` with `--minimized` |
+| `system.launch_at_startup` | `bool` | `false` | Registers `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\SnapMOB` with `--minimized` |
 
 ### Local Data Paths
 
 | Path | Contents |
 | :--- | :--- |
-| `%APPDATA%\RayMOB\config.toml` | Application configuration |
-| `%LOCALAPPDATA%\RayMOB\history.db` | Encrypted SQLite clipboard database (`WAL` mode) |
-| `%LOCALAPPDATA%\RayMOB\blobs\` | Encrypted binary image payloads and `.thumb.enc` thumbnails |
-| `%LOCALAPPDATA%\RayMOB\icons\` | Cached 32×32 source-application icons |
-| `%LOCALAPPDATA%\RayMOB\link_previews\` | Cached website favicons and Open Graph link previews |
-| `%LOCALAPPDATA%\RayMOB\master.key` | Windows DPAPI-sealed master encryption key |
+| `%APPDATA%\SnapMOB\config.toml` | Application configuration |
+| `%LOCALAPPDATA%\SnapMOB\history.db` | Encrypted SQLite clipboard database (`WAL` mode) |
+| `%LOCALAPPDATA%\SnapMOB\blobs\` | Encrypted binary image payloads and `.thumb.enc` thumbnails |
+| `%LOCALAPPDATA%\SnapMOB\icons\` | Cached 32×32 source-application icons |
+| `%LOCALAPPDATA%\SnapMOB\link_previews\` | Cached website favicons and Open Graph link previews |
+| `%LOCALAPPDATA%\SnapMOB\master.key` | Windows DPAPI-sealed master encryption key |
 
 ## Keyboard Shortcuts
 
@@ -155,9 +155,9 @@ Standard Windows text-editing keys (`Ctrl+X`, `Ctrl+C`, `Ctrl+V`, `Ctrl+A`, `Hom
 
 ## Security and Offline Posture
 
-- **Local-first storage and optional Link Previews**: Clipboard history stays 100% local and encrypted on your Windows user profile, and RayMOB sends no telemetry. Optional Link Previews (`privacy.fetch_link_previews`, on by default) fetches public HTTPS favicons and Open Graph metadata with SSRF, private-IP, and sensitive-URL guards, and can be disabled in Settings for strict zero-network operation.
+- **Local-first storage and optional Link Previews**: Clipboard history stays 100% local and encrypted on your Windows user profile, and SnapMOB sends no telemetry. Optional Link Previews (`privacy.fetch_link_previews`, on by default) fetches public HTTPS favicons and Open Graph metadata with SSRF, private-IP, and sensitive-URL guards, and can be disabled in Settings for strict zero-network operation.
 - **At-rest encryption**: Encrypts clipboard payloads and image blobs with ChaCha20-Poly1305 using a per-user random key sealed by Windows DPAPI (`CRYPTPROTECT_UI_FORBIDDEN`).
-- **Isolated `unsafe` surface**: Limits Win32 FFI to `raymob-platform` behind RAII guards and panic-safe callbacks; all other workspace crates forbid `unsafe`.
+- **Isolated `unsafe` surface**: Limits Win32 FFI to `snapmob-platform` behind RAII guards and panic-safe callbacks; all other workspace crates forbid `unsafe`.
 
 ## License
 

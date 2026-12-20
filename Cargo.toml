@@ -1,9 +1,9 @@
 [workspace]
 members = [
-    "crates/raymob-core",
-    "crates/raymob-storage",
-    "crates/raymob-platform",
-    "crates/raymob",
+    "crates/snapmob-core",
+    "crates/snapmob-storage",
+    "crates/snapmob-platform",
+    "crates/snapmob",
     "xtask",
 ]
 resolver = "3"

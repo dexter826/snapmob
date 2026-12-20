@@ -1,0 +1,27 @@
+[package]
+name = "snapmob-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+atomicwrites = "0.4"
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+getrandom = { version = "0.3", features = ["std"] }
+hex = "0.4"
+hkdf = "0.12"
+lru = "0.16"
+parking_lot.workspace = true
+png = "0.18"
+snapmob-core = { path = "../snapmob-core" }
+rusqlite = { version = "0.37", features = ["bundled", "limits"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+tempfile = "3"
+thiserror.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

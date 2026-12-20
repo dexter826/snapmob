@@ -56,18 +56,18 @@ mod tests {
     #[test]
     fn test_build_wix_args_includes_required_defines_and_output() {
         let args = build_wix_args(
-            Path::new("packaging/wix/raymob.wxs"),
+            Path::new("packaging/wix/snapmob.wxs"),
             "0.2.0",
-            Path::new("target/msi/stage/raymob.exe"),
-            Path::new("assets/icons/raymob.ico"),
+            Path::new("target/msi/stage/snapmob.exe"),
+            Path::new("assets/icons/snapmob.ico"),
             Path::new("packaging/wix/License.rtf"),
-            Path::new("target/msi/RayMOB-0.2.0-x64.msi"),
+            Path::new("target/msi/SnapMOB-0.2.0-x64.msi"),
         );
         assert_eq!(
             args,
             vec![
                 "build",
-                "packaging/wix/raymob.wxs",
+                "packaging/wix/snapmob.wxs",
                 "-arch",
                 "x64",
                 "-ext",
@@ -77,13 +77,13 @@ mod tests {
                 "-d",
                 "Version=0.2.0",
                 "-d",
-                "BinaryPath=target/msi/stage/raymob.exe",
+                "BinaryPath=target/msi/stage/snapmob.exe",
                 "-d",
-                "IconPath=assets/icons/raymob.ico",
+                "IconPath=assets/icons/snapmob.ico",
                 "-d",
                 "LicenseRtfPath=packaging/wix/License.rtf",
                 "-o",
-                "target/msi/RayMOB-0.2.0-x64.msi",
+                "target/msi/SnapMOB-0.2.0-x64.msi",
             ]
         );
     }

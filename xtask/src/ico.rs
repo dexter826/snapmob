@@ -82,14 +82,14 @@ mod tests {
     use crate::{ICON_RELATIVE_PATH, workspace_root};
 
     #[test]
-    fn test_raymob_ico_contains_all_required_resolutions() {
+    fn test_snapmob_ico_contains_all_required_resolutions() {
         let root = workspace_root().expect("workspace root");
-        let ico_bytes = fs::read(root.join(ICON_RELATIVE_PATH)).expect("read raymob.ico");
+        let ico_bytes = fs::read(root.join(ICON_RELATIVE_PATH)).expect("read snapmob.ico");
         let resolutions = parse_ico_resolutions(&ico_bytes).expect("parse ICO directory");
         for required in REQUIRED_ICO_SIZES {
             assert!(
                 resolutions.contains(&(required, required)),
-                "missing {required}x{required} in raymob.ico; found {resolutions:?}"
+                "missing {required}x{required} in snapmob.ico; found {resolutions:?}"
             );
         }
     }

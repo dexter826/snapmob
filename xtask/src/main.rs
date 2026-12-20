@@ -14,9 +14,9 @@ use std::{
 
 use anyhow::{Context as _, Result, bail};
 
-pub(crate) const ICON_RELATIVE_PATH: &str = "assets/icons/raymob.ico";
+pub(crate) const ICON_RELATIVE_PATH: &str = "assets/icons/snapmob.ico";
 pub(crate) const STAGE_DIR: &str = "target/msi/stage";
-const WXS_RELATIVE_PATH: &str = "packaging/wix/raymob.wxs";
+const WXS_RELATIVE_PATH: &str = "packaging/wix/snapmob.wxs";
 const LICENSE_RTF_RELATIVE_PATH: &str = "packaging/wix/License.rtf";
 
 fn main() -> Result<()> {
@@ -117,9 +117,9 @@ fn run_msi(root: &Path) -> Result<()> {
     let cargo = PathBuf::from(cargo_program());
     run_command(
         &cargo,
-        &["build", "--locked", "--release", "-p", "raymob"],
+        &["build", "--locked", "--release", "-p", "snapmob"],
         root,
-        "cargo build --locked --release -p raymob",
+        "cargo build --locked --release -p snapmob",
     )?;
 
     let staged_exe = stage_release_binary(root)?;
@@ -132,8 +132,8 @@ fn run_msi(root: &Path) -> Result<()> {
     fs::create_dir_all(&msi_dir)
         .with_context(|| format!("could not create {}", msi_dir.display()))?;
 
-    let output_msi = PathBuf::from(format!("target/msi/RayMOB-{version}-x64.msi"));
-    let staged_exe_rel = PathBuf::from(format!("{STAGE_DIR}/raymob.exe"));
+    let output_msi = PathBuf::from(format!("target/msi/SnapMOB-{version}-x64.msi"));
+    let staged_exe_rel = PathBuf::from(format!("{STAGE_DIR}/snapmob.exe"));
     let wix_args = wix::build_wix_args(
         Path::new(WXS_RELATIVE_PATH),
         &version,
@@ -179,10 +179,10 @@ fn read_workspace_version(cargo_toml_content: &str) -> Result<String> {
 }
 
 fn stage_release_binary(root: &Path) -> Result<PathBuf> {
-    let release_exe = root.join("target/release/raymob.exe");
+    let release_exe = root.join("target/release/snapmob.exe");
     if !release_exe.is_file() {
         bail!(
-            "release binary not found at {}; build raymob first",
+            "release binary not found at {}; build snapmob first",
             release_exe.display()
         );
     }
@@ -191,7 +191,7 @@ fn stage_release_binary(root: &Path) -> Result<PathBuf> {
     fs::create_dir_all(&stage_dir)
         .with_context(|| format!("could not create staging directory {}", stage_dir.display()))?;
 
-    let staged_exe = stage_dir.join("raymob.exe");
+    let staged_exe = stage_dir.join("snapmob.exe");
     fs::copy(&release_exe, &staged_exe).with_context(|| {
         format!(
             "could not copy {} to {}",

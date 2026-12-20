@@ -13,7 +13,7 @@ use self::xml::{
 };
 use crate::{STAGE_DIR, run_command};
 
-const MANIFEST_RELATIVE_PATH: &str = "assets/manifest/raymob.exe.manifest";
+const MANIFEST_RELATIVE_PATH: &str = "assets/manifest/snapmob.exe.manifest";
 
 pub(crate) fn locate_mt_exe() -> Result<PathBuf> {
     if let Some(found) = find_executable_on_path("mt.exe") {
@@ -97,7 +97,7 @@ pub(crate) fn embed_and_verify_manifest(
         .context("could not synchronize application manifest version")?;
 
     let stage_dir = root.join(STAGE_DIR);
-    let staged_manifest_path = stage_dir.join("raymob.exe.manifest");
+    let staged_manifest_path = stage_dir.join("snapmob.exe.manifest");
     fs::write(&staged_manifest_path, synced_manifest).with_context(|| {
         format!(
             "could not write staged manifest to {}",
@@ -143,12 +143,12 @@ fn validate_embedded_manifest_xml(xml: &str, expected_version: &str) -> Result<(
     let identities = collect_assembly_identities(&clean)?;
 
     let has_app_identity = identities.iter().any(|attrs| {
-        attr_value(attrs, "name") == Some("MOB.RayMOB")
+        attr_value(attrs, "name") == Some("MOB.SnapMOB")
             && attr_value(attrs, "version") == Some(expected_quad.as_str())
     });
     if !has_app_identity {
         bail!(
-            "embedded manifest is missing <assemblyIdentity> with name=\"MOB.RayMOB\" \
+            "embedded manifest is missing <assemblyIdentity> with name=\"MOB.SnapMOB\" \
              and version=\"{expected_quad}\""
         );
     }
@@ -179,11 +179,11 @@ fn synchronize_manifest_version(manifest_xml: &str, version: &str) -> Result<Str
 
     for tag in tags {
         let attrs = parse_xml_attributes(&manifest_xml[tag.attr_start..tag.attr_end])?;
-        if attr_value(&attrs, "name") == Some("MOB.RayMOB") {
+        if attr_value(&attrs, "name") == Some("MOB.SnapMOB") {
             let ver_attr = attrs
                 .iter()
                 .find(|attr| attr.name == "version")
-                .context("MOB.RayMOB <assemblyIdentity> is missing version attribute")?;
+                .context("MOB.SnapMOB <assemblyIdentity> is missing version attribute")?;
             replacement_span = Some((
                 tag.attr_start + ver_attr.val_start,
                 tag.attr_start + ver_attr.val_end,
@@ -193,7 +193,7 @@ fn synchronize_manifest_version(manifest_xml: &str, version: &str) -> Result<Str
     }
 
     let (start, end) = replacement_span
-        .context("manifest is missing <assemblyIdentity> with name=\"MOB.RayMOB\"")?;
+        .context("manifest is missing <assemblyIdentity> with name=\"MOB.SnapMOB\"")?;
     let mut updated = String::with_capacity(manifest_xml.len() + expected_quad.len());
     updated.push_str(&manifest_xml[..start]);
     updated.push_str(&expected_quad);
@@ -219,7 +219,7 @@ mod tests {
 
     const SAMPLE_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-    <assemblyIdentity type="win32" name="MOB.RayMOB" version="0.1.0.0" processorArchitecture="amd64" />
+    <assemblyIdentity type="win32" name="MOB.SnapMOB" version="0.1.0.0" processorArchitecture="amd64" />
     <dependency>
         <dependentAssembly>
             <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls"
@@ -275,10 +275,10 @@ mod tests {
         validate_embedded_manifest_xml(&synced_repo, env!("CARGO_PKG_VERSION"))
             .expect("repo manifest synced to workspace version passes");
 
-        let missing_identity = SAMPLE_MANIFEST.replace("MOB.RayMOB", "Other.App");
+        let missing_identity = SAMPLE_MANIFEST.replace("MOB.SnapMOB", "Other.App");
         assert!(
             validate_embedded_manifest_xml(&missing_identity, "0.1.0").is_err(),
-            "missing MOB.RayMOB must fail"
+            "missing MOB.SnapMOB must fail"
         );
 
         let wrong_version = SAMPLE_MANIFEST.replace("0.1.0.0", "0.2.0.0");
@@ -302,7 +302,7 @@ mod tests {
 
     #[test]
     fn test_validate_embedded_manifest_rejects_swapped_commented_wrong_tag_and_malformed_xml() {
-        // 1. Swapped versions across MOB.RayMOB and Microsoft.Windows.Common-Controls.
+        // 1. Swapped versions across MOB.SnapMOB and Microsoft.Windows.Common-Controls.
         let swapped = SAMPLE_MANIFEST
             .replace("version=\"0.1.0.0\"", "version=\"TEMP_VER\"")
             .replace("version=\"6.0.0.0\"", "version=\"0.1.0.0\"")
@@ -314,12 +314,12 @@ mod tests {
 
         // 2. Commented-out identity or dpiAwareness must be ignored and fail validation.
         let commented_identity = SAMPLE_MANIFEST.replace(
-            "<assemblyIdentity type=\"win32\" name=\"MOB.RayMOB\" version=\"0.1.0.0\" processorArchitecture=\"amd64\" />",
-            "<!-- <assemblyIdentity type=\"win32\" name=\"MOB.RayMOB\" version=\"0.1.0.0\" processorArchitecture=\"amd64\" /> -->",
+            "<assemblyIdentity type=\"win32\" name=\"MOB.SnapMOB\" version=\"0.1.0.0\" processorArchitecture=\"amd64\" />",
+            "<!-- <assemblyIdentity type=\"win32\" name=\"MOB.SnapMOB\" version=\"0.1.0.0\" processorArchitecture=\"amd64\" /> -->",
         );
         assert!(
             validate_embedded_manifest_xml(&commented_identity, "0.1.0").is_err(),
-            "commented-out MOB.RayMOB identity must fail"
+            "commented-out MOB.SnapMOB identity must fail"
         );
 
         let commented_dpi = SAMPLE_MANIFEST.replace(
