@@ -7,7 +7,11 @@ use gpui::{
 use gpui_component::input::{Input, InputState};
 use raymob_core::domain::{ClipItem, ContentType};
 
-use crate::ui::{components::footer_bar::keycap, theme::ThemePalette};
+use crate::ui::{
+    assets::{UiIcon, render_icon},
+    components::footer_bar::keycap,
+    theme::ThemePalette,
+};
 
 pub type ActionExecuteCallback = Rc<dyn Fn(ActionKind, &mut Window, &mut App)>;
 
@@ -27,6 +31,7 @@ pub enum ActionKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActionDescriptor {
     pub kind: ActionKind,
+    pub icon: UiIcon,
     pub label: String,
     pub shortcut: Option<&'static str>,
     pub is_destructive: bool,
@@ -35,11 +40,13 @@ pub struct ActionDescriptor {
 impl ActionDescriptor {
     fn standard(
         kind: ActionKind,
+        icon: UiIcon,
         label: impl Into<String>,
         shortcut: Option<&'static str>,
     ) -> Self {
         Self {
             kind,
+            icon,
             label: label.into(),
             shortcut,
             is_destructive: false,
@@ -48,11 +55,13 @@ impl ActionDescriptor {
 
     fn destructive(
         kind: ActionKind,
+        icon: UiIcon,
         label: impl Into<String>,
         shortcut: Option<&'static str>,
     ) -> Self {
         Self {
             kind,
+            icon,
             label: label.into(),
             shortcut,
             is_destructive: true,
@@ -72,11 +81,13 @@ pub fn build_context_actions(item: &ClipItem, active_app_name: &str) -> Vec<Acti
     let mut actions = Vec::with_capacity(8);
     actions.push(ActionDescriptor::standard(
         ActionKind::PasteDefault,
+        UiIcon::Paste,
         paste_label,
         Some("Enter"),
     ));
     actions.push(ActionDescriptor::standard(
         ActionKind::CopyToClipboard,
+        UiIcon::Copy,
         "Copy to Clipboard",
         Some("Ctrl+Enter"),
     ));
@@ -85,11 +96,13 @@ pub fn build_context_actions(item: &ClipItem, active_app_name: &str) -> Vec<Acti
         ContentType::File => {
             actions.push(ActionDescriptor::standard(
                 ActionKind::PasteFilePaths,
+                UiIcon::Paste,
                 "Paste File Paths",
                 Some("Shift+Enter"),
             ));
             actions.push(ActionDescriptor::standard(
                 ActionKind::RevealInExplorer,
+                UiIcon::Folder,
                 "Reveal in Explorer",
                 None,
             ));
@@ -97,6 +110,7 @@ pub fn build_context_actions(item: &ClipItem, active_app_name: &str) -> Vec<Acti
         ContentType::Link => {
             actions.push(ActionDescriptor::standard(
                 ActionKind::OpenInBrowser,
+                UiIcon::ExternalLink,
                 "Open in Browser",
                 None,
             ));
@@ -111,21 +125,25 @@ pub fn build_context_actions(item: &ClipItem, active_app_name: &str) -> Vec<Acti
     };
     actions.push(ActionDescriptor::standard(
         ActionKind::TogglePin,
+        UiIcon::Pin,
         pin_label,
         Some("Ctrl+Shift+P"),
     ));
     actions.push(ActionDescriptor::destructive(
         ActionKind::DeleteEntry,
+        UiIcon::Trash,
         "Delete Entry",
         Some("Ctrl+Delete"),
     ));
     actions.push(ActionDescriptor::destructive(
         ActionKind::DeleteAllEntries,
+        UiIcon::Trash,
         "Delete All Entries",
         Some("Ctrl+Shift+Delete"),
     ));
     actions.push(ActionDescriptor::standard(
         ActionKind::OpenSettings,
+        UiIcon::Settings,
         "Settings...",
         Some("Ctrl+,"),
     ));
@@ -139,12 +157,14 @@ pub fn build_empty_context_actions(has_any_items: bool) -> Vec<ActionDescriptor>
     if has_any_items {
         actions.push(ActionDescriptor::destructive(
             ActionKind::DeleteAllEntries,
+            UiIcon::Trash,
             "Delete All Entries",
             Some("Ctrl+Shift+Delete"),
         ));
     }
     actions.push(ActionDescriptor::standard(
         ActionKind::OpenSettings,
+        UiIcon::Settings,
         "Settings...",
         Some("Ctrl+,"),
     ));
@@ -354,13 +374,11 @@ pub fn render_action_panel(
                         .items_center()
                         .gap_1()
                         .bg(palette.surface)
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.text_muted)
-                                .pl_1()
-                                .child("⌕"),
-                        )
+                        .child(div().pl_1().flex().items_center().child(render_icon(
+                            UiIcon::Search,
+                            13.0,
+                            palette.text_muted,
+                        )))
                         .child(
                             div()
                                 .flex_1()
@@ -412,17 +430,26 @@ fn render_action_row(
             div()
                 .flex_1()
                 .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .text_xs()
-                .font_weight(if is_highlighted {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(text_color)
-                .child(action.label.clone()),
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(render_icon(action.icon, 14.0, text_color))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_xs()
+                        .font_weight(if is_highlighted {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(text_color)
+                        .child(action.label.clone()),
+                ),
         )
         .when_some(action.shortcut, |el, shortcut| {
             el.child(keycap(shortcut, palette))

@@ -9,7 +9,10 @@ use raymob_core::{
     services::SearchSectionKind,
 };
 
-use crate::ui::theme::ThemePalette;
+use crate::ui::{
+    assets::{UiIcon, content_type_icon, render_icon},
+    theme::ThemePalette,
+};
 
 /// Uniform height shared by both section headers and clip rows (required by GPUI `uniform_list`).
 pub const LIST_ROW_HEIGHT_PX: f32 = 34.0;
@@ -243,18 +246,6 @@ pub const fn section_title(kind: SearchSectionKind) -> &'static str {
     }
 }
 
-#[must_use]
-const fn type_glyph(content_type: ContentType) -> &'static str {
-    match content_type {
-        ContentType::Text => "T",
-        ContentType::Link => "L",
-        ContentType::Email => "@",
-        ContentType::Color => "C",
-        ContentType::Image => "I",
-        ContentType::File => "F",
-    }
-}
-
 pub fn render_section_header(kind: SearchSectionKind, palette: &ThemePalette) -> impl IntoElement {
     div()
         .h(px(LIST_ROW_HEIGHT_PX))
@@ -274,10 +265,10 @@ pub fn render_section_header(kind: SearchSectionKind, palette: &ThemePalette) ->
 
 fn render_entry_icon(
     entry: &ClipListEntry,
+    is_selected: bool,
     media: &ListMediaMaps<'_>,
     palette: &ThemePalette,
 ) -> gpui::Div {
-    let badge_color = palette.badge_color(entry.content_type);
     if entry.content_type == ContentType::Image
         && let Some(thumb) = entry
             .image_blob_id
@@ -324,26 +315,36 @@ fn render_entry_icon(
             .w(px(20.0))
             .h(px(20.0))
             .flex_shrink_0()
-            .rounded(px(4.0))
-            .bg(rgba(u32::from_be_bytes([r, g, b, a])))
-            .border_1()
-            .border_color(palette.border)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(18.0))
+                    .h(px(18.0))
+                    .rounded(px(4.0))
+                    .bg(rgba(u32::from_be_bytes([r, g, b, a])))
+                    .border_1()
+                    .border_color(palette.border),
+            )
     } else {
+        let icon_color = if is_selected {
+            palette.text_primary
+        } else {
+            palette.text_secondary
+        };
         div()
             .w(px(20.0))
             .h(px(20.0))
             .flex_shrink_0()
-            .rounded(px(4.0))
-            .bg(badge_color.opacity(0.18))
-            .border_1()
-            .border_color(badge_color.opacity(0.35))
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(10.0))
-            .font_weight(FontWeight::BOLD)
-            .text_color(badge_color)
-            .child(type_glyph(entry.content_type))
+            .child(render_icon(
+                content_type_icon(entry.content_type),
+                16.0,
+                icon_color,
+            ))
     }
 }
 
@@ -354,7 +355,7 @@ pub fn render_entry_row(
     media: &ListMediaMaps<'_>,
     palette: &ThemePalette,
 ) -> gpui::Stateful<gpui::Div> {
-    let badge = render_entry_icon(entry, media, palette);
+    let badge = render_entry_icon(entry, is_selected, media, palette);
 
     let row_bg = if is_selected {
         palette.selection_bg
@@ -413,18 +414,7 @@ pub fn render_entry_row(
                         .child(label),
                 )
                 .when(entry.is_pinned, |el| {
-                    el.child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(palette.accent.opacity(0.16))
-                            .text_size(px(9.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette.accent)
-                            .child("PIN"),
-                    )
+                    el.child(render_icon(UiIcon::Pin, 12.0, palette.accent))
                 }),
         )
 }

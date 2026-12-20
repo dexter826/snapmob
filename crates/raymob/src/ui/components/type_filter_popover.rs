@@ -4,9 +4,13 @@ use gpui::{
     App, ClickEvent, FontWeight, IntoElement, MouseButton, MouseDownEvent, ParentElement, Styled,
     Window, div, prelude::*, px,
 };
-use raymob_core::domain::{ContentType, TypeFilter};
+use raymob_core::domain::TypeFilter;
 
-use crate::ui::{components::search_bar::type_filter_label, theme::ThemePalette};
+use crate::ui::{
+    assets::{UiIcon, render_icon, type_filter_icon},
+    components::search_bar::type_filter_label,
+    theme::ThemePalette,
+};
 
 pub type FilterSelectCallback = Rc<dyn Fn(TypeFilter, &mut Window, &mut App)>;
 
@@ -117,7 +121,13 @@ fn render_filter_option_row(
     } else {
         gpui::transparent_black()
     };
-    let dot_color = filter_dot_color(option, palette);
+    let icon_color = if is_active {
+        palette.accent
+    } else if is_highlighted {
+        palette.text_primary
+    } else {
+        palette.text_secondary
+    };
     let hover = palette.hover_bg;
 
     div()
@@ -140,7 +150,7 @@ fn render_filter_option_row(
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(dot_color))
+                .child(render_icon(type_filter_icon(option), 14.0, icon_color))
                 .child(
                     div()
                         .text_xs()
@@ -158,26 +168,8 @@ fn render_filter_option_row(
                 ),
         )
         .when(is_active, |el| {
-            el.child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(palette.accent)
-                    .child("✓"),
-            )
+            el.child(render_icon(UiIcon::Check, 13.0, palette.accent))
         })
-}
-
-const fn filter_dot_color(option: TypeFilter, palette: &ThemePalette) -> gpui::Hsla {
-    match option {
-        TypeFilter::All => palette.accent,
-        TypeFilter::Text => palette.badge_color(ContentType::Text),
-        TypeFilter::Image => palette.badge_color(ContentType::Image),
-        TypeFilter::File => palette.badge_color(ContentType::File),
-        TypeFilter::Link => palette.badge_color(ContentType::Link),
-        TypeFilter::Email => palette.badge_color(ContentType::Email),
-        TypeFilter::Color => palette.badge_color(ContentType::Color),
-    }
 }
 
 #[cfg(test)]

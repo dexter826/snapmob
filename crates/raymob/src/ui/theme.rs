@@ -1,6 +1,6 @@
 use gpui::{App, Hsla, hsla};
 use gpui_component::{Theme, ThemeMode as GpuiThemeMode};
-use raymob_core::{config::ThemeMode, domain::ContentType};
+use raymob_core::config::ThemeMode;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ThemePalette {
@@ -18,12 +18,8 @@ pub struct ThemePalette {
     pub accent: Hsla,
     pub danger: Hsla,
     pub warning: Hsla,
-    pub badge_text: Hsla,
     pub badge_link: Hsla,
     pub badge_email: Hsla,
-    pub badge_color: Hsla,
-    pub badge_image: Hsla,
-    pub badge_file: Hsla,
 }
 
 impl ThemePalette {
@@ -58,12 +54,8 @@ impl ThemePalette {
             accent: hsla(212.0 / 360.0, 0.92, 0.62, 1.0),
             danger: hsla(0.0, 0.78, 0.62, 1.0),
             warning: hsla(38.0 / 360.0, 0.92, 0.56, 1.0),
-            badge_text: hsla(215.0 / 360.0, 0.16, 0.64, 1.0),
             badge_link: hsla(206.0 / 360.0, 0.88, 0.60, 1.0),
             badge_email: hsla(168.0 / 360.0, 0.68, 0.52, 1.0),
-            badge_color: hsla(332.0 / 360.0, 0.78, 0.62, 1.0),
-            badge_image: hsla(142.0 / 360.0, 0.62, 0.54, 1.0),
-            badge_file: hsla(34.0 / 360.0, 0.86, 0.58, 1.0),
         }
     }
 
@@ -84,12 +76,8 @@ impl ThemePalette {
             accent: hsla(212.0 / 360.0, 0.84, 0.46, 1.0),
             danger: hsla(0.0, 0.72, 0.48, 1.0),
             warning: hsla(34.0 / 360.0, 0.90, 0.42, 1.0),
-            badge_text: hsla(215.0 / 360.0, 0.18, 0.42, 1.0),
             badge_link: hsla(208.0 / 360.0, 0.84, 0.44, 1.0),
             badge_email: hsla(168.0 / 360.0, 0.70, 0.36, 1.0),
-            badge_color: hsla(332.0 / 360.0, 0.72, 0.48, 1.0),
-            badge_image: hsla(142.0 / 360.0, 0.60, 0.36, 1.0),
-            badge_file: hsla(30.0 / 360.0, 0.86, 0.42, 1.0),
         }
     }
 
@@ -100,18 +88,6 @@ impl ThemePalette {
             self.surface.opacity(alpha)
         } else {
             self.surface
-        }
-    }
-
-    #[must_use]
-    pub const fn badge_color(&self, content_type: ContentType) -> Hsla {
-        match content_type {
-            ContentType::Text => self.badge_text,
-            ContentType::Link => self.badge_link,
-            ContentType::Email => self.badge_email,
-            ContentType::Color => self.badge_color,
-            ContentType::Image => self.badge_image,
-            ContentType::File => self.badge_file,
         }
     }
 

@@ -1,10 +1,11 @@
 use gpui::{
-    App, ClickEvent, FontWeight, IntoElement, ParentElement, Styled, Window, div, prelude::*, px,
+    App, ClickEvent, FontWeight, IntoElement, ObjectFit, ParentElement, Styled, StyledImage,
+    Window, div, img, prelude::*, px,
 };
 
 use crate::{
     coordinator::{NotificationKind, UiNotification},
-    ui::theme::ThemePalette,
+    ui::{assets::brand_icon_render_image, theme::ThemePalette},
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -114,21 +115,32 @@ fn render_notification_pill(notice: &UiNotification, palette: &ThemePalette) -> 
 }
 
 fn render_brand_status(is_paused: bool, palette: &ThemePalette) -> impl IntoElement {
+    let brand_mark = if let Some(brand_img) = brand_icon_render_image() {
+        img(brand_img)
+            .w(px(16.0))
+            .h(px(16.0))
+            .object_fit(ObjectFit::Contain)
+            .flex_shrink_0()
+            .when(is_paused, |el| el.opacity(0.65))
+            .into_any_element()
+    } else {
+        div()
+            .w(px(16.0))
+            .h(px(16.0))
+            .rounded(px(3.0))
+            .bg(if is_paused {
+                palette.warning
+            } else {
+                palette.accent
+            })
+            .into_any_element()
+    };
+
     div()
         .flex()
         .items_center()
         .gap_2()
-        .child(
-            div()
-                .w(px(7.0))
-                .h(px(7.0))
-                .rounded(px(2.0))
-                .bg(if is_paused {
-                    palette.warning
-                } else {
-                    palette.accent
-                }),
-        )
+        .child(brand_mark)
         .child(
             div()
                 .text_size(px(11.5))

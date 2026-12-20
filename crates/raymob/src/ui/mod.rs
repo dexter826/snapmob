@@ -4,6 +4,7 @@ use gpui::RenderImage;
 use image::{Frame, RgbaImage as ImageRgbaBuffer};
 use raymob_core::domain::RgbaImage;
 
+pub mod assets;
 pub mod components;
 pub mod theme;
 pub mod views;

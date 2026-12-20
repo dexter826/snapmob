@@ -24,7 +24,7 @@ use raymob_storage::{StorageRecovery, open_or_recover_storage};
 use crate::{
     coordinator::{AppCoordinator, CoordinatorInit, UiCommand, UiNotification},
     tray::{OpenPopup, OpenSettings, QuitApp, TogglePause, TogglePopup, TrayController},
-    ui::{theme::ThemePalette, views::main_popup::MainPopupView},
+    ui::{assets::EmbeddedAssets, theme::ThemePalette, views::main_popup::MainPopupView},
 };
 
 pub(super) struct DesktopState {
@@ -132,15 +132,17 @@ pub fn run() -> Result<()> {
         start_minimized,
     };
 
-    Application::new().run(move |cx| {
-        cx.spawn(async move |cx| {
-            if let Err(error) = setup(boot, cx) {
-                show_error(&format!("Could not start RayMOB:\n{error:#}"));
-                let _ = cx.update(|cx| cx.quit());
-            }
-        })
-        .detach();
-    });
+    Application::new()
+        .with_assets(EmbeddedAssets)
+        .run(move |cx| {
+            cx.spawn(async move |cx| {
+                if let Err(error) = setup(boot, cx) {
+                    show_error(&format!("Could not start RayMOB:\n{error:#}"));
+                    let _ = cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
+        });
 
     Ok(())
 }
