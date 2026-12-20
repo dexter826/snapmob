@@ -569,16 +569,12 @@ impl WorkerState<'_> {
         if candidate != prev
             && let Err(err) = ConfigStore::save_atomic(&self.config_path, &candidate)
         {
-            if rebind_succeeded {
-                let _ = self.rebind_hotkey(&prev.hotkey);
-            }
-            if startup_changed {
-                let _ = self.apply_startup_toggle(prev.system.launch_at_startup);
-            }
+            let rollback_errors =
+                self.rollback_config_side_effects(&prev, rebind_succeeded, startup_changed);
             self.publish_config();
-            self.emit(UiEvent::Notification(UiNotification::error(format!(
-                "Could not save settings: {err}"
-            ))));
+            self.emit(UiEvent::Notification(UiNotification::error(
+                format_save_failure_message(&err, &rollback_errors),
+            )));
             return;
         }
 
@@ -608,6 +604,34 @@ impl WorkerState<'_> {
             UiNotification::info("Settings saved")
         };
         self.emit(UiEvent::Notification(notice));
+    }
+
+    fn rollback_config_side_effects(
+        &self,
+        prev: &Config,
+        rebind_succeeded: bool,
+        startup_changed: bool,
+    ) -> Vec<String> {
+        let mut rollback_errors = Vec::new();
+        if rebind_succeeded && let Err(rollback_err) = self.rebind_hotkey(&prev.hotkey) {
+            tracing::warn!(
+                "failed to roll back global hotkey after config save error: {rollback_err}"
+            );
+            rollback_errors.push(format!(
+                "could not restore previous global hotkey: {rollback_err}"
+            ));
+        }
+        if startup_changed
+            && let Err(rollback_err) = self.apply_startup_toggle(prev.system.launch_at_startup)
+        {
+            tracing::warn!(
+                "failed to roll back Windows startup setting after config save error: {rollback_err}"
+            );
+            rollback_errors.push(format!(
+                "could not restore previous startup setting: {rollback_err}"
+            ));
+        }
+        rollback_errors
     }
 
     fn rebind_hotkey(&self, chord: &raymob_core::domain::HotkeyChord) -> Result<bool, String> {
@@ -1307,6 +1331,20 @@ fn run_worker_loop<B: WorkerBackend>(
     }
 }
 
+fn format_save_failure_message(
+    save_err: &dyn std::fmt::Display,
+    rollback_errors: &[String],
+) -> String {
+    if rollback_errors.is_empty() {
+        format!("Could not save settings: {save_err}")
+    } else {
+        format!(
+            "Could not save settings: {save_err} (rollback warning: {})",
+            rollback_errors.join("; ")
+        )
+    }
+}
+
 #[must_use]
 pub fn now_unix_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -1923,39 +1961,25 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_settings_retention_change_triggers_immediate_retention_flush() {
-        use std::path::PathBuf;
-
-        use raymob_core::config::{Config, ConfigStore};
+    fn build_temp_worker_state<'a>(
+        data_dir: std::path::PathBuf,
+        config_path: std::path::PathBuf,
+        config: raymob_core::config::Config,
+        events_tx: &'a Sender<UiEvent>,
+        shutdown_rx: &'a Receiver<()>,
+        shutdown_flag: &'a AtomicBool,
+    ) -> super::WorkerState<'a> {
         use raymob_platform::{
             SelfWriteSuppressor, WinAppInfoProvider, WinPasteEngine, WinShellLauncher,
         };
         use raymob_storage::open_or_recover_storage;
 
-        use super::{DEFAULT_RETENTION_BURST_CAP, WorkerState};
-
-        let unique = format!("raymob-t8-ret-{}-{}", std::process::id(), now_unix_ms());
-        let root = std::env::temp_dir().join(unique);
-        let data_dir = root.join("data");
-        let config_path = root.join("config.toml");
-        std::fs::create_dir_all(&data_dir).expect("create temp data dir");
-
         let storage = open_or_recover_storage(&data_dir, &TestSecretStore).expect("open storage");
-        let mut config = Config::default();
-        config.history.retention_days = 90;
-        config.history.max_items = 100;
-        ConfigStore::save_atomic(&config_path, &config).expect("save initial config");
-
-        let (events_tx, events_rx) = bounded(64);
-        let (_shutdown_tx, shutdown_rx) = bounded(1);
-        let shutdown_flag = AtomicBool::new(false);
         let suppressor = Arc::new(SelfWriteSuppressor::new());
-
-        let mut worker = WorkerState {
-            data_dir: data_dir.clone(),
-            config_path: config_path.clone(),
-            config: config.clone(),
+        super::WorkerState {
+            data_dir,
+            config_path,
+            config,
             service: Some(ClipboardService::new(storage.repo, storage.blobs)),
             icons: storage.icons,
             crypto: storage.crypto,
@@ -1969,19 +1993,45 @@ mod tests {
             paused: Arc::new(AtomicBool::new(false)),
             query: String::new(),
             filter: raymob_core::domain::TypeFilter::All,
-            // Huge trailing delay so retention can ONLY run if UpdateConfig flushes immediately.
             retention: RetentionScheduler::new(
                 Duration::from_secs(3600),
-                DEFAULT_RETENTION_BURST_CAP,
+                super::DEFAULT_RETENTION_BURST_CAP,
             ),
-            events_tx: &events_tx,
-            shutdown_rx: &shutdown_rx,
-            shutdown_flag: &shutdown_flag,
-        };
+            events_tx,
+            shutdown_rx,
+            shutdown_flag,
+        }
+    }
+
+    #[test]
+    fn test_settings_retention_change_triggers_immediate_retention_flush() {
+        use raymob_core::config::{Config, ConfigStore};
+
+        let unique = format!("raymob-t8-ret-{}-{}", std::process::id(), now_unix_ms());
+        let root = std::env::temp_dir().join(unique);
+        let data_dir = root.join("data");
+        let config_path = root.join("config.toml");
+        std::fs::create_dir_all(&data_dir).expect("create temp data dir");
+
+        let mut config = Config::default();
+        config.history.retention_days = 90;
+        config.history.max_items = 100;
+        ConfigStore::save_atomic(&config_path, &config).expect("save initial config");
+
+        let (events_tx, events_rx) = bounded(64);
+        let (_shutdown_tx, shutdown_rx) = bounded(1);
+        let shutdown_flag = AtomicBool::new(false);
+        let mut worker = build_temp_worker_state(
+            data_dir,
+            config_path.clone(),
+            config.clone(),
+            &events_tx,
+            &shutdown_rx,
+            &shutdown_flag,
+        );
 
         let base_ms = now_unix_ms();
         let forty_days_ms = 40 * 24 * 60 * 60 * 1_000i64;
-        // Old unpinned entry (40 days ago) and old pinned entry (40 days ago).
         worker.on_clipboard_event(&make_text_event("old-unpinned", base_ms - forty_days_ms));
         worker.on_clipboard_event(&make_text_event("old-pinned", base_ms - forty_days_ms + 10));
         let pinned_id = worker
@@ -1992,7 +2042,6 @@ mod tests {
             .expect("pinned item id");
         worker.on_command(UiCommand::TogglePin { id: pinned_id });
 
-        // Three recent unpinned entries.
         for idx in 0..3i64 {
             worker.on_clipboard_event(&make_text_event(
                 &format!("retention-item-{idx}"),
@@ -2000,11 +2049,8 @@ mod tests {
             ));
         }
         assert_eq!(worker.catalog.total_items(), 5);
-
-        // Drain earlier events before testing UpdateConfig.
         while events_rx.try_recv().is_ok() {}
 
-        // 1) Lowering retention_days to 7 must immediately purge old-unpinned while keeping old-pinned.
         let mut updated_days = config;
         updated_days.history.retention_days = 7;
         worker.on_command(UiCommand::UpdateConfig(updated_days.clone()));
@@ -2014,7 +2060,6 @@ mod tests {
             "lowering retention_days in Settings must purge expired unpinned items immediately"
         );
 
-        // 2) Lowering max_items to 2 must immediately trim to 2 total (1 pinned + 1 newest unpinned).
         let mut updated_max = updated_days;
         updated_max.history.max_items = 2;
         worker.on_command(UiCommand::UpdateConfig(updated_max));
@@ -2037,6 +2082,99 @@ mod tests {
         assert_eq!(persisted.config.history.max_items, 2);
 
         drop(worker);
-        let _ = std::fs::remove_dir_all(PathBuf::from(&root));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_settings_save_failure_rolls_back_config_and_emits_error() {
+        use raymob_core::config::{Config, ThemeMode};
+
+        use super::format_save_failure_message;
+
+        let unique = format!(
+            "raymob-t8-rollback-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let data_dir = root.join("data");
+        // Point config_path at an existing directory so ConfigStore::save_atomic fails deterministically.
+        let unwritable_config_path = root.join("config_is_a_directory");
+        std::fs::create_dir_all(&data_dir).expect("create temp data dir");
+        std::fs::create_dir_all(&unwritable_config_path).expect("create blocking config dir");
+
+        let initial_config = Config::default();
+        let (events_tx, events_rx) = bounded(64);
+        let (_shutdown_tx, shutdown_rx) = bounded(1);
+        let shutdown_flag = AtomicBool::new(false);
+        let mut worker = build_temp_worker_state(
+            data_dir,
+            unwritable_config_path,
+            initial_config.clone(),
+            &events_tx,
+            &shutdown_rx,
+            &shutdown_flag,
+        );
+
+        let base_ms = now_unix_ms();
+        for idx in 0..3i64 {
+            worker.on_clipboard_event(&make_text_event(
+                &format!("keep-item-{idx}"),
+                base_ms + idx * 100,
+            ));
+        }
+        while events_rx.try_recv().is_ok() {}
+
+        let mut attempted = initial_config.clone();
+        attempted.appearance.theme = ThemeMode::Light;
+        attempted.history.max_items = 1;
+        worker.on_command(UiCommand::UpdateConfig(attempted));
+
+        // Config and history must remain unchanged after save failure.
+        assert_eq!(worker.config, initial_config);
+        assert_eq!(
+            worker.catalog.total_items(),
+            3,
+            "failed config save must not run retention with unsaved max_items"
+        );
+
+        let mut saw_rolled_back_config = false;
+        let mut saw_error_notice = false;
+        while let Ok(event) = events_rx.try_recv() {
+            match event {
+                UiEvent::ConfigUpdated { config, .. } => {
+                    assert_eq!(config, initial_config);
+                    saw_rolled_back_config = true;
+                }
+                UiEvent::Notification(notice) => {
+                    assert_eq!(notice.kind, NotificationKind::Error);
+                    assert!(notice.message.starts_with("Could not save settings:"));
+                    saw_error_notice = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_rolled_back_config,
+            "worker must emit UiEvent::ConfigUpdated with rolled-back config"
+        );
+        assert!(
+            saw_error_notice,
+            "worker must emit an error notification on save_atomic failure"
+        );
+
+        // Verify rollback error details are surfaced when rollback itself fails.
+        let msg = format_save_failure_message(
+            &"disk full",
+            &["could not restore previous global hotkey: access denied".to_owned()],
+        );
+        assert!(
+            msg.contains("rollback warning")
+                && msg.contains("could not restore previous global hotkey"),
+            "rollback failure must be surfaced in error message, got: {msg}"
+        );
+
+        drop(worker);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1,7 +1,7 @@
 use std::{collections::HashMap, rc::Rc, sync::Arc};
 
 use gpui::{
-    App, ClickEvent, Context, Entity, Focusable, IntoElement, KeyDownEvent, Modifiers,
+    App, ClickEvent, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent, Modifiers,
     ParentElement, Render, RenderImage, ScrollStrategy, Styled, Subscription,
     UniformListScrollHandle, Window, div, prelude::*, px, relative, uniform_list,
 };
@@ -87,20 +87,42 @@ pub const fn resolve_delete_shortcut(selected: Option<(ClipId, bool)>) -> Delete
     }
 }
 
-/// Resolves `Esc` / `Ctrl+W`: closes any active overlay without hiding the main window,
-/// and hides the window only when already on the base view.
+/// Resolves `Esc` / `Ctrl+W` / backdrop dismiss for the current overlay state.
 #[must_use]
-pub const fn resolve_escape_action(
+pub const fn resolve_overlay_dismiss(
     active_overlay: ActiveOverlay,
+    confirm_return_to_settings: bool,
 ) -> (ActiveOverlay, EscapeOutcome) {
     match active_overlay {
         ActiveOverlay::None => (ActiveOverlay::None, EscapeOutcome::HideWindow),
+        ActiveOverlay::ConfirmDeleteAll if confirm_return_to_settings => {
+            (ActiveOverlay::Settings, EscapeOutcome::CloseOverlay)
+        }
         ActiveOverlay::TypeFilter
         | ActiveOverlay::ActionPanel
         | ActiveOverlay::ConfirmDeletePinned(_)
         | ActiveOverlay::ConfirmDeleteAll
         | ActiveOverlay::Settings => (ActiveOverlay::None, EscapeOutcome::CloseOverlay),
     }
+}
+
+/// Returns whether the Settings page should render behind the current overlay.
+#[must_use]
+pub const fn should_render_settings_body(
+    active_overlay: ActiveOverlay,
+    confirm_return_to_settings: bool,
+) -> bool {
+    matches!(active_overlay, ActiveOverlay::Settings)
+        || (matches!(active_overlay, ActiveOverlay::ConfirmDeleteAll) && confirm_return_to_settings)
+}
+
+/// Resolves `Esc` / `Ctrl+W`: closes any active overlay without hiding the main window,
+/// and hides the window only when already on the base view.
+#[must_use]
+pub const fn resolve_escape_action(
+    active_overlay: ActiveOverlay,
+) -> (ActiveOverlay, EscapeOutcome) {
+    resolve_overlay_dismiss(active_overlay, false)
 }
 
 pub type CommandSender = Rc<dyn Fn(UiCommand)>;
@@ -111,6 +133,7 @@ pub type HideCallback = Rc<dyn Fn(Option<UiCommand>, &mut App)>;
     reason = "UI view tracks independent visibility, pause, and appearance flags"
 )]
 pub struct MainPopupView {
+    focus_handle: FocusHandle,
     search_input: Entity<InputState>,
     action_filter_input: Entity<InputState>,
     action_filter_query: String,
@@ -126,6 +149,8 @@ pub struct MainPopupView {
     type_filter_state: TypeFilterPopoverState,
     action_panel_state: ActionPanelState,
     confirm_dialog_state: Option<ConfirmDialogState>,
+    confirm_return_to_settings: bool,
+    pending_settings_input_sync: bool,
     settings_state: SettingsPanelState,
     config: Config,
     active_hotkey_backend: Option<HotkeyBackendKind>,
@@ -159,6 +184,7 @@ impl MainPopupView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let focus_handle = cx.focus_handle();
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search clipboard history..."));
         let action_filter_input =
@@ -178,6 +204,7 @@ impl MainPopupView {
         let palette = ThemePalette::resolve(appearance.theme, system_is_dark);
 
         Self {
+            focus_handle,
             search_input,
             action_filter_input,
             action_filter_query: String::new(),
@@ -193,6 +220,8 @@ impl MainPopupView {
             type_filter_state: TypeFilterPopoverState::default(),
             action_panel_state: ActionPanelState::default(),
             confirm_dialog_state: None,
+            confirm_return_to_settings: false,
+            pending_settings_input_sync: false,
             settings_state,
             config: initial_config,
             active_hotkey_backend,
@@ -333,7 +362,9 @@ impl MainPopupView {
         self.active_target_name = None;
         self.set_overlay(ActiveOverlay::None);
         self.confirm_dialog_state = None;
+        self.confirm_return_to_settings = false;
         self.settings_state.is_recording_hotkey = false;
+        self.settings_state.hotkey_error = None;
         self.query.clear();
         self.filter = TypeFilter::All;
 
@@ -349,8 +380,11 @@ impl MainPopupView {
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_state
             .sync_from_config(&self.config, window, cx);
+        self.pending_settings_input_sync = false;
         self.confirm_dialog_state = None;
+        self.confirm_return_to_settings = false;
         self.set_overlay(ActiveOverlay::Settings);
+        window.focus(&self.focus_handle);
         cx.notify();
     }
 
@@ -365,7 +399,9 @@ impl MainPopupView {
         self.clear_preview_on_hide(window, cx);
         self.popup_visible = false;
         self.confirm_dialog_state = None;
+        self.confirm_return_to_settings = false;
         self.settings_state.is_recording_hotkey = false;
+        self.settings_state.hotkey_error = None;
         self.set_overlay(ActiveOverlay::None);
         (self.send_command)(UiCommand::PopupHidden);
         cx.notify();
@@ -392,6 +428,7 @@ impl MainPopupView {
                 self.palette = ThemePalette::resolve(self.appearance.theme, self.system_is_dark);
                 self.config = config;
                 self.active_hotkey_backend = active_hotkey_backend;
+                self.pending_settings_input_sync = true;
                 cx.notify();
             }
             UiEvent::SelectedItemLoaded {
@@ -597,11 +634,18 @@ impl MainPopupView {
     }
 
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (next_overlay, _) =
+            resolve_overlay_dismiss(self.active_overlay, self.confirm_return_to_settings);
         self.confirm_dialog_state = None;
+        self.confirm_return_to_settings = false;
         self.settings_state.is_recording_hotkey = false;
         self.settings_state.hotkey_error = None;
-        self.set_overlay(ActiveOverlay::None);
-        window.focus(&self.search_input.focus_handle(cx));
+        self.set_overlay(next_overlay);
+        if next_overlay == ActiveOverlay::Settings {
+            window.focus(&self.focus_handle);
+        } else {
+            window.focus(&self.search_input.focus_handle(cx));
+        }
         cx.notify();
     }
 
@@ -611,7 +655,11 @@ impl MainPopupView {
         } else {
             self.type_filter_state = TypeFilterPopoverState::from_active(self.filter);
             self.confirm_dialog_state = None;
+            self.confirm_return_to_settings = false;
+            self.settings_state.is_recording_hotkey = false;
+            self.settings_state.hotkey_error = None;
             self.set_overlay(ActiveOverlay::TypeFilter);
+            window.focus(&self.focus_handle);
             cx.notify();
         }
     }
@@ -639,6 +687,9 @@ impl MainPopupView {
             self.action_filter_query.clear();
             self.action_panel_state.reset();
             self.confirm_dialog_state = None;
+            self.confirm_return_to_settings = false;
+            self.settings_state.is_recording_hotkey = false;
+            self.settings_state.hotkey_error = None;
             self.action_filter_input
                 .update(cx, |state, cx| state.set_value("", window, cx));
             self.set_overlay(ActiveOverlay::ActionPanel);
@@ -647,13 +698,23 @@ impl MainPopupView {
         }
     }
 
-    fn open_confirm_dialog(&mut self, kind: ConfirmDialogKind, cx: &mut Context<Self>) {
+    fn open_confirm_dialog(
+        &mut self,
+        kind: ConfirmDialogKind,
+        return_to_settings: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let overlay = match kind {
             ConfirmDialogKind::DeletePinned(id) => ActiveOverlay::ConfirmDeletePinned(id),
             ConfirmDialogKind::DeleteAll => ActiveOverlay::ConfirmDeleteAll,
         };
+        self.confirm_return_to_settings = return_to_settings;
+        self.settings_state.is_recording_hotkey = false;
+        self.settings_state.hotkey_error = None;
         self.confirm_dialog_state = Some(ConfirmDialogState::new(kind));
         self.set_overlay(overlay);
+        window.focus(&self.focus_handle);
         cx.notify();
     }
 
@@ -713,7 +774,7 @@ impl MainPopupView {
                 self.trigger_delete_selected(window, cx);
             }
             ActionKind::DeleteAllEntries => {
-                self.open_confirm_dialog(ConfirmDialogKind::DeleteAll, cx);
+                self.open_confirm_dialog(ConfirmDialogKind::DeleteAll, false, window, cx);
             }
             ActionKind::OpenSettings => {
                 self.open_settings(window, cx);
@@ -752,7 +813,7 @@ impl MainPopupView {
                 cx.notify();
             }
             DeleteTriggerOutcome::OpenOverlay(ActiveOverlay::ConfirmDeletePinned(id)) => {
-                self.open_confirm_dialog(ConfirmDialogKind::DeletePinned(id), cx);
+                self.open_confirm_dialog(ConfirmDialogKind::DeletePinned(id), false, window, cx);
             }
             DeleteTriggerOutcome::OpenOverlay(other) => {
                 self.set_overlay(other);
@@ -770,8 +831,6 @@ impl MainPopupView {
         match action {
             SettingsAction::Back => self.close_overlay(window, cx),
             SettingsAction::UpdateConfig(next) => {
-                self.settings_state
-                    .sync_numeric_inputs_from_config(&next, window, cx);
                 self.settings_state.max_items_error = None;
                 self.settings_state.max_image_mb_error = None;
                 self.dispatch_config_update(next, cx);
@@ -779,6 +838,9 @@ impl MainPopupView {
             SettingsAction::ToggleRecordHotkey => {
                 self.settings_state.is_recording_hotkey = !self.settings_state.is_recording_hotkey;
                 self.settings_state.hotkey_error = None;
+                if self.settings_state.is_recording_hotkey {
+                    window.focus(&self.focus_handle);
+                }
                 cx.notify();
             }
             SettingsAction::ResetHotkey => {
@@ -800,7 +862,7 @@ impl MainPopupView {
             SettingsAction::ApplyMaxItems => self.submit_max_items(window, cx),
             SettingsAction::ApplyMaxImageMb => self.submit_max_image_mb(window, cx),
             SettingsAction::OpenClearHistoryConfirm => {
-                self.open_confirm_dialog(ConfirmDialogKind::DeleteAll, cx);
+                self.open_confirm_dialog(ConfirmDialogKind::DeleteAll, true, window, cx);
             }
         }
     }
@@ -885,7 +947,9 @@ impl MainPopupView {
         self.clear_preview_on_hide(window, cx);
         self.popup_visible = false;
         self.confirm_dialog_state = None;
+        self.confirm_return_to_settings = false;
         self.settings_state.is_recording_hotkey = false;
+        self.settings_state.hotkey_error = None;
         self.set_overlay(ActiveOverlay::None);
         let hide_cb = Rc::clone(&self.hide_and_send);
         hide_cb(after_hide, cx);
@@ -1220,7 +1284,7 @@ impl MainPopupView {
         } else if ctrl_only && key == "delete" {
             self.trigger_delete_selected(window, cx);
         } else if ctrl_shift && key == "delete" {
-            self.open_confirm_dialog(ConfirmDialogKind::DeleteAll, cx);
+            self.open_confirm_dialog(ConfirmDialogKind::DeleteAll, false, window, cx);
         } else if ctrl_only && key == "," {
             self.open_settings(window, cx);
         } else {
@@ -1417,75 +1481,93 @@ impl MainPopupView {
             }
         }
     }
+    fn render_settings_body(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let palette = self.palette;
+        let entity = cx.entity().downgrade();
+        let on_action: crate::ui::views::settings::SettingsActionCallback = Rc::new(
+            move |action: SettingsAction, window: &mut Window, cx: &mut App| {
+                if let Some(view) = entity.upgrade() {
+                    view.update(cx, |this, cx| {
+                        this.handle_settings_action(action, window, cx);
+                    });
+                }
+            },
+        );
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .child(render_settings_view(
+                &self.config,
+                self.active_hotkey_backend,
+                &self.settings_state,
+                &palette,
+                &on_action,
+            ))
+            .into_any_element()
+    }
+
+    fn render_main_body(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let palette = self.palette;
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(render_search_bar(
+                &self.search_input,
+                self.filter,
+                self.active_overlay == ActiveOverlay::TypeFilter,
+                &palette,
+                cx.listener(|this, _event, window, cx| {
+                    this.toggle_type_filter_overlay(window, cx);
+                }),
+            ))
+            .child(div().h(px(1.0)).w_full().bg(palette.border))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .child(self.render_left_pane(cx))
+                    .child(div().w(px(1.0)).h_full().bg(palette.border))
+                    .child(self.render_right_pane()),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for MainPopupView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let show_settings =
+            should_render_settings_body(self.active_overlay, self.confirm_return_to_settings);
+        if self.pending_settings_input_sync && show_settings {
+            self.pending_settings_input_sync = false;
+            self.settings_state
+                .sync_numeric_inputs_from_config(&self.config, window, cx);
+        }
+
         let palette = self.palette;
         let surface_bg = palette.window_surface(self.backdrop_active);
         let has_selection = self.list_state.selected_id().is_some();
 
-        let body = if self.active_overlay == ActiveOverlay::Settings {
-            let entity = cx.entity().downgrade();
-            let on_action: crate::ui::views::settings::SettingsActionCallback = Rc::new(
-                move |action: SettingsAction, window: &mut Window, cx: &mut App| {
-                    if let Some(view) = entity.upgrade() {
-                        view.update(cx, |this, cx| {
-                            this.handle_settings_action(action, window, cx);
-                        });
-                    }
-                },
-            );
-            div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .overflow_hidden()
-                .child(render_settings_view(
-                    &self.config,
-                    self.active_hotkey_backend,
-                    &self.settings_state,
-                    &palette,
-                    &on_action,
-                ))
-                .into_any_element()
+        let body = if show_settings {
+            self.render_settings_body(cx)
         } else {
-            div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .flex()
-                .flex_col()
-                .overflow_hidden()
-                .child(render_search_bar(
-                    &self.search_input,
-                    self.filter,
-                    self.active_overlay == ActiveOverlay::TypeFilter,
-                    &palette,
-                    cx.listener(|this, _event, window, cx| {
-                        this.toggle_type_filter_overlay(window, cx);
-                    }),
-                ))
-                .child(div().h(px(1.0)).w_full().bg(palette.border))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .flex()
-                        .flex_row()
-                        .overflow_hidden()
-                        .child(self.render_left_pane(cx))
-                        .child(div().w(px(1.0)).h_full().bg(palette.border))
-                        .child(self.render_right_pane()),
-                )
-                .into_any_element()
+            self.render_main_body(cx)
         };
 
         let overlay = self.render_active_overlay(cx);
 
         div()
             .id("raymob-main-popup")
+            .track_focus(&self.focus_handle)
             .relative()
             .size_full()
             .flex()
@@ -1669,6 +1751,31 @@ mod tests {
         assert_eq!(
             resolve_escape_action(ActiveOverlay::None),
             (ActiveOverlay::None, EscapeOutcome::HideWindow)
+        );
+    }
+
+    #[test]
+    fn test_confirm_delete_all_from_settings_preserves_and_restores_settings() {
+        use super::{resolve_overlay_dismiss, should_render_settings_body};
+
+        // Opened from Settings Danger Zone: Settings stays mounted behind modal and Esc/Cancel returns to Settings.
+        assert!(should_render_settings_body(
+            ActiveOverlay::ConfirmDeleteAll,
+            true
+        ));
+        assert_eq!(
+            resolve_overlay_dismiss(ActiveOverlay::ConfirmDeleteAll, true),
+            (ActiveOverlay::Settings, EscapeOutcome::CloseOverlay)
+        );
+
+        // Opened from main popup / ActionPanel: main list stays behind modal and Esc/Cancel returns to None.
+        assert!(!should_render_settings_body(
+            ActiveOverlay::ConfirmDeleteAll,
+            false
+        ));
+        assert_eq!(
+            resolve_overlay_dismiss(ActiveOverlay::ConfirmDeleteAll, false),
+            (ActiveOverlay::None, EscapeOutcome::CloseOverlay)
         );
     }
 }

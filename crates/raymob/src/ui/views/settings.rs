@@ -100,13 +100,7 @@ impl SettingsPanelState {
         self.excluded_app_error = None;
         self.max_items_error = None;
         self.max_image_mb_error = None;
-
-        let items_str = config.history.max_items.to_string();
-        self.max_items_input
-            .update(cx, |state, cx| state.set_value(items_str, window, cx));
-        let image_str = config.history.max_image_mb.to_string();
-        self.max_image_mb_input
-            .update(cx, |state, cx| state.set_value(image_str, window, cx));
+        self.sync_numeric_inputs_from_config(config, window, cx);
     }
 
     pub fn sync_numeric_inputs_from_config(
