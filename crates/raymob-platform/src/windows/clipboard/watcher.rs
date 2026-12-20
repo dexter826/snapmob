@@ -19,16 +19,11 @@ use raymob_core::{
 };
 use windows::{
     Win32::{
-        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WAIT_EVENT, WPARAM},
-        System::{
-            DataExchange::GetClipboardSequenceNumber, LibraryLoader::GetModuleHandleW,
-            Threading::INFINITE,
-        },
+        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
+        System::{DataExchange::GetClipboardSequenceNumber, LibraryLoader::GetModuleHandleW},
         UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA, GetWindowLongPtrW,
-            HWND_MESSAGE, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
-            PeekMessageW, QS_ALLINPUT, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
-            WM_CLIPBOARDUPDATE, WM_QUIT,
+            CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, HWND_MESSAGE,
+            WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE,
         },
     },
     core::{HSTRING, w},
@@ -44,7 +39,10 @@ use super::{
 };
 use crate::windows::{
     PlatformError, WinAppInfoProvider,
-    raii::{ClipboardListenerGuard, OwnedHandle, OwnedHwnd, OwnedWindowClass, WindowUserDataGuard},
+    raii::{
+        ClipboardListenerGuard, OwnedEvent, OwnedHwnd, OwnedWindowClass, WindowUserDataGuard,
+        run_message_loop,
+    },
 };
 
 const EVENT_CHANNEL_CAPACITY: usize = 64;
@@ -74,7 +72,7 @@ struct ClipboardWindowResources<'a> {
 
 /// Win32 `WM_CLIPBOARDUPDATE` watcher backed by a dedicated `HWND_MESSAGE` thread.
 pub struct WinClipboardWatcher {
-    stop: Arc<OwnedHandle>,
+    stop: Arc<OwnedEvent>,
     worker: Option<JoinHandle<()>>,
     events_rx: Receiver<ClipboardEvent>,
     excluded_apps: Arc<RwLock<Vec<ExeName>>>,
@@ -93,7 +91,7 @@ impl WinClipboardWatcher {
         excluded_apps: Vec<ExeName>,
         app_info: Arc<WinAppInfoProvider>,
     ) -> Result<Self, PlatformError> {
-        let stop = Arc::new(OwnedHandle::event()?);
+        let stop = Arc::new(OwnedEvent::create_manual_reset()?);
         let worker_stop = Arc::clone(&stop);
         let excluded_apps = Arc::new(RwLock::new(excluded_apps));
         let worker_excluded = Arc::clone(&excluded_apps);
@@ -157,7 +155,7 @@ fn run_watcher_thread(
     excluded_apps: Arc<RwLock<Vec<ExeName>>>,
     app_info: Arc<WinAppInfoProvider>,
     events_tx: Sender<ClipboardEvent>,
-    stop: &OwnedHandle,
+    stop: &OwnedEvent,
     ready_tx: &Sender<Result<(), PlatformError>>,
 ) {
     let state = Box::new(WatcherState {
@@ -182,28 +180,7 @@ fn run_watcher_thread(
         }
     };
 
-    let handles = [stop.raw()];
-    let mut msg = MSG::default();
-    loop {
-        // SAFETY: `handles` points to the live shutdown event for the duration of the wait.
-        let ready = unsafe {
-            MsgWaitForMultipleObjectsEx(Some(&handles), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
-        };
-        if ready != WAIT_EVENT(1) {
-            return;
-        }
-        // SAFETY: `msg` is valid output storage and no HWND filter is applied.
-        while unsafe { PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
-            if msg.message == WM_QUIT {
-                return;
-            }
-            // SAFETY: Win32 just populated `msg` for this thread's message queue.
-            unsafe {
-                let _ = TranslateMessage(&raw const msg);
-                DispatchMessageW(&raw const msg);
-            }
-        }
-    }
+    run_message_loop(stop);
 }
 
 fn create_clipboard_window(
@@ -234,8 +211,11 @@ fn create_clipboard_window(
             None,
         )
     }?;
-    let owned_hwnd = OwnedHwnd::new(hwnd).ok_or(PlatformError::InvalidWindowHandle)?;
-    let user_data = WindowUserDataGuard::install(owned_hwnd.raw(), state)?;
+    // SAFETY: `hwnd` was just created on this thread and is uniquely owned by `ClipboardWindowResources`.
+    let owned_hwnd = unsafe { OwnedHwnd::new(hwnd) }.ok_or(PlatformError::InvalidWindowHandle)?;
+    // SAFETY: `owned_hwnd` is live on this thread, `_user_data` drops before `_hwnd` in
+    // `ClipboardWindowResources`, and `clipboard_wnd_proc` only reads `GWLP_USERDATA` as `*const WatcherState`.
+    let user_data = unsafe { WindowUserDataGuard::install(owned_hwnd.raw(), state) }?;
     let listener = ClipboardListenerGuard::register(owned_hwnd.raw())?;
 
     Ok(ClipboardWindowResources {

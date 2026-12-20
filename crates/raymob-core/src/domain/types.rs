@@ -178,74 +178,103 @@ fn parse_hex(hex: &str) -> Option<[u8; 4]> {
     Some(rgba)
 }
 
+const CSS_WHITESPACE: [char; 5] = [' ', '\t', '\n', '\r', '\u{000c}'];
+
+#[derive(Clone, Copy)]
+enum ColorSpace {
+    Rgb,
+    Hsl,
+}
+
 // shortcut: literal RGB/HSL components only, extend if clipboard colors need CSS expressions.
 fn parse_color_function(text: &str) -> Option<[u8; 4]> {
-    const CSS_WHITESPACE: [char; 5] = [' ', '\t', '\n', '\r', '\u{000c}'];
-
     let (name, body) = text.strip_suffix(')')?.split_once('(')?;
-    let rgb = name.eq_ignore_ascii_case("rgb") || name.eq_ignore_ascii_case("rgba");
-    let hsl = name.eq_ignore_ascii_case("hsl") || name.eq_ignore_ascii_case("hsla");
-    if !(rgb || hsl) || body.contains(['\r', '\n', '\u{0085}', '\u{2028}', '\u{2029}']) {
+    let space = if name.eq_ignore_ascii_case("rgb") || name.eq_ignore_ascii_case("rgba") {
+        ColorSpace::Rgb
+    } else if name.eq_ignore_ascii_case("hsl") || name.eq_ignore_ascii_case("hsla") {
+        ColorSpace::Hsl
+    } else {
+        return None;
+    };
+    if body.contains(['\r', '\n', '\u{0085}', '\u{2028}', '\u{2029}']) {
         return None;
     }
     let legacy = body.contains(',');
-    let ([first, second, third], alpha) = if legacy {
-        let mut parts = body
-            .split(',')
-            .map(|part| part.trim_matches(CSS_WHITESPACE));
-        let channels = [parts.next()?, parts.next()?, parts.next()?];
-        let alpha = parts.next();
-        if parts.next().is_some() {
-            return None;
-        }
-        (channels, alpha)
+    let (channels, alpha) = if legacy {
+        split_legacy_color_args(body)?
     } else {
-        let (channels, alpha) = body
-            .split_once('/')
-            .map_or((body, None), |(channels, alpha)| {
-                (channels, Some(alpha.trim_matches(CSS_WHITESPACE)))
-            });
-        let mut parts = channels
-            .split(CSS_WHITESPACE)
-            .filter(|part| !part.is_empty());
-        let mut channels = [parts.next()?, parts.next()?, parts.next()?];
-        if parts.next().is_some() {
-            return None;
-        }
-        // Standalone colors resolve missing components to zero in their own units.
-        let zeroes = if rgb { ["0"; 3] } else { ["0", "0%", "0%"] };
-        for (channel, zero) in channels.iter_mut().zip(zeroes) {
-            if channel.eq_ignore_ascii_case("none") {
-                *channel = zero;
-            }
-        }
-        (channels, alpha)
+        split_modern_color_args(body, space)?
     };
-    let alpha = match alpha {
-        Some(value) if !legacy && value.eq_ignore_ascii_case("none") => 0.0,
-        Some(value) => number_or_percent(value, 1.0)?,
-        None => 1.0,
-    };
-    let [red, green, blue] = if rgb {
-        if legacy
-            && (first.ends_with('%') != second.ends_with('%')
-                || first.ends_with('%') != third.ends_with('%'))
-        {
-            return None;
-        }
-        [
-            number_or_percent(first, 255.0)?,
-            number_or_percent(second, 255.0)?,
-            number_or_percent(third, 255.0)?,
-        ]
-    } else {
-        hsl_channels(first, second, third)?
+    let alpha = parse_color_alpha(alpha, legacy)?;
+    let [red, green, blue] = match space {
+        ColorSpace::Rgb => rgb_channels(channels, legacy)?,
+        ColorSpace::Hsl => hsl_channels(channels[0], channels[1], channels[2])?,
     };
     Some([
         color_byte(red),
         color_byte(green),
         color_byte(blue),
         color_byte(alpha),
+    ])
+}
+
+fn split_legacy_color_args(body: &str) -> Option<([&str; 3], Option<&str>)> {
+    let mut parts = body
+        .split(',')
+        .map(|part| part.trim_matches(CSS_WHITESPACE));
+    let channels = [parts.next()?, parts.next()?, parts.next()?];
+    let alpha = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((channels, alpha))
+}
+
+fn split_modern_color_args(body: &str, space: ColorSpace) -> Option<([&str; 3], Option<&str>)> {
+    let (channels, alpha) = body
+        .split_once('/')
+        .map_or((body, None), |(channels, alpha)| {
+            (channels, Some(alpha.trim_matches(CSS_WHITESPACE)))
+        });
+    let mut parts = channels
+        .split(CSS_WHITESPACE)
+        .filter(|part| !part.is_empty());
+    let mut channels = [parts.next()?, parts.next()?, parts.next()?];
+    if parts.next().is_some() {
+        return None;
+    }
+    // Standalone colors resolve missing components to zero in their own units.
+    let zeroes = match space {
+        ColorSpace::Rgb => ["0"; 3],
+        ColorSpace::Hsl => ["0", "0%", "0%"],
+    };
+    for (channel, zero) in channels.iter_mut().zip(zeroes) {
+        if channel.eq_ignore_ascii_case("none") {
+            *channel = zero;
+        }
+    }
+    Some((channels, alpha))
+}
+
+fn parse_color_alpha(alpha: Option<&str>, legacy: bool) -> Option<f64> {
+    match alpha {
+        Some(value) if !legacy && value.eq_ignore_ascii_case("none") => Some(0.0),
+        Some(value) => number_or_percent(value, 1.0),
+        None => Some(1.0),
+    }
+}
+
+fn rgb_channels([first, second, third]: [&str; 3], legacy: bool) -> Option<[f64; 3]> {
+    if legacy
+        && (first.ends_with('%') != second.ends_with('%')
+            || first.ends_with('%') != third.ends_with('%'))
+    {
+        return None;
+    }
+    Some([
+        number_or_percent(first, 255.0)?,
+        number_or_percent(second, 255.0)?,
+        number_or_percent(third, 255.0)?,
     ])
 }
 

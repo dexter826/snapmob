@@ -1,5 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use chrono::{DateTime, Datelike, FixedOffset, Local, NaiveDate, TimeZone};
 use nucleo_matcher::{Config, Matcher, Utf32Str, chars::to_lower_case};
@@ -144,43 +145,7 @@ impl SearchIndex {
             item.source_app.exe_name.as_str(),
             SOURCE_FIELD_BYTES,
         );
-        let snippet = match &item.payload {
-            ClipPayload::Image { width, height, .. } => format!("{width} × {height}"),
-            ClipPayload::File { paths, .. } => {
-                for path in paths {
-                    if remaining <= size_of::<Field>() {
-                        break;
-                    }
-                    if let Some(name) = path.file_name().filter(|name| *name != path.as_os_str()) {
-                        add_field(
-                            &mut fields,
-                            &mut remaining,
-                            &name.to_string_lossy(),
-                            FILE_FIELD_BYTES,
-                        );
-                    }
-                    add_field(
-                        &mut fields,
-                        &mut remaining,
-                        &path.to_string_lossy(),
-                        FILE_FIELD_BYTES,
-                    );
-                }
-                paths.first().map_or_else(String::new, |path| {
-                    snippet(
-                        &path
-                            .file_name()
-                            .unwrap_or(path.as_os_str())
-                            .to_string_lossy(),
-                    )
-                })
-            }
-            ClipPayload::Text { text, .. } | ClipPayload::Color { raw: text, .. } => {
-                add_text(&mut fields, &mut remaining, text)
-            }
-            ClipPayload::Link { url } => add_text(&mut fields, &mut remaining, url.raw()),
-            ClipPayload::Email { address } => add_text(&mut fields, &mut remaining, address.raw()),
-        };
+        let snippet = index_payload(&item.payload, &mut fields, &mut remaining);
         self.entries.insert(
             item.id,
             Entry {
@@ -237,56 +202,125 @@ impl SearchIndex {
         } else {
             0
         };
+        let query_spec = QuerySpec {
+            needle,
+            use_folded,
+            required_chars,
+        };
         let mut field_chars = Vec::new();
         let mut hits = Vec::new();
         for (&id, entry) in &self.entries {
             if !passes_filter(filter, entry.row.content_type) {
                 continue;
             }
-            let score = if needle.is_empty() {
-                (0, 0)
-            } else {
-                let Some(score) = entry
-                    .fields
-                    .iter()
-                    .filter(|field| field.canonical_chars & required_chars == required_chars)
-                    .filter_map(|field| {
-                        let haystack = matcher_text(field.text(use_folded), &mut field_chars);
-                        rank(&mut self.matcher, haystack, needle)
-                    })
-                    .max()
-                else {
-                    continue;
-                };
-                score
+            let Some(score) = score_entry(
+                &mut self.matcher,
+                &entry.fields,
+                query_spec,
+                &mut field_chars,
+            ) else {
+                continue;
             };
-            let kind = if entry.row.is_pinned {
-                SearchSectionKind::Pinned
-            } else if needle.is_empty() {
-                section_for_date(local_date(entry.row.last_copied_at, zone), now_local_date)
-            } else {
-                SearchSectionKind::Matches
-            };
+            let kind = section_for_entry(&entry.row, needle.is_empty(), now_local_date, zone);
             hits.push((
                 kind,
                 Reverse((score, entry.row.last_copied_at, id.value())),
                 id,
             ));
         }
-        hits.sort_unstable();
-        let mut sections: Vec<SearchSection> = Vec::new();
-        for (kind, _, id) in hits {
-            if let Some(section) = sections.last_mut().filter(|section| section.kind == kind) {
-                section.ids.push(id);
-            } else {
-                sections.push(SearchSection {
-                    kind,
-                    ids: vec![id],
-                });
-            }
-        }
-        sections
+        group_sections(hits)
     }
+}
+
+#[derive(Clone, Copy)]
+struct QuerySpec<'a> {
+    needle: Utf32Str<'a>,
+    use_folded: bool,
+    required_chars: u64,
+}
+
+fn index_payload(payload: &ClipPayload, fields: &mut Vec<Field>, remaining: &mut usize) -> String {
+    match payload {
+        ClipPayload::Image { width, height, .. } => format!("{width} × {height}"),
+        ClipPayload::File { paths, .. } => index_file_paths(paths, fields, remaining),
+        ClipPayload::Text { text, .. } | ClipPayload::Color { raw: text, .. } => {
+            add_text(fields, remaining, text)
+        }
+        ClipPayload::Link { url } => add_text(fields, remaining, url.raw()),
+        ClipPayload::Email { address } => add_text(fields, remaining, address.raw()),
+    }
+}
+
+fn index_file_paths(paths: &[PathBuf], fields: &mut Vec<Field>, remaining: &mut usize) -> String {
+    for path in paths {
+        if *remaining <= size_of::<Field>() {
+            break;
+        }
+        if let Some(name) = path.file_name().filter(|name| *name != path.as_os_str()) {
+            add_field(fields, remaining, &name.to_string_lossy(), FILE_FIELD_BYTES);
+        }
+        add_field(fields, remaining, &path.to_string_lossy(), FILE_FIELD_BYTES);
+    }
+    paths.first().map_or_else(String::new, |path| {
+        snippet(
+            &path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy(),
+        )
+    })
+}
+
+fn score_entry(
+    matcher: &mut Matcher,
+    fields: &[Field],
+    query: QuerySpec<'_>,
+    field_chars: &mut Vec<char>,
+) -> Option<(u8, u16)> {
+    if query.needle.is_empty() {
+        return Some((0, 0));
+    }
+    fields
+        .iter()
+        .filter(|field| field.canonical_chars & query.required_chars == query.required_chars)
+        .filter_map(|field| {
+            let haystack = matcher_text(field.text(query.use_folded), field_chars);
+            rank(matcher, haystack, query.needle)
+        })
+        .max()
+}
+
+fn section_for_entry(
+    row: &SearchRow,
+    empty_query: bool,
+    now_local_date: NaiveDate,
+    zone: &impl TimeZone<Offset = FixedOffset>,
+) -> SearchSectionKind {
+    if row.is_pinned {
+        SearchSectionKind::Pinned
+    } else if empty_query {
+        section_for_date(local_date(row.last_copied_at, zone), now_local_date)
+    } else {
+        SearchSectionKind::Matches
+    }
+}
+
+type SearchHit = (SearchSectionKind, Reverse<((u8, u16), i64, i64)>, ClipId);
+
+fn group_sections(mut hits: Vec<SearchHit>) -> Vec<SearchSection> {
+    hits.sort_unstable();
+    let mut sections: Vec<SearchSection> = Vec::new();
+    for (kind, _, id) in hits {
+        if let Some(section) = sections.last_mut().filter(|section| section.kind == kind) {
+            section.ids.push(id);
+        } else {
+            sections.push(SearchSection {
+                kind,
+                ids: vec![id],
+            });
+        }
+    }
+    sections
 }
 
 fn add_field(fields: &mut Vec<Field>, remaining: &mut usize, text: &str, field_limit: usize) {

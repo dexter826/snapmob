@@ -16,7 +16,7 @@ pub enum StorageError {
     #[error("could not protect or unprotect the master key")]
     SecretStore(#[source] SecretStoreError),
     #[error("the OS random number generator failed: {0}")]
-    Entropy(getrandom::Error),
+    Entropy(#[source] getrandom::Error),
     #[error("could not derive a storage key")]
     KeyDerivation,
     #[error("could not encrypt a storage record")]
@@ -33,6 +33,8 @@ pub enum StorageError {
     UncommittedTransaction,
     #[error("invalid history recovery marker at {0:?}")]
     InvalidRecoveryMarker(PathBuf),
+    #[error("invalid history recovery layout: {0}")]
+    InvalidRecoveryLayout(&'static str),
     #[error(
         "history recovery could not finish: {source} (backup: {backup_dir:?}, staging: {staged_dir:?})"
     )]

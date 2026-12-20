@@ -175,14 +175,14 @@ fn blob(item: &ClipItem) -> &BlobId {
 fn test_ingest_dedup_and_retention_cleans_blobs() {
     let mut clips = ClipboardService::new(MemoryHistory::default(), MemoryBlobs::default());
     let IngestOutcome::Recorded { item: original } = clips
-        .ingest(&event(1, "a.exe", 10), &KEY, IMAGE_LIMIT_MB)
+        .ingest(event(1, "a.exe", 10), &KEY, IMAGE_LIMIT_MB)
         .unwrap()
     else {
         panic!("expected an insert");
     };
     assert!(clips.toggle_pin(original.id).unwrap().unwrap().is_pinned);
     let IngestOutcome::Recorded { item: duplicate } = clips
-        .ingest(&event(1, "b.exe", 20), &KEY, IMAGE_LIMIT_MB)
+        .ingest(event(1, "b.exe", 20), &KEY, IMAGE_LIMIT_MB)
         .unwrap()
     else {
         panic!("expected a duplicate update");
@@ -195,13 +195,13 @@ fn test_ingest_dedup_and_retention_cleans_blobs() {
     assert!(duplicate.is_pinned);
     assert_eq!(duplicate.payload, original.payload);
     let IngestOutcome::Recorded { item: old } = clips
-        .ingest(&event(2, "a.exe", 30), &KEY, IMAGE_LIMIT_MB)
+        .ingest(event(2, "a.exe", 30), &KEY, IMAGE_LIMIT_MB)
         .unwrap()
     else {
         panic!("expected a second image");
     };
     let IngestOutcome::Recorded { item: latest } = clips
-        .ingest(&event(3, "a.exe", 40), &KEY, IMAGE_LIMIT_MB)
+        .ingest(event(3, "a.exe", 40), &KEY, IMAGE_LIMIT_MB)
         .unwrap()
     else {
         panic!("expected a third image");
@@ -262,7 +262,7 @@ fn image_insert_failure_only_reclaims_blobs_known_to_be_unreferenced() {
         };
         let mut clips = ClipboardService::new(repo, MemoryBlobs::default());
         let error = clips
-            .ingest(&event(1, "a.exe", 10), &KEY, IMAGE_LIMIT_MB)
+            .ingest(event(1, "a.exe", 10), &KEY, IMAGE_LIMIT_MB)
             .unwrap_err();
         assert!(matches!(
             error,
@@ -275,7 +275,7 @@ fn image_insert_failure_only_reclaims_blobs_known_to_be_unreferenced() {
         assert_eq!(clips.blobs().read(&image_id).is_ok(), unknown);
         assert_eq!(clips.repository().items.len(), usize::from(unknown));
         let retry = clips
-            .ingest(&event(1, "b.exe", 20), &KEY, IMAGE_LIMIT_MB)
+            .ingest(event(1, "b.exe", 20), &KEY, IMAGE_LIMIT_MB)
             .unwrap();
         assert!(
             matches!(retry, IngestOutcome::Recorded { item } if item.times_copied == if unknown { 2 } else { 1 })
@@ -297,7 +297,7 @@ fn deletion_only_cleans_after_commit_and_reports_failed_file_cleanup() {
         };
         let mut clips = ClipboardService::new(repo, blobs);
         let IngestOutcome::Recorded { item } = clips
-            .ingest(&event(1, "a.exe", 10), &KEY, IMAGE_LIMIT_MB)
+            .ingest(event(1, "a.exe", 10), &KEY, IMAGE_LIMIT_MB)
             .unwrap()
         else {
             panic!("expected an insert");
@@ -325,7 +325,7 @@ fn skipped_images_and_retention_failures_are_distinct_from_insertion_errors() {
     };
     let mut clips = ClipboardService::new(MemoryHistory::default(), blobs);
     assert!(matches!(
-        clips.ingest(&event(1, "a.exe", 10), &KEY, 1).unwrap(),
+        clips.ingest(event(1, "a.exe", 10), &KEY, 1).unwrap(),
         IngestOutcome::ImageExceedsLimit
     ));
     assert!(clips.repository().items.is_empty());
@@ -341,10 +341,9 @@ fn skipped_images_and_retention_failures_are_distinct_from_insertion_errors() {
         ..ClipboardSnapshot::default()
     };
     clips
-        .ingest(&event(1, "a.exe", 5), &KEY, IMAGE_LIMIT_MB)
+        .ingest(event(1, "a.exe", 5), &KEY, IMAGE_LIMIT_MB)
         .unwrap();
-    let IngestOutcome::Recorded { item } = clips.ingest(&text, &KEY, IMAGE_LIMIT_MB).unwrap()
-    else {
+    let IngestOutcome::Recorded { item } = clips.ingest(text, &KEY, IMAGE_LIMIT_MB).unwrap() else {
         panic!("expected text to be recorded");
     };
     assert!(

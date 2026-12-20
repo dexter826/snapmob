@@ -197,7 +197,8 @@ pub(super) fn window_class_name(hwnd: HWND) -> Option<String> {
 fn query_process_image_path(pid: u32) -> Option<PathBuf> {
     // SAFETY: PROCESS_QUERY_LIMITED_INFORMATION is the minimal read-only permission for image name.
     let raw_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let handle = OwnedHandle::from_raw(raw_handle)?;
+    // SAFETY: `raw_handle` was just returned by `OpenProcess` and is uniquely owned here.
+    let handle = unsafe { OwnedHandle::from_raw(raw_handle) }?;
 
     let mut capacity: usize = 512;
     loop {

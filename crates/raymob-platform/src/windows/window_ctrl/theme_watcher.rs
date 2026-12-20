@@ -13,13 +13,11 @@ use std::{
 use crossbeam_channel::{Receiver, Sender, bounded};
 use windows::{
     Win32::{
-        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WAIT_EVENT, WPARAM},
-        System::{LibraryLoader::GetModuleHandleW, Threading::INFINITE},
+        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
+        System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA, GetWindowLongPtrW,
-            MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
-            QS_ALLINPUT, TranslateMessage, WINDOW_STYLE, WM_QUIT, WM_SETTINGCHANGE,
-            WS_EX_TOOLWINDOW,
+            CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, WINDOW_STYLE,
+            WM_SETTINGCHANGE, WS_EX_TOOLWINDOW,
         },
     },
     core::{HSTRING, w},
@@ -28,7 +26,7 @@ use windows::{
 use super::backdrop::read_system_is_dark;
 use crate::windows::{
     PlatformError,
-    raii::{OwnedHandle, OwnedHwnd, OwnedWindowClass, WindowUserDataGuard},
+    raii::{OwnedEvent, OwnedHwnd, OwnedWindowClass, WindowUserDataGuard, run_message_loop},
 };
 
 static THEME_CLASS_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -46,14 +44,14 @@ struct ThemeWindowResources<'a> {
 }
 
 pub(super) struct ThemeWatcher {
-    stop: Arc<OwnedHandle>,
+    stop: Arc<OwnedEvent>,
     worker: Option<JoinHandle<()>>,
     pub(super) changes_rx: Receiver<bool>,
 }
 
 impl ThemeWatcher {
     pub(super) fn start() -> Result<Self, PlatformError> {
-        let stop = Arc::new(OwnedHandle::event()?);
+        let stop = Arc::new(OwnedEvent::create_manual_reset()?);
         let worker_stop = Arc::clone(&stop);
         let (changes_tx, changes_rx) = bounded(16);
         let (ready_tx, ready_rx) = bounded(1);
@@ -93,7 +91,7 @@ impl Drop for ThemeWatcher {
 fn run_theme_watcher_thread(
     initial_dark: bool,
     changes_tx: Sender<bool>,
-    stop: &OwnedHandle,
+    stop: &OwnedEvent,
     ready_tx: &Sender<Result<(), PlatformError>>,
 ) {
     let state = Box::new(ThemeWatcherState {
@@ -114,28 +112,7 @@ fn run_theme_watcher_thread(
         }
     };
 
-    let handles = [stop.raw()];
-    let mut msg = MSG::default();
-    loop {
-        // SAFETY: `handles` points to the live shutdown event for the duration of the wait.
-        let ready = unsafe {
-            MsgWaitForMultipleObjectsEx(Some(&handles), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
-        };
-        if ready != WAIT_EVENT(1) {
-            return;
-        }
-        // SAFETY: `msg` is valid output storage and no HWND filter is applied.
-        while unsafe { PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
-            if msg.message == WM_QUIT {
-                return;
-            }
-            // SAFETY: Win32 just populated `msg` for this thread's message queue.
-            unsafe {
-                let _ = TranslateMessage(&raw const msg);
-                DispatchMessageW(&raw const msg);
-            }
-        }
-    }
+    run_message_loop(stop);
 }
 
 fn create_theme_listener_window(
@@ -169,8 +146,11 @@ fn create_theme_listener_window(
             None,
         )
     }?;
-    let owned_hwnd = OwnedHwnd::new(hwnd).ok_or(PlatformError::InvalidWindowHandle)?;
-    let user_data = WindowUserDataGuard::install(owned_hwnd.raw(), state)?;
+    // SAFETY: `hwnd` was just created on this thread and is uniquely owned by `ThemeWindowResources`.
+    let owned_hwnd = unsafe { OwnedHwnd::new(hwnd) }.ok_or(PlatformError::InvalidWindowHandle)?;
+    // SAFETY: `owned_hwnd` is live on this thread, `_user_data` drops before `_hwnd` in
+    // `ThemeWindowResources`, and `theme_wnd_proc` only reads `GWLP_USERDATA` as `*const ThemeWatcherState`.
+    let user_data = unsafe { WindowUserDataGuard::install(owned_hwnd.raw(), state) }?;
 
     Ok(ThemeWindowResources {
         _user_data: user_data,
@@ -179,16 +159,22 @@ fn create_theme_listener_window(
     })
 }
 
-fn lparam_is_immersive_color_set(lparam: LPARAM) -> bool {
+/// # Safety
+/// If `lparam.0 != 0`, `lparam` must come from a live `WM_SETTINGCHANGE` message and point to a
+/// valid NUL-terminated UTF-16 string that remains readable for the duration of this call.
+unsafe fn lparam_is_immersive_color_set(lparam: LPARAM) -> bool {
     if lparam.0 == 0 {
         return true;
     }
     let ptr = lparam.0 as *const u16;
+    if ptr.is_null() || !ptr.is_aligned() {
+        return false;
+    }
     let mut units = [0u16; 32];
     let mut len = 0usize;
     while len < units.len() {
-        // SAFETY: For WM_SETTINGCHANGE with non-null LPARAM, Win32 guarantees `ptr` points to a
-        // NUL-terminated UTF-16 setting name string for the duration of the WndProc call.
+        // SAFETY: Caller guarantees `ptr` points to a live NUL-terminated UTF-16 string, and we
+        // verified `ptr` is non-null and aligned for `u16`.
         let unit = unsafe { *ptr.add(len) };
         if unit == 0 {
             break;
@@ -206,7 +192,12 @@ unsafe extern "system" fn theme_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     let _ = catch_unwind(|| {
-        if msg != WM_SETTINGCHANGE || !lparam_is_immersive_color_set(lparam) {
+        if msg != WM_SETTINGCHANGE {
+            return;
+        }
+        // SAFETY: `msg == WM_SETTINGCHANGE`; Win32 guarantees `lparam` is either 0 or points to a
+        // NUL-terminated UTF-16 setting name string valid for this WndProc invocation.
+        if !unsafe { lparam_is_immersive_color_set(lparam) } {
             return;
         }
         // SAFETY: `hwnd` is a live window owned by this thread.

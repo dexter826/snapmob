@@ -199,6 +199,55 @@ fn parse_dib_header(bytes: &[u8]) -> Result<ParsedDibHeader, PlatformError> {
     })
 }
 
+fn decode_dib_row_bgr24(src_row: &[u8], dst_row: &mut [u8]) -> bool {
+    for (src, dst) in src_row.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = 255;
+    }
+    true
+}
+
+fn decode_dib_row_bitfields32(
+    src_row: &[u8],
+    dst_row: &mut [u8],
+    (r_mask, g_mask, b_mask, a_mask): (u32, u32, u32, u32),
+) -> bool {
+    let mut nonzero_alpha = false;
+    for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+        let pixel = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
+        let a = if a_mask == 0 {
+            255
+        } else {
+            extract_masked_channel(pixel, a_mask)
+        };
+        if a != 0 {
+            nonzero_alpha = true;
+        }
+        dst[0] = extract_masked_channel(pixel, r_mask);
+        dst[1] = extract_masked_channel(pixel, g_mask);
+        dst[2] = extract_masked_channel(pixel, b_mask);
+        dst[3] = a;
+    }
+    nonzero_alpha
+}
+
+fn decode_dib_row_bgra32(src_row: &[u8], dst_row: &mut [u8]) -> bool {
+    let mut nonzero_alpha = false;
+    for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+        let a = src[3];
+        if a != 0 {
+            nonzero_alpha = true;
+        }
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = a;
+    }
+    nonzero_alpha
+}
+
 /// Converts a Win32 `CF_DIB` or `CF_DIBV5` buffer (24bpp or 32bpp, bottom-up or top-down,
 /// `BI_RGB` or 32bpp `BI_BITFIELDS`) into a top-down straight-alpha [`RgbaImage`].
 pub(crate) fn dib_to_rgba(bytes: &[u8]) -> Result<RgbaImage, PlatformError> {
@@ -222,62 +271,21 @@ pub(crate) fn dib_to_rgba(bytes: &[u8]) -> Result<RgbaImage, PlatformError> {
     let mut rgba = vec![0u8; header.rgba_byte_len];
     let mut any_nonzero_alpha = false;
 
-    for dst_y in 0..height_usize {
+    for (dst_y, dst_row) in rgba.chunks_exact_mut(width_usize * 4).enumerate() {
         let src_y = if header.top_down {
             dst_y
         } else {
             height_usize - 1 - dst_y
         };
         let src_row = &pixel_data[src_y * header.stride..(src_y + 1) * header.stride];
-        let dst_row = &mut rgba[dst_y * width_usize * 4..(dst_y + 1) * width_usize * 4];
 
-        if header.bit_count == 24 {
-            for x in 0..width_usize {
-                let s = x * 3;
-                let d = x * 4;
-                dst_row[d] = src_row[s + 2];
-                dst_row[d + 1] = src_row[s + 1];
-                dst_row[d + 2] = src_row[s];
-                dst_row[d + 3] = 255;
-            }
-            any_nonzero_alpha = true;
-        } else if let Some((r_mask, g_mask, b_mask, a_mask)) = header.bitfields_masks {
-            for x in 0..width_usize {
-                let s = x * 4;
-                let d = x * 4;
-                let pixel = u32::from_le_bytes([
-                    src_row[s],
-                    src_row[s + 1],
-                    src_row[s + 2],
-                    src_row[s + 3],
-                ]);
-                let a = if a_mask == 0 {
-                    255
-                } else {
-                    extract_masked_channel(pixel, a_mask)
-                };
-                if a != 0 {
-                    any_nonzero_alpha = true;
-                }
-                dst_row[d] = extract_masked_channel(pixel, r_mask);
-                dst_row[d + 1] = extract_masked_channel(pixel, g_mask);
-                dst_row[d + 2] = extract_masked_channel(pixel, b_mask);
-                dst_row[d + 3] = a;
-            }
+        any_nonzero_alpha |= if header.bit_count == 24 {
+            decode_dib_row_bgr24(src_row, dst_row)
+        } else if let Some(masks) = header.bitfields_masks {
+            decode_dib_row_bitfields32(src_row, dst_row, masks)
         } else {
-            for x in 0..width_usize {
-                let s = x * 4;
-                let d = x * 4;
-                let a = src_row[s + 3];
-                if a != 0 {
-                    any_nonzero_alpha = true;
-                }
-                dst_row[d] = src_row[s + 2];
-                dst_row[d + 1] = src_row[s + 1];
-                dst_row[d + 2] = src_row[s];
-                dst_row[d + 3] = a;
-            }
-        }
+            decode_dib_row_bgra32(src_row, dst_row)
+        };
     }
 
     // Many Windows apps write 32bpp BGRX with zeroed alpha byte; promote fully zero alpha to opaque.

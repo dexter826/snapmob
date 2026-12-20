@@ -54,6 +54,20 @@ pub enum ClipPayload {
     },
 }
 
+impl ClipPayload {
+    #[must_use]
+    pub fn content_type(&self) -> ContentType {
+        match self {
+            Self::Text { .. } => ContentType::Text,
+            Self::Link { .. } => ContentType::Link,
+            Self::Email { .. } => ContentType::Email,
+            Self::Color { .. } => ContentType::Color,
+            Self::Image { .. } => ContentType::Image,
+            Self::File { .. } => ContentType::File,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceAppInfo {
     pub exe_name: ExeName,

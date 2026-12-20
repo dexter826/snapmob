@@ -15,7 +15,7 @@ use crate::ui::{
             ConfirmAction, ConfirmActionCallback, ConfirmDialogKind, ConfirmDialogState,
             render_confirm_dialog,
         },
-        footer_bar::render_footer_bar,
+        footer_bar::{FooterActionsMode, FooterBarProps, render_footer_bar},
         metadata_pane::render_metadata_pane,
         preview_pane::render_preview_pane,
         search_bar::render_search_bar,
@@ -26,7 +26,7 @@ use crate::ui::{
 
 impl MainPopupView {
     fn render_left_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = self.palette;
+        let palette = self.appearance.palette;
         let row_count = self.list_state.rows().len();
 
         let content = if row_count == 0 {
@@ -57,7 +57,7 @@ impl MainPopupView {
                 let this = entity.read(cx);
                 let rows = this.list_state.rows();
                 let selected_row = this.list_state.selected_row_index();
-                let palette = this.palette;
+                let palette = this.appearance.palette;
 
                 range
                     .filter_map(|row_index| {
@@ -102,12 +102,12 @@ impl MainPopupView {
     }
 
     fn render_right_pane(&self) -> impl IntoElement {
-        let palette = self.palette;
+        let palette = self.appearance.palette;
         let source_icon = self
             .selected_item
             .as_ref()
             .and_then(|item| item.source_app.icon_key.as_deref())
-            .and_then(|key| self.icon_cache.get(key));
+            .and_then(|key| self.media.icon_cache.get(key));
 
         div()
             .flex_1()
@@ -118,7 +118,7 @@ impl MainPopupView {
             .overflow_hidden()
             .child(render_preview_pane(
                 self.selected_item.as_ref(),
-                &self.image_preview,
+                &self.media.image_preview,
                 &palette,
             ))
             .child(div().h(px(1.0)).w_full().bg(palette.border))
@@ -130,10 +130,10 @@ impl MainPopupView {
     }
 
     fn render_active_overlay(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let palette = self.palette;
+        let palette = self.appearance.palette;
         let entity = cx.entity().downgrade();
 
-        match self.active_overlay {
+        match self.overlay.active {
             ActiveOverlay::None | ActiveOverlay::Settings => None,
             ActiveOverlay::TypeFilter => {
                 let on_select: FilterSelectCallback = Rc::new(
@@ -147,7 +147,7 @@ impl MainPopupView {
                 );
                 Some(
                     render_type_filter_popover(
-                        self.type_filter_state,
+                        self.overlay.type_filter,
                         self.filter,
                         &palette,
                         &on_select,
@@ -158,7 +158,7 @@ impl MainPopupView {
             }
             ActiveOverlay::ActionPanel => {
                 let actions = self.current_filtered_actions();
-                self.action_panel_state.clamp(actions.len());
+                self.overlay.action_panel.clamp(actions.len());
                 let on_execute: ActionExecuteCallback =
                     Rc::new(move |kind: ActionKind, window: &mut Window, cx: &mut App| {
                         if let Some(view) = entity.upgrade() {
@@ -170,7 +170,7 @@ impl MainPopupView {
                 Some(
                     render_action_panel(
                         &actions,
-                        self.action_panel_state,
+                        self.overlay.action_panel,
                         &self.action_filter_input,
                         &palette,
                         &on_execute,
@@ -180,12 +180,13 @@ impl MainPopupView {
                 )
             }
             ActiveOverlay::ConfirmDeletePinned(_) | ActiveOverlay::ConfirmDeleteAll => {
-                let fallback_kind = match self.active_overlay {
+                let fallback_kind = match self.overlay.active {
                     ActiveOverlay::ConfirmDeletePinned(id) => ConfirmDialogKind::DeletePinned(id),
                     _ => ConfirmDialogKind::DeleteAll,
                 };
                 let state = self
-                    .confirm_dialog_state
+                    .overlay
+                    .confirm_dialog
                     .unwrap_or_else(|| ConfirmDialogState::new(fallback_kind));
                 let on_action: ConfirmActionCallback = Rc::new(
                     move |action: ConfirmAction, window: &mut Window, cx: &mut App| {
@@ -210,7 +211,7 @@ impl MainPopupView {
     }
 
     fn render_settings_body(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let palette = self.palette;
+        let palette = self.appearance.palette;
         let entity = cx.entity().downgrade();
         let on_action: SettingsActionCallback = Rc::new(
             move |action: SettingsAction, window: &mut Window, cx: &mut App| {
@@ -237,7 +238,7 @@ impl MainPopupView {
     }
 
     fn render_main_body(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let palette = self.palette;
+        let palette = self.appearance.palette;
         div()
             .flex_1()
             .min_h_0()
@@ -248,7 +249,7 @@ impl MainPopupView {
             .child(render_search_bar(
                 &self.search_input,
                 self.filter,
-                self.active_overlay == ActiveOverlay::TypeFilter,
+                self.overlay.active == ActiveOverlay::TypeFilter,
                 &palette,
                 cx.listener(|this, _event, window, cx| {
                     this.toggle_type_filter_overlay(window, cx);
@@ -272,21 +273,17 @@ impl MainPopupView {
 }
 
 impl Render for MainPopupView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let show_settings =
-            should_render_settings_body(self.active_overlay, self.confirm_return_to_settings);
-        if self.pending_settings_input_sync && show_settings {
-            self.pending_settings_input_sync = false;
-            self.settings_state
-                .sync_numeric_inputs_from_config(&self.config, window, cx);
-        }
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let show_settings = should_render_settings_body(
+            self.overlay.active,
+            self.overlay.confirm_return_to_settings,
+        );
 
-        let palette = self.palette;
-        let surface_bg = palette.window_surface(self.backdrop_active);
+        let palette = self.appearance.palette;
+        let surface_bg = palette.window_surface(self.appearance.backdrop_active);
         let has_selection = self.list_state.selected_id().is_some();
         let show_actions =
-            footer_shows_actions(self.active_overlay, self.confirm_return_to_settings);
-
+            footer_shows_actions(self.overlay.active, self.overlay.confirm_return_to_settings);
         let body = if show_settings {
             self.render_settings_body(cx)
         } else {
@@ -294,6 +291,20 @@ impl Render for MainPopupView {
         };
 
         let overlay = self.render_active_overlay(cx);
+
+        let footer_props = FooterBarProps {
+            active_target_name: self.active_target_name.as_deref(),
+            is_paused: self.is_paused,
+            actions_mode: if show_actions {
+                FooterActionsMode::Actions {
+                    has_selection,
+                    is_open: self.overlay.active == ActiveOverlay::ActionPanel,
+                }
+            } else {
+                FooterActionsMode::CloseHint
+            },
+            notification: self.notification.current.as_ref(),
+        };
 
         div()
             .id("raymob-main-popup")
@@ -311,12 +322,7 @@ impl Render for MainPopupView {
             .child(body)
             .child(div().h(px(1.0)).w_full().bg(palette.border))
             .child(render_footer_bar(
-                self.active_target_name.as_deref(),
-                has_selection,
-                self.is_paused,
-                self.active_overlay == ActiveOverlay::ActionPanel,
-                show_actions,
-                self.notification.as_ref(),
+                &footer_props,
                 &palette,
                 cx.listener(|this, _event, window, cx| {
                     this.toggle_action_panel(window, cx);

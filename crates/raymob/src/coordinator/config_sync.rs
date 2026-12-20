@@ -118,11 +118,7 @@ impl WorkerState<'_> {
     }
 
     fn rebind_hotkey(&self, chord: &HotkeyChord) -> Result<bool, String> {
-        let guard = self
-            .hotkey
-            .lock()
-            .map_err(|_| "Hotkey service lock was poisoned".to_owned())?;
-        let Some(manager) = guard.as_ref() else {
+        let Some(manager) = self.hotkey.as_ref() else {
             return Ok(false);
         };
         manager

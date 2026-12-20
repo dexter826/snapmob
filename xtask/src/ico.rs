@@ -40,28 +40,21 @@ fn parse_ico_resolutions(bytes: &[u8]) -> Result<Vec<(u16, u16)>> {
     }
 
     let mut resolutions = Vec::with_capacity(count);
-    for idx in 0..count {
-        let base = 6 + idx * 16;
-        let width = match bytes[base] {
+    for (idx, entry) in bytes[6..dir_end].chunks_exact(16).enumerate() {
+        let width = match entry[0] {
             0 => 256,
             other => u16::from(other),
         };
-        let height = match bytes[base + 1] {
+        let height = match entry[1] {
             0 => 256,
             other => u16::from(other),
         };
         let payload_len = usize::try_from(u32::from_le_bytes([
-            bytes[base + 8],
-            bytes[base + 9],
-            bytes[base + 10],
-            bytes[base + 11],
+            entry[8], entry[9], entry[10], entry[11],
         ]))
         .context("ICO entry length overflow")?;
         let payload_offset = usize::try_from(u32::from_le_bytes([
-            bytes[base + 12],
-            bytes[base + 13],
-            bytes[base + 14],
-            bytes[base + 15],
+            entry[12], entry[13], entry[14], entry[15],
         ]))
         .context("ICO entry offset overflow")?;
 

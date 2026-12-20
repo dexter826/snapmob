@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::Local;
+use chrono::{Local, NaiveDate};
 use raymob_core::{
     domain::{BlobId, ClipId, ClipItem, ClipPayload, ContentType, TypeFilter},
     services::SearchIndex,
@@ -125,9 +125,22 @@ impl IndexedCatalog {
     }
 
     pub(super) fn query_rows(&mut self, query: &str, filter: TypeFilter) -> Vec<ListRow> {
-        let today = Local::now().date_naive();
+        self.query_rows_on(query, filter, Local::now().date_naive())
+    }
+
+    pub(super) fn query_rows_on(
+        &mut self,
+        query: &str,
+        filter: TypeFilter,
+        today: NaiveDate,
+    ) -> Vec<ListRow> {
         let sections = self.index.query(query, filter, today);
-        let mut rows = Vec::new();
+        let capacity = sections
+            .iter()
+            .filter(|section| !section.ids.is_empty())
+            .map(|section| section.ids.len() + 1)
+            .sum();
+        let mut rows = Vec::with_capacity(capacity);
         for section in sections {
             if section.ids.is_empty() {
                 continue;

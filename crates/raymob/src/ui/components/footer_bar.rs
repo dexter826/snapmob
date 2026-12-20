@@ -7,39 +7,49 @@ use crate::{
     ui::theme::ThemePalette,
 };
 
-#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+#[derive(Clone, Copy, Debug)]
+pub enum FooterActionsMode {
+    CloseHint,
+    Actions { has_selection: bool, is_open: bool },
+}
+
+pub struct FooterBarProps<'a> {
+    pub active_target_name: Option<&'a str>,
+    pub is_paused: bool,
+    pub actions_mode: FooterActionsMode,
+    pub notification: Option<&'a UiNotification>,
+}
+
 pub fn render_footer_bar(
-    active_target_name: Option<&str>,
-    has_selection: bool,
-    is_paused: bool,
-    is_actions_open: bool,
-    show_actions: bool,
-    notification: Option<&UiNotification>,
+    props: &FooterBarProps<'_>,
     palette: &ThemePalette,
     on_actions_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let paste_label = match active_target_name {
-        Some(name) if !name.is_empty() => format!("Paste to {name}"),
-        _ => "Paste".to_owned(),
-    };
-
-    let left_status = if let Some(notice) = notification {
+    let left_status = if let Some(notice) = props.notification {
         render_notification_pill(notice, palette).into_any_element()
     } else {
-        render_brand_status(is_paused, palette).into_any_element()
+        render_brand_status(props.is_paused, palette).into_any_element()
     };
 
-    let right_hints = if show_actions {
-        render_action_hints(
-            &paste_label,
+    let right_hints = match props.actions_mode {
+        FooterActionsMode::Actions {
             has_selection,
-            is_actions_open,
-            palette,
-            on_actions_click,
-        )
-        .into_any_element()
-    } else {
-        render_close_hint(palette).into_any_element()
+            is_open,
+        } => {
+            let paste_label = match props.active_target_name {
+                Some(name) if !name.is_empty() => format!("Paste to {name}"),
+                _ => "Paste".to_owned(),
+            };
+            render_action_hints(
+                paste_label,
+                has_selection,
+                is_open,
+                palette,
+                on_actions_click,
+            )
+            .into_any_element()
+        }
+        FooterActionsMode::CloseHint => render_close_hint(palette).into_any_element(),
     };
 
     div()
@@ -142,7 +152,7 @@ fn render_brand_status(is_paused: bool, palette: &ThemePalette) -> impl IntoElem
 }
 
 fn render_action_hints(
-    paste_label: &str,
+    paste_label: String,
     has_selection: bool,
     is_actions_open: bool,
     palette: &ThemePalette,
@@ -168,7 +178,7 @@ fn render_action_hints(
                         } else {
                             palette.text_muted
                         })
-                        .child(paste_label.to_owned()),
+                        .child(paste_label),
                 )
                 .child(keycap("↵", palette)),
         )
@@ -209,7 +219,7 @@ fn render_action_hints(
         )
 }
 
-pub(crate) fn keycap(label: &str, palette: &ThemePalette) -> impl IntoElement {
+pub(crate) fn keycap(label: &'static str, palette: &ThemePalette) -> impl IntoElement {
     div()
         .px(px(5.0))
         .py(px(1.0))
@@ -220,5 +230,5 @@ pub(crate) fn keycap(label: &str, palette: &ThemePalette) -> impl IntoElement {
         .text_size(px(10.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(palette.text_secondary)
-        .child(label.to_owned())
+        .child(label)
 }

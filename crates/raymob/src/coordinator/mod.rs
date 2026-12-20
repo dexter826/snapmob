@@ -15,19 +15,15 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 
-#[allow(
-    unused_imports,
-    reason = "re-exported to preserve coordinator module public API"
-)]
+#[cfg(test)]
 pub use protocol::ADMIN_PASTE_NOTICE;
 pub use protocol::{
     AppStateSnapshot, CoordinatorInit, NotificationKind, UiCommand, UiEvent, UiNotification,
     notification_for_paste_outcome, now_unix_ms, should_surface_paste_notice,
 };
 
-const COMMAND_CHANNEL_CAPACITY: usize = 64;
 const EVENT_CHANNEL_CAPACITY: usize = 128;
 
 /// Owns the single background storage & clipboard worker thread (`"raymob-worker"`).
@@ -46,7 +42,7 @@ impl AppCoordinator {
     /// # Errors
     /// Returns an error if the worker thread cannot be spawned.
     pub fn start(init: CoordinatorInit) -> Result<Self> {
-        let (cmd_tx, cmd_rx) = bounded(COMMAND_CHANNEL_CAPACITY);
+        let (cmd_tx, cmd_rx) = unbounded();
         let (events_tx, events_rx) = bounded(EVENT_CHANNEL_CAPACITY);
         let (shutdown_tx, shutdown_rx) = bounded(1);
         let shutdown_flag = Arc::new(AtomicBool::new(false));
@@ -107,8 +103,10 @@ impl AppCoordinator {
     pub fn shutdown(&mut self) {
         self.shutdown_flag.store(true, Ordering::Release);
         drop(self.shutdown_tx.take());
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+        if let Some(worker) = self.worker.take()
+            && let Err(panic_payload) = worker.join()
+        {
+            tracing::error!("raymob-worker thread panicked during shutdown: {panic_payload:?}");
         }
     }
 }

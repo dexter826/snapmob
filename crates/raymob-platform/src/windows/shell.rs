@@ -123,9 +123,13 @@ fn normalize_non_unc_explorer_path(path: &str) -> Result<String, PlatformError> 
     Ok(trimmed.to_owned())
 }
 
-fn shell_execute_open(file: PCWSTR, parameters: PCWSTR) -> Result<(), PlatformError> {
-    // SAFETY: `file` and `parameters` are valid NUL-terminated UTF-16 strings (or null) for the call.
-    let result = unsafe { ShellExecuteW(None, w!("open"), file, parameters, None, SW_SHOWNORMAL) };
+fn shell_execute_open(file: &HSTRING, parameters: Option<&HSTRING>) -> Result<(), PlatformError> {
+    // SAFETY: `file` and optional `parameters` are live NUL-terminated UTF-16 `HSTRING`s for the call.
+    let result = unsafe {
+        let file_ptr = PCWSTR::from_raw(file.as_ptr());
+        let params_ptr = parameters.map_or(PCWSTR::null(), |p| PCWSTR::from_raw(p.as_ptr()));
+        ShellExecuteW(None, w!("open"), file_ptr, params_ptr, None, SW_SHOWNORMAL)
+    };
     let code = result.0 as isize;
     if code <= 32 {
         return Err(PlatformError::ShellLaunchFailed { code });
@@ -139,13 +143,14 @@ impl ShellLauncher for WinShellLauncher {
     fn open_url(&self, url: &HttpUrl) -> Result<(), Self::Error> {
         let validated = validate_shell_http_url(url.as_str())?;
         let wide_url = HSTRING::from(validated);
-        shell_execute_open(PCWSTR(wide_url.as_ptr()), PCWSTR::null())
+        shell_execute_open(&wide_url, None)
     }
 
     fn reveal_in_explorer(&self, path: &Path) -> Result<(), Self::Error> {
         let args = format_explorer_select_arg(path)?;
+        let wide_exe = HSTRING::from("explorer.exe");
         let wide_args = HSTRING::from(args);
-        shell_execute_open(w!("explorer.exe"), PCWSTR(wide_args.as_ptr()))
+        shell_execute_open(&wide_exe, Some(&wide_args))
     }
 }
 

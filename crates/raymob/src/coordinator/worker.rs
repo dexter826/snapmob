@@ -2,13 +2,13 @@ use std::{
     collections::HashSet,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::Instant,
 };
 
-use crossbeam_channel::{Receiver, Sender, after, bounded, select};
+use crossbeam_channel::{Receiver, Sender, after, never, select};
 use raymob_core::{
     config::Config,
     domain::{BlobId, TypeFilter},
@@ -37,7 +37,7 @@ use super::{
 pub(super) trait WorkerBackend {
     fn retention_scheduler(&self) -> &RetentionScheduler;
     fn on_command(&mut self, command: UiCommand) -> bool;
-    fn on_clipboard_event(&mut self, event: &ClipboardEvent);
+    fn on_clipboard_event(&mut self, event: ClipboardEvent);
     fn on_clipboard_disconnected(&mut self);
     fn on_retention_due(&mut self);
     fn on_shutdown(&mut self);
@@ -55,7 +55,7 @@ pub(super) struct WorkerState<'a> {
     pub(super) app_info: Arc<WinAppInfoProvider>,
     pub(super) shell_launcher: WinShellLauncher,
     pub(super) startup_manager: Option<WinStartupManager>,
-    pub(super) hotkey: Arc<Mutex<Option<WinHotkeyManager>>>,
+    pub(super) hotkey: Option<WinHotkeyManager>,
     pub(super) watcher: Option<WinClipboardWatcher>,
     pub(super) paused: Arc<AtomicBool>,
     pub(super) query: String,
@@ -94,10 +94,7 @@ impl WorkerState<'_> {
     }
 
     fn active_hotkey_backend(&self) -> Option<HotkeyBackendKind> {
-        self.hotkey
-            .lock()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(WinHotkeyManager::active_backend))
+        self.hotkey.as_ref().map(WinHotkeyManager::active_backend)
     }
 
     pub(super) fn publish_config(&self) {
@@ -277,15 +274,13 @@ pub(super) fn run_worker_thread(
         }
     };
 
-    let (_never_tx, never_rx) = bounded::<ClipboardEvent>(1);
-    let clip_rx = watcher
-        .as_ref()
-        .map_or_else(|| never_rx.clone(), |w| w.events().clone());
+    let clip_rx = watcher.as_ref().map_or_else(never, |w| w.events().clone());
     state.watcher = watcher;
 
     run_worker_loop(&mut state, cmd_rx, &clip_rx, shutdown_rx);
 
     drop(state.watcher.take());
+    drop(state.hotkey.take());
 }
 
 /// Production event/timer/shutdown loop shared directly by `"raymob-worker"` and unit tests.
@@ -295,65 +290,39 @@ pub(super) fn run_worker_loop<B: WorkerBackend>(
     clip_rx: &Receiver<ClipboardEvent>,
     shutdown_rx: &Receiver<()>,
 ) {
-    let (_never_tx, never_rx) = bounded::<ClipboardEvent>(1);
+    let never_clip_rx = never::<ClipboardEvent>();
     let mut active_clip_rx = clip_rx;
 
     loop {
-        if let Some(remaining) = backend
+        let retention_rx = backend
             .retention_scheduler()
             .time_until_deadline(Instant::now())
-        {
-            select! {
-                recv(shutdown_rx) -> _ => {
-                    backend.on_shutdown();
-                    break;
-                }
-                recv(cmd_rx) -> msg => {
-                    if let Ok(command) = msg {
-                        if !backend.on_command(command) {
-                            break;
-                        }
-                    } else {
-                        backend.on_shutdown();
+            .map_or_else(never, after);
+        select! {
+            recv(shutdown_rx) -> _ => {
+                backend.on_shutdown();
+                break;
+            }
+            recv(cmd_rx) -> msg => {
+                if let Ok(command) = msg {
+                    if !backend.on_command(command) {
                         break;
                     }
-                }
-                recv(active_clip_rx) -> msg => {
-                    if let Ok(event) = msg {
-                        backend.on_clipboard_event(&event);
-                    } else {
-                        backend.on_clipboard_disconnected();
-                        active_clip_rx = &never_rx;
-                    }
-                }
-                recv(after(remaining)) -> _ => {
-                    backend.on_retention_due();
+                } else {
+                    backend.on_shutdown();
+                    break;
                 }
             }
-        } else {
-            select! {
-                recv(shutdown_rx) -> _ => {
-                    backend.on_shutdown();
-                    break;
+            recv(active_clip_rx) -> msg => {
+                if let Ok(event) = msg {
+                    backend.on_clipboard_event(event);
+                } else {
+                    backend.on_clipboard_disconnected();
+                    active_clip_rx = &never_clip_rx;
                 }
-                recv(cmd_rx) -> msg => {
-                    if let Ok(command) = msg {
-                        if !backend.on_command(command) {
-                            break;
-                        }
-                    } else {
-                        backend.on_shutdown();
-                        break;
-                    }
-                }
-                recv(active_clip_rx) -> msg => {
-                    if let Ok(event) = msg {
-                        backend.on_clipboard_event(&event);
-                    } else {
-                        backend.on_clipboard_disconnected();
-                        active_clip_rx = &never_rx;
-                    }
-                }
+            }
+            recv(retention_rx) -> _ => {
+                backend.on_retention_due();
             }
         }
     }

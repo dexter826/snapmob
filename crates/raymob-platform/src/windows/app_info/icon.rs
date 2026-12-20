@@ -60,7 +60,8 @@ pub(super) fn extract_private_icon(exe_path: &Path) -> Option<OwnedHicon> {
     if count == 0 || count == u32::MAX {
         return None;
     }
-    OwnedHicon::new(icons[0])
+    // SAFETY: `PrivateExtractIconsW` returned a fresh HICON uniquely owned by this caller.
+    unsafe { OwnedHicon::new(icons[0]) }
 }
 
 pub(super) fn extract_shell_icon(exe_path: &Path) -> Option<OwnedHicon> {
@@ -80,7 +81,8 @@ pub(super) fn extract_shell_icon(exe_path: &Path) -> Option<OwnedHicon> {
     if res == 0 {
         return None;
     }
-    OwnedHicon::new(shfi.hIcon)
+    // SAFETY: `SHGetFileInfoW` with `SHGFI_ICON` allocates a fresh HICON uniquely owned by this caller.
+    unsafe { OwnedHicon::new(shfi.hIcon) }
 }
 
 pub(super) fn hicon_to_rgba_32(icon: &OwnedHicon) -> Result<Option<RgbaImage>, PlatformError> {

@@ -1,6 +1,5 @@
 use gpui::{Context, Focusable, Window};
 use raymob_core::{
-    config::Config,
     domain::{ClipId, ClipPayload, TypeFilter},
     ports::PasteMode,
 };
@@ -8,22 +7,15 @@ use raymob_core::{
 use super::MainPopupView;
 use crate::{
     coordinator::UiCommand,
-    ui::{
-        components::{
-            action_panel::{
-                ActionDescriptor, ActionKind, build_context_actions, build_empty_context_actions,
-                filter_actions,
-            },
-            confirm_dialog::{ConfirmAction, ConfirmDialogKind, ConfirmDialogState},
-            hotkey_recorder::default_win_v_chord,
-            type_filter_popover::TypeFilterPopoverState,
+    ui::components::{
+        action_panel::{
+            ActionDescriptor, ActionKind, build_context_actions, build_empty_context_actions,
+            filter_actions,
         },
-        views::settings::{SettingsAction, append_excluded_app, parse_positive_setting},
+        confirm_dialog::{ConfirmAction, ConfirmDialogKind, ConfirmDialogState},
+        type_filter_popover::TypeFilterPopoverState,
     },
 };
-
-const MAX_ALLOWED_ITEMS: u32 = 100_000;
-const MAX_ALLOWED_IMAGE_MB: u32 = 500;
 
 /// Tracks which in-app overlay is active (controls `Esc` handling and focus-loss protection).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -116,14 +108,14 @@ pub const fn resolve_escape_action(
 
 impl MainPopupView {
     pub(super) fn clear_transient_overlay_state(&mut self) {
-        self.confirm_dialog_state = None;
-        self.confirm_return_to_settings = false;
+        self.overlay.confirm_dialog = None;
+        self.overlay.confirm_return_to_settings = false;
         self.settings_state.is_recording_hotkey = false;
         self.settings_state.hotkey_error = None;
     }
 
     pub(super) fn set_overlay(&mut self, overlay: ActiveOverlay) {
-        self.active_overlay = overlay;
+        self.overlay.active = overlay;
         if let Some(controller) = &self.window_controller {
             controller.set_overlay_open(overlay != ActiveOverlay::None);
         }
@@ -131,7 +123,7 @@ impl MainPopupView {
 
     pub(super) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (next_overlay, _) =
-            resolve_overlay_dismiss(self.active_overlay, self.confirm_return_to_settings);
+            resolve_overlay_dismiss(self.overlay.active, self.overlay.confirm_return_to_settings);
         self.clear_transient_overlay_state();
         self.set_overlay(next_overlay);
         if next_overlay == ActiveOverlay::Settings {
@@ -147,10 +139,10 @@ impl MainPopupView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_overlay == ActiveOverlay::TypeFilter {
+        if self.overlay.active == ActiveOverlay::TypeFilter {
             self.close_overlay(window, cx);
         } else {
-            self.type_filter_state = TypeFilterPopoverState::from_active(self.filter);
+            self.overlay.type_filter = TypeFilterPopoverState::from_active(self.filter);
             self.clear_transient_overlay_state();
             self.set_overlay(ActiveOverlay::TypeFilter);
             window.focus(&self.focus_handle);
@@ -176,18 +168,18 @@ impl MainPopupView {
 
     pub(super) fn toggle_action_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(
-            self.active_overlay,
+            self.overlay.active,
             ActiveOverlay::Settings
                 | ActiveOverlay::ConfirmDeletePinned(_)
                 | ActiveOverlay::ConfirmDeleteAll
         ) {
             return;
         }
-        if self.active_overlay == ActiveOverlay::ActionPanel {
+        if self.overlay.active == ActiveOverlay::ActionPanel {
             self.close_overlay(window, cx);
         } else {
             self.action_filter_query.clear();
-            self.action_panel_state.reset();
+            self.overlay.action_panel.reset();
             self.clear_transient_overlay_state();
             self.action_filter_input
                 .update(cx, |state, cx| state.set_value("", window, cx));
@@ -209,8 +201,8 @@ impl MainPopupView {
             ConfirmDialogKind::DeleteAll => ActiveOverlay::ConfirmDeleteAll,
         };
         self.clear_transient_overlay_state();
-        self.confirm_return_to_settings = return_to_settings;
-        self.confirm_dialog_state = Some(ConfirmDialogState::new(kind));
+        self.overlay.confirm_return_to_settings = return_to_settings;
+        self.overlay.confirm_dialog = Some(ConfirmDialogState::new(kind));
         self.set_overlay(overlay);
         window.focus(&self.focus_handle);
         cx.notify();
@@ -318,121 +310,5 @@ impl MainPopupView {
                 cx.notify();
             }
         }
-    }
-
-    pub(super) fn handle_settings_action(
-        &mut self,
-        action: SettingsAction,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match action {
-            SettingsAction::Back => self.close_overlay(window, cx),
-            SettingsAction::UpdateConfig(next) => {
-                self.settings_state.max_items_error = None;
-                self.settings_state.max_image_mb_error = None;
-                self.dispatch_config_update(next, cx);
-            }
-            SettingsAction::ToggleRecordHotkey => {
-                self.settings_state.is_recording_hotkey = !self.settings_state.is_recording_hotkey;
-                self.settings_state.hotkey_error = None;
-                if self.settings_state.is_recording_hotkey {
-                    window.focus(&self.focus_handle);
-                }
-                cx.notify();
-            }
-            SettingsAction::ResetHotkey => {
-                self.settings_state.is_recording_hotkey = false;
-                self.settings_state.hotkey_error = None;
-                let mut next = self.config.clone();
-                next.hotkey = default_win_v_chord();
-                self.dispatch_config_update(next, cx);
-            }
-            SettingsAction::AddExcludedApp => self.submit_excluded_app(window, cx),
-            SettingsAction::RemoveExcludedApp(idx) => {
-                let mut next = self.config.clone();
-                if idx < next.privacy.excluded_apps.len() {
-                    next.privacy.excluded_apps.remove(idx);
-                    self.settings_state.excluded_app_error = None;
-                    self.dispatch_config_update(next, cx);
-                }
-            }
-            SettingsAction::ApplyMaxItems => self.submit_max_items(window, cx),
-            SettingsAction::ApplyMaxImageMb => self.submit_max_image_mb(window, cx),
-            SettingsAction::OpenClearHistoryConfirm => {
-                self.open_confirm_dialog(ConfirmDialogKind::DeleteAll, true, window, cx);
-            }
-        }
-    }
-
-    pub(super) fn submit_excluded_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let raw = self
-            .settings_state
-            .excluded_app_input
-            .read(cx)
-            .value()
-            .to_string();
-        match append_excluded_app(&self.config.privacy.excluded_apps, &raw) {
-            Ok(updated_apps) => {
-                self.settings_state.excluded_app_error = None;
-                self.settings_state
-                    .excluded_app_input
-                    .update(cx, |state, cx| state.set_value("", window, cx));
-                let mut next = self.config.clone();
-                next.privacy.excluded_apps = updated_apps;
-                self.dispatch_config_update(next, cx);
-            }
-            Err(message) => {
-                self.settings_state.excluded_app_error = Some(message);
-                cx.notify();
-            }
-        }
-    }
-
-    pub(super) fn submit_max_items(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let raw = self
-            .settings_state
-            .max_items_input
-            .read(cx)
-            .value()
-            .to_string();
-        match parse_positive_setting(&raw, "Maximum items", MAX_ALLOWED_ITEMS) {
-            Ok(max_items) => {
-                self.settings_state.max_items_error = None;
-                let mut next = self.config.clone();
-                next.history.max_items = max_items;
-                self.dispatch_config_update(next, cx);
-            }
-            Err(message) => {
-                self.settings_state.max_items_error = Some(message);
-                cx.notify();
-            }
-        }
-    }
-
-    pub(super) fn submit_max_image_mb(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let raw = self
-            .settings_state
-            .max_image_mb_input
-            .read(cx)
-            .value()
-            .to_string();
-        match parse_positive_setting(&raw, "Maximum image size", MAX_ALLOWED_IMAGE_MB) {
-            Ok(max_image_mb) => {
-                self.settings_state.max_image_mb_error = None;
-                let mut next = self.config.clone();
-                next.history.max_image_mb = max_image_mb;
-                self.dispatch_config_update(next, cx);
-            }
-            Err(message) => {
-                self.settings_state.max_image_mb_error = Some(message);
-                cx.notify();
-            }
-        }
-    }
-
-    pub(super) fn dispatch_config_update(&mut self, next: Config, cx: &mut Context<Self>) {
-        (self.send_command)(UiCommand::UpdateConfig(next));
-        cx.notify();
     }
 }

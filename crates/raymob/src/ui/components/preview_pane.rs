@@ -253,14 +253,18 @@ fn render_color_preview(
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
-                .child(color_value_row("HEX", &formats.hex, palette))
-                .child(color_value_row("RGB", &formats.rgb, palette))
-                .child(color_value_row("HSL", &formats.hsl, palette))
-                .child(color_value_row("Raw", raw.trim(), palette)),
+                .child(color_value_row("HEX", formats.hex, palette))
+                .child(color_value_row("RGB", formats.rgb, palette))
+                .child(color_value_row("HSL", formats.hsl, palette))
+                .child(color_value_row("Raw", raw.trim().to_owned(), palette)),
         )
 }
 
-fn color_value_row(label: &str, value: &str, palette: &ThemePalette) -> impl IntoElement {
+fn color_value_row(
+    label: &'static str,
+    value: impl IntoElement,
+    palette: &ThemePalette,
+) -> impl IntoElement {
     div()
         .w_full()
         .flex()
@@ -272,14 +276,14 @@ fn color_value_row(label: &str, value: &str, palette: &ThemePalette) -> impl Int
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.text_muted)
-                .child(label.to_owned()),
+                .child(label),
         )
         .child(
             div()
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.text_primary)
-                .child(value.to_owned()),
+                .child(value),
         )
 }
 

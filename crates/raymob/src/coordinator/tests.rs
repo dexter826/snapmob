@@ -196,7 +196,7 @@ impl WorkerBackend for TestWorkerBackend<'_> {
         true
     }
 
-    fn on_clipboard_event(&mut self, event: &ClipboardEvent) {
+    fn on_clipboard_event(&mut self, event: ClipboardEvent) {
         if matches!(
             self.service.ingest(event, &self.hmac_key, 20),
             Ok(IngestOutcome::Recorded { .. })
@@ -627,7 +627,7 @@ fn build_temp_worker_state<'a>(
         app_info: Arc::new(WinAppInfoProvider::new()),
         shell_launcher: WinShellLauncher::new(),
         startup_manager: None,
-        hotkey: Arc::new(Mutex::new(None)),
+        hotkey: None,
         watcher: None,
         paused: Arc::new(AtomicBool::new(false)),
         query: String::new(),
@@ -668,8 +668,8 @@ fn test_settings_retention_change_triggers_immediate_retention_flush() {
 
     let base_ms = now_unix_ms();
     let forty_days_ms = 40 * 24 * 60 * 60 * 1_000i64;
-    worker.on_clipboard_event(&make_text_event("old-unpinned", base_ms - forty_days_ms));
-    worker.on_clipboard_event(&make_text_event("old-pinned", base_ms - forty_days_ms + 10));
+    worker.on_clipboard_event(make_text_event("old-unpinned", base_ms - forty_days_ms));
+    worker.on_clipboard_event(make_text_event("old-pinned", base_ms - forty_days_ms + 10));
     let pinned_id = worker
         .catalog
         .query_rows("old-pinned", raymob_core::domain::TypeFilter::All)
@@ -679,7 +679,7 @@ fn test_settings_retention_change_triggers_immediate_retention_flush() {
     worker.on_command(UiCommand::TogglePin { id: pinned_id });
 
     for idx in 0..3i64 {
-        worker.on_clipboard_event(&make_text_event(
+        worker.on_clipboard_event(make_text_event(
             &format!("retention-item-{idx}"),
             base_ms + idx * 100,
         ));
@@ -752,7 +752,7 @@ fn test_settings_save_failure_rolls_back_config_and_emits_error() {
 
     let base_ms = now_unix_ms();
     for idx in 0..3i64 {
-        worker.on_clipboard_event(&make_text_event(
+        worker.on_clipboard_event(make_text_event(
             &format!("keep-item-{idx}"),
             base_ms + idx * 100,
         ));

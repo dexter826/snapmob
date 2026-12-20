@@ -49,6 +49,11 @@ pub enum IngestError<R: Error + 'static, B: Error + 'static> {
 
 pub type IngestResult<R, B> = Result<IngestOutcome, IngestError<R, B>>;
 
+struct MaterializedPayload {
+    payload: ClipPayload,
+    new_blob: Option<BlobId>,
+}
+
 /// Owns the history and blob adapters on a single storage worker.
 pub struct ClipboardService<R, B> {
     repository: R,
@@ -75,11 +80,11 @@ impl<R: HistoryRepository, B: BlobStore> ClipboardService<R, B> {
     /// Returns errors for blob writes, duplicate updates or inserts.
     pub fn ingest(
         &mut self,
-        event: &ClipboardEvent,
+        event: ClipboardEvent,
         hmac_key: &[u8; 32],
         max_image_mb: u32,
     ) -> IngestResult<R::Error, B::Error> {
-        let Some(classified) = classify_snapshot(&event.snapshot) else {
+        let Some(classified) = classify_snapshot(event.snapshot) else {
             return Ok(IngestOutcome::Ignored);
         };
         let content_hash = compute_content_hash(hmac_key, &classified);
@@ -90,51 +95,80 @@ impl<R: HistoryRepository, B: BlobStore> ClipboardService<R, B> {
         if let Some(item) = duplicate {
             return Ok(IngestOutcome::Recorded { item });
         }
-        let mut new_blob = None;
-        let payload = match classified {
+        let Some(materialized) = self.materialize_payload(classified, max_image_mb)? else {
+            return Ok(IngestOutcome::ImageExceedsLimit);
+        };
+        let clip = NewClip {
+            content_hash,
+            payload: materialized.payload,
+            source_app: event.source_app,
+            copied_at_ms: event.copied_at_ms,
+        };
+        let item = self.insert_with_rollback_cleanup(clip, materialized.new_blob)?;
+        Ok(IngestOutcome::Recorded { item })
+    }
+
+    fn materialize_payload(
+        &mut self,
+        classified: ClassifiedClip,
+        max_image_mb: u32,
+    ) -> Result<Option<MaterializedPayload>, IngestError<R::Error, B::Error>> {
+        let (payload, new_blob) = match classified {
             ClassifiedClip::Text {
                 text,
                 char_count,
                 word_count,
-            } => ClipPayload::Text {
-                text,
-                char_count,
-                word_count,
-            },
-            ClassifiedClip::Link { url } => ClipPayload::Link { url },
-            ClassifiedClip::Email { address } => ClipPayload::Email { address },
-            ClassifiedClip::Color(color) => ClipPayload::Color {
-                raw: color.raw().to_owned(),
-                rgba: color.rgba(),
-            },
-            ClassifiedClip::File { paths } => ClipPayload::File {
-                paths,
-                total_size: None,
-            },
+            } => (
+                ClipPayload::Text {
+                    text,
+                    char_count,
+                    word_count,
+                },
+                None,
+            ),
+            ClassifiedClip::Link { url } => (ClipPayload::Link { url }, None),
+            ClassifiedClip::Email { address } => (ClipPayload::Email { address }, None),
+            ClassifiedClip::Color(color) => (
+                ClipPayload::Color {
+                    raw: color.raw().to_owned(),
+                    rgba: color.rgba(),
+                },
+                None,
+            ),
+            ClassifiedClip::File { paths } => (
+                ClipPayload::File {
+                    paths,
+                    total_size: None,
+                },
+                None,
+            ),
             ClassifiedClip::Image(image) => {
                 let BlobWrite::Stored(stored) = self
                     .blobs
                     .write(&image, max_image_mb)
                     .map_err(IngestError::BlobWrite)?
                 else {
-                    return Ok(IngestOutcome::ImageExceedsLimit);
+                    return Ok(None);
                 };
-                new_blob = Some(stored.id.clone());
-                ClipPayload::Image {
+                let new_blob = Some(stored.id.clone());
+                let payload = ClipPayload::Image {
                     blob_id: stored.id,
                     width: image.width(),
                     height: image.height(),
                     byte_size: stored.byte_size,
-                }
+                };
+                (payload, new_blob)
             }
         };
-        let clip = NewClip {
-            content_hash,
-            payload,
-            source_app: event.source_app.clone(),
-            copied_at_ms: event.copied_at_ms,
-        };
-        let item = self.repository.insert(clip).map_err(|error| {
+        Ok(Some(MaterializedPayload { payload, new_blob }))
+    }
+
+    fn insert_with_rollback_cleanup(
+        &mut self,
+        clip: NewClip,
+        new_blob: Option<BlobId>,
+    ) -> Result<ClipItem, IngestError<R::Error, B::Error>> {
+        self.repository.insert(clip).map_err(|error| {
             let cleanup_failure = if matches!(error, InsertError::Uncommitted(_)) {
                 new_blob.and_then(|id| self.cleanup_blob(id))
             } else {
@@ -144,8 +178,7 @@ impl<R: HistoryRepository, B: BlobStore> ClipboardService<R, B> {
                 error,
                 cleanup_failure,
             }
-        })?;
-        Ok(IngestOutcome::Recorded { item })
+        })
     }
 
     /// # Errors

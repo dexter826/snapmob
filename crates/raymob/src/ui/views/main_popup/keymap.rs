@@ -12,6 +12,34 @@ use crate::{
 
 const PAGE_JUMP_ROWS: usize = 10;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModifierChord {
+    None,
+    Shift,
+    Ctrl,
+    CtrlShift,
+    Other,
+}
+
+impl ModifierChord {
+    const fn from_modifiers(mods: Modifiers) -> Self {
+        if mods.alt || mods.platform {
+            return Self::Other;
+        }
+        match (mods.control, mods.shift) {
+            (false, false) => Self::None,
+            (false, true) => Self::Shift,
+            (true, false) => Self::Ctrl,
+            (true, true) => Self::CtrlShift,
+        }
+    }
+
+    fn is_close_chord(self, key: &str) -> bool {
+        (self == Self::None && key == "escape")
+            || (self == Self::Ctrl && key.eq_ignore_ascii_case("w"))
+    }
+}
+
 impl MainPopupView {
     pub(super) fn select_row_index(
         &mut self,
@@ -93,7 +121,7 @@ impl MainPopupView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.active_overlay {
+        match self.overlay.active {
             ActiveOverlay::Settings => self.handle_settings_key_down(event, window, cx),
             ActiveOverlay::ConfirmDeletePinned(_) | ActiveOverlay::ConfirmDeleteAll => {
                 self.handle_confirm_key_down(event, window, cx);
@@ -110,27 +138,23 @@ impl MainPopupView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mods = &event.keystroke.modifiers;
+        let chord = ModifierChord::from_modifiers(event.keystroke.modifiers);
         let key = event.keystroke.key.as_str();
-        let no_mods = !mods.control && !mods.alt && !mods.shift && !mods.platform;
-        let ctrl_only = mods.control && !mods.alt && !mods.shift && !mods.platform;
 
         if self.settings_state.is_recording_hotkey {
             cx.stop_propagation();
             window.prevent_default();
-            if no_mods && key == "escape" {
+            if chord == ModifierChord::None && key == "escape" {
                 self.settings_state.is_recording_hotkey = false;
                 self.settings_state.hotkey_error = None;
                 cx.notify();
                 return;
             }
             match gpui_keystroke_to_chord(&event.keystroke) {
-                Ok(chord) => {
+                Ok(hotkey) => {
                     self.settings_state.is_recording_hotkey = false;
                     self.settings_state.hotkey_error = None;
-                    let mut next = self.config.clone();
-                    next.hotkey = chord;
-                    self.dispatch_config_update(next, cx);
+                    self.update_config(cx, |cfg| cfg.hotkey = hotkey);
                 }
                 Err(message) => {
                     self.settings_state.hotkey_error = Some(message.to_owned());
@@ -140,7 +164,7 @@ impl MainPopupView {
             return;
         }
 
-        if (no_mods && key == "escape") || (ctrl_only && key.eq_ignore_ascii_case("w")) {
+        if chord.is_close_chord(key) {
             cx.stop_propagation();
             window.prevent_default();
             self.close_overlay(window, cx);
@@ -153,32 +177,31 @@ impl MainPopupView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mods = &event.keystroke.modifiers;
+        let chord = ModifierChord::from_modifiers(event.keystroke.modifiers);
         let key = event.keystroke.key.as_str();
-        let no_mods = !mods.control && !mods.alt && !mods.shift && !mods.platform;
-        let shift_only = mods.shift && !mods.control && !mods.alt && !mods.platform;
-        let ctrl_only = mods.control && !mods.alt && !mods.shift && !mods.platform;
 
         cx.stop_propagation();
         window.prevent_default();
 
-        if (no_mods && key == "escape") || (ctrl_only && key.eq_ignore_ascii_case("w")) {
+        if chord.is_close_chord(key) {
             self.close_overlay(window, cx);
             return;
         }
 
-        let Some(state) = self.confirm_dialog_state.as_mut() else {
+        let Some(state) = self.overlay.confirm_dialog.as_mut() else {
             self.close_overlay(window, cx);
             return;
         };
 
-        if no_mods && matches!(key, "tab" | "right" | "down") {
+        if chord == ModifierChord::None && matches!(key, "tab" | "right" | "down") {
             state.move_next();
             cx.notify();
-        } else if (shift_only && key == "tab") || (no_mods && matches!(key, "left" | "up")) {
+        } else if (chord == ModifierChord::Shift && key == "tab")
+            || (chord == ModifierChord::None && matches!(key, "left" | "up"))
+        {
             state.move_prev();
             cx.notify();
-        } else if no_mods && key == "enter" {
+        } else if chord == ModifierChord::None && key == "enter" {
             let action = state.selected_action();
             self.execute_confirm_action(action, window, cx);
         }
@@ -190,28 +213,26 @@ impl MainPopupView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mods = &event.keystroke.modifiers;
+        let chord = ModifierChord::from_modifiers(event.keystroke.modifiers);
         let key = event.keystroke.key.as_str();
-        let no_mods = !mods.control && !mods.alt && !mods.shift && !mods.platform;
-        let ctrl_only = mods.control && !mods.alt && !mods.shift && !mods.platform;
 
-        if no_mods && key == "up" {
+        if chord == ModifierChord::None && key == "up" {
             cx.stop_propagation();
             window.prevent_default();
-            self.type_filter_state.move_prev();
+            self.overlay.type_filter.move_prev();
             cx.notify();
-        } else if no_mods && key == "down" {
+        } else if chord == ModifierChord::None && key == "down" {
             cx.stop_propagation();
             window.prevent_default();
-            self.type_filter_state.move_next();
+            self.overlay.type_filter.move_next();
             cx.notify();
-        } else if no_mods && key == "enter" {
+        } else if chord == ModifierChord::None && key == "enter" {
             cx.stop_propagation();
             window.prevent_default();
-            let chosen = self.type_filter_state.highlighted_filter();
+            let chosen = self.overlay.type_filter.highlighted_filter();
             self.apply_type_filter(chosen, window, cx);
-        } else if (no_mods && key == "escape")
-            || (ctrl_only && (key.eq_ignore_ascii_case("p") || key.eq_ignore_ascii_case("w")))
+        } else if chord.is_close_chord(key)
+            || (chord == ModifierChord::Ctrl && key.eq_ignore_ascii_case("p"))
         {
             cx.stop_propagation();
             window.prevent_default();
@@ -225,33 +246,31 @@ impl MainPopupView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mods = &event.keystroke.modifiers;
+        let chord = ModifierChord::from_modifiers(event.keystroke.modifiers);
         let key = event.keystroke.key.as_str();
-        let no_mods = !mods.control && !mods.alt && !mods.shift && !mods.platform;
-        let ctrl_only = mods.control && !mods.alt && !mods.shift && !mods.platform;
 
-        if no_mods && key == "up" {
+        if chord == ModifierChord::None && key == "up" {
             cx.stop_propagation();
             window.prevent_default();
             let len = self.current_filtered_actions().len();
-            self.action_panel_state.move_prev(len);
+            self.overlay.action_panel.move_prev(len);
             cx.notify();
-        } else if no_mods && key == "down" {
+        } else if chord == ModifierChord::None && key == "down" {
             cx.stop_propagation();
             window.prevent_default();
             let len = self.current_filtered_actions().len();
-            self.action_panel_state.move_next(len);
+            self.overlay.action_panel.move_next(len);
             cx.notify();
-        } else if no_mods && key == "enter" {
+        } else if chord == ModifierChord::None && key == "enter" {
             cx.stop_propagation();
             window.prevent_default();
             let actions = self.current_filtered_actions();
-            self.action_panel_state.clamp(actions.len());
-            if let Some(selected) = actions.get(self.action_panel_state.highlighted_index()) {
+            self.overlay.action_panel.clamp(actions.len());
+            if let Some(selected) = actions.get(self.overlay.action_panel.highlighted_index()) {
                 self.execute_context_action(selected.kind, window, cx);
             }
-        } else if (no_mods && key == "escape")
-            || (ctrl_only && (key.eq_ignore_ascii_case("k") || key.eq_ignore_ascii_case("w")))
+        } else if chord.is_close_chord(key)
+            || (chord == ModifierChord::Ctrl && key.eq_ignore_ascii_case("k"))
         {
             cx.stop_propagation();
             window.prevent_default();
@@ -265,21 +284,19 @@ impl MainPopupView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mods = event.keystroke.modifiers;
+        let chord = ModifierChord::from_modifiers(event.keystroke.modifiers);
         let key = event.keystroke.key.as_str();
-        let no_mods = !mods.control && !mods.alt && !mods.shift && !mods.platform;
-        let ctrl_only = mods.control && !mods.alt && !mods.shift && !mods.platform;
 
-        if self.try_handle_list_navigation(key, no_mods, ctrl_only, window, cx) {
+        if self.try_handle_list_navigation(key, chord, window, cx) {
             return;
         }
-        if self.try_handle_item_action_shortcuts(key, mods, window, cx) {
+        if self.try_handle_item_action_shortcuts(key, chord, window, cx) {
             return;
         }
-        if (no_mods && key == "escape") || (ctrl_only && key.eq_ignore_ascii_case("w")) {
+        if chord.is_close_chord(key) {
             cx.stop_propagation();
             window.prevent_default();
-            let (next_overlay, outcome) = resolve_escape_action(self.active_overlay);
+            let (next_overlay, outcome) = resolve_escape_action(self.overlay.active);
             match outcome {
                 EscapeOutcome::HideWindow => {
                     self.hide_popup(Some(UiCommand::PopupHidden), Some(window), cx);
@@ -296,26 +313,19 @@ impl MainPopupView {
     fn try_handle_list_navigation(
         &mut self,
         key: &str,
-        no_mods: bool,
-        ctrl_only: bool,
+        chord: ModifierChord,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         // Preserve Windows text-editing keys inside Input (Ctrl+X/C/V/A, Home/End without Ctrl).
-        let moved = if no_mods && key == "up" {
-            self.list_state.move_prev()
-        } else if no_mods && key == "down" {
-            self.list_state.move_next()
-        } else if no_mods && key == "pageup" {
-            self.list_state.page_up(PAGE_JUMP_ROWS)
-        } else if no_mods && key == "pagedown" {
-            self.list_state.page_down(PAGE_JUMP_ROWS)
-        } else if ctrl_only && key == "home" {
-            self.list_state.jump_first()
-        } else if ctrl_only && key == "end" {
-            self.list_state.jump_last()
-        } else {
-            return false;
+        let moved = match (chord, key) {
+            (ModifierChord::None, "up") => self.list_state.move_prev(),
+            (ModifierChord::None, "down") => self.list_state.move_next(),
+            (ModifierChord::None, "pageup") => self.list_state.page_up(PAGE_JUMP_ROWS),
+            (ModifierChord::None, "pagedown") => self.list_state.page_down(PAGE_JUMP_ROWS),
+            (ModifierChord::Ctrl, "home") => self.list_state.jump_first(),
+            (ModifierChord::Ctrl, "end") => self.list_state.jump_last(),
+            _ => return false,
         };
 
         cx.stop_propagation();
@@ -327,32 +337,27 @@ impl MainPopupView {
     fn try_handle_item_action_shortcuts(
         &mut self,
         key: &str,
-        mods: Modifiers,
+        chord: ModifierChord,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let no_mods = !mods.control && !mods.alt && !mods.shift && !mods.platform;
-        let shift_only = mods.shift && !mods.control && !mods.alt && !mods.platform;
-        let ctrl_only = mods.control && !mods.alt && !mods.shift && !mods.platform;
-        let ctrl_shift = mods.control && mods.shift && !mods.alt && !mods.platform;
-
-        if no_mods && key == "enter" {
+        if chord == ModifierChord::None && key == "enter" {
             self.paste_selected(PasteMode::Default, window, cx);
-        } else if shift_only && key == "enter" {
+        } else if chord == ModifierChord::Shift && key == "enter" {
             self.paste_selected(PasteMode::FilePaths, window, cx);
-        } else if ctrl_only && key == "enter" {
+        } else if chord == ModifierChord::Ctrl && key == "enter" {
             self.copy_selected_only(window, cx);
-        } else if ctrl_shift && key.eq_ignore_ascii_case("p") {
+        } else if chord == ModifierChord::CtrlShift && key.eq_ignore_ascii_case("p") {
             self.toggle_pin_selected(cx);
-        } else if ctrl_only && key.eq_ignore_ascii_case("p") {
+        } else if chord == ModifierChord::Ctrl && key.eq_ignore_ascii_case("p") {
             self.toggle_type_filter_overlay(window, cx);
-        } else if ctrl_only && key.eq_ignore_ascii_case("k") {
+        } else if chord == ModifierChord::Ctrl && key.eq_ignore_ascii_case("k") {
             self.toggle_action_panel(window, cx);
-        } else if ctrl_only && key == "delete" {
+        } else if chord == ModifierChord::Ctrl && key == "delete" {
             self.trigger_delete_selected(window, cx);
-        } else if ctrl_shift && key == "delete" {
+        } else if chord == ModifierChord::CtrlShift && key == "delete" {
             self.open_confirm_dialog(ConfirmDialogKind::DeleteAll, false, window, cx);
-        } else if ctrl_only && key == "," {
+        } else if chord == ModifierChord::Ctrl && key == "," {
             self.open_settings(window, cx);
         } else {
             return false;

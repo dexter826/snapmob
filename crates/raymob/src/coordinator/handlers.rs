@@ -1,10 +1,11 @@
 use std::{
+    path::Path,
     sync::{Arc, atomic::Ordering},
     time::Instant,
 };
 
 use raymob_core::{
-    domain::{ClipId, ClipItem, ClipPayload, TypeFilter},
+    domain::{ClipId, ClipPayload, TypeFilter},
     ports::{
         AppInfoProvider, BlobStore, ClipboardEvent, DeleteAllScope, HistoryRepository, IconCache,
         InsertError, PasteContent, PasteEngine, PasteMode, PasteOutcome, ShellLauncher,
@@ -20,6 +21,7 @@ use super::{
     should_surface_paste_notice,
     worker::{WorkerBackend, WorkerState},
 };
+use crate::ui::rgba_to_render_image;
 
 impl WorkerState<'_> {
     fn handle_select_item(&mut self, id: ClipId, request_id: u64, refresh_metadata_only: bool) {
@@ -35,51 +37,74 @@ impl WorkerState<'_> {
             }
         };
 
+        let preview_blob_id = (!refresh_metadata_only)
+            .then(|| {
+                item.as_ref().and_then(|loaded| match &loaded.payload {
+                    ClipPayload::Image { blob_id, .. } => Some(blob_id.clone()),
+                    _ => None,
+                })
+            })
+            .flatten();
+        let icon_lookup = (!refresh_metadata_only)
+            .then(|| {
+                item.as_ref().and_then(|loaded| {
+                    loaded
+                        .source_app
+                        .icon_key
+                        .clone()
+                        .map(|key| (key, loaded.source_app.exe_path.clone()))
+                })
+            })
+            .flatten();
+
         self.emit(UiEvent::SelectedItemLoaded {
             request_id,
-            item: item.clone(),
+            item,
             preserve_preview: refresh_metadata_only,
         });
 
-        let Some(item) = item else {
-            return;
-        };
-
-        if !refresh_metadata_only
-            && let ClipPayload::Image { ref blob_id, .. } = item.payload
+        if let Some(blob_id) = preview_blob_id
             && let Some(service) = self.service.as_ref()
         {
-            match service.blobs().decode_preview_cached(blob_id) {
+            match service.blobs().decode_preview_cached(&blob_id) {
                 Ok(image) => {
-                    self.emit(UiEvent::PreviewDecoded {
-                        request_id,
-                        blob_id: blob_id.clone(),
-                        image,
-                    });
+                    if let Some(render_image) = rgba_to_render_image(&image) {
+                        self.emit(UiEvent::PreviewDecoded {
+                            request_id,
+                            blob_id,
+                            image: render_image,
+                        });
+                    } else {
+                        tracing::warn!(
+                            "failed to convert decoded preview {} to RenderImage",
+                            blob_id.as_str()
+                        );
+                        self.emit(UiEvent::PreviewFailed {
+                            request_id,
+                            blob_id,
+                        });
+                    }
                 }
                 Err(err) => {
                     tracing::warn!("failed to decode preview {}: {err}", blob_id.as_str());
                     self.emit(UiEvent::PreviewFailed {
                         request_id,
-                        blob_id: blob_id.clone(),
+                        blob_id,
                     });
                 }
             }
         }
 
-        if !refresh_metadata_only {
-            self.resolve_source_icon(&item);
+        if let Some((icon_key, exe_path)) = icon_lookup {
+            self.resolve_source_icon(icon_key, exe_path.as_deref());
         }
     }
 
-    fn resolve_source_icon(&mut self, item: &ClipItem) {
-        let Some(icon_key) = item.source_app.icon_key.as_deref() else {
-            return;
-        };
-        match self.icons.read(icon_key) {
+    fn resolve_source_icon(&mut self, icon_key: String, exe_path: Option<&Path>) {
+        match self.icons.read(&icon_key) {
             Ok(Some(icon)) => {
                 self.emit(UiEvent::IconResolved {
-                    icon_key: icon_key.to_owned(),
+                    icon_key,
                     icon: Arc::new(icon),
                 });
                 return;
@@ -90,16 +115,16 @@ impl WorkerState<'_> {
             }
         }
 
-        let Some(exe_path) = item.source_app.exe_path.as_deref() else {
+        let Some(exe_path) = exe_path else {
             return;
         };
         match self.app_info.extract_icon_rgba_32(exe_path) {
             Ok(Some(icon)) => {
-                if let Err(err) = self.icons.write(icon_key, &icon) {
+                if let Err(err) = self.icons.write(&icon_key, &icon) {
                     tracing::debug!("icon cache write failed for {icon_key}: {err}");
                 }
                 self.emit(UiEvent::IconResolved {
-                    icon_key: icon_key.to_owned(),
+                    icon_key,
                     icon: Arc::new(icon),
                 });
             }
@@ -301,7 +326,11 @@ impl WorkerState<'_> {
             Ok(None) => {}
             Err(err) => {
                 tracing::warn!("toggle_pin failed: {err}");
-                let _ = self.handle_storage_error(&err);
+                if !self.handle_storage_error(&err) {
+                    self.emit(UiEvent::Notification(UiNotification::error(
+                        "Could not update pin state",
+                    )));
+                }
             }
         }
     }
@@ -385,6 +414,7 @@ impl WorkerBackend for WorkerState<'_> {
             UiCommand::UpdateConfig(next_config) => {
                 self.handle_update_config(next_config);
             }
+            #[cfg(test)]
             UiCommand::Shutdown => {
                 self.on_shutdown();
                 return false;
@@ -393,7 +423,7 @@ impl WorkerBackend for WorkerState<'_> {
         true
     }
 
-    fn on_clipboard_event(&mut self, event: &ClipboardEvent) {
+    fn on_clipboard_event(&mut self, event: ClipboardEvent) {
         let max_image_mb = self.config.history.max_image_mb;
         let hmac_key = *self.crypto.hmac_key();
         let Some(service) = self.service.as_mut() else {

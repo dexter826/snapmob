@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     StorageError,
-    blobs::{decode_png, encode_png, read_png_file},
+    blobs::{decode_png, encode_png, read_bounded_file},
     write_atomic,
 };
 
@@ -52,7 +52,7 @@ impl IconCache for DiskIconCache {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let bytes = read_png_file(file, MAX_ICON_BYTES)?;
+        let bytes = read_bounded_file(file, MAX_ICON_BYTES)?;
         let icon = decode_png(&bytes, ICON_SIDE, 32 * 32 * 4)?;
         check_icon(&icon)?;
         self.icons.lock().put(hash, icon.clone());

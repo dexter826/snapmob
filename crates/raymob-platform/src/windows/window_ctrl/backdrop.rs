@@ -41,7 +41,8 @@ fn read_hkcu_personalize_dword(value_name: &HSTRING) -> Result<Option<u32>, Plat
         return Ok(None);
     }
     status.ok()?;
-    let Some(key) = OwnedHkey::new(raw_key) else {
+    // SAFETY: `raw_key` was just opened by `RegOpenKeyExW` and is uniquely owned here.
+    let Some(key) = (unsafe { OwnedHkey::new(raw_key) }) else {
         return Ok(None);
     };
 

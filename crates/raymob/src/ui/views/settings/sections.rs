@@ -47,8 +47,6 @@ pub(super) fn render_retention_section(
     on_action: &SettingsActionCallback,
 ) -> impl IntoElement {
     let day_buttons = RETENTION_DAY_PRESETS.iter().map(|&(days, label)| {
-        let mut next = config.clone();
-        next.history.retention_days = days;
         let active = config.history.retention_days == days;
         let cb = Rc::clone(on_action);
         option_chip(
@@ -57,14 +55,12 @@ pub(super) fn render_retention_section(
             active,
             palette,
             move |_, window, cx| {
-                cb(SettingsAction::UpdateConfig(next.clone()), window, cx);
+                cb(SettingsAction::SetRetentionDays(days), window, cx);
             },
         )
     });
 
     let max_items_chips = MAX_ITEMS_PRESETS.iter().map(|&(count, label)| {
-        let mut next = config.clone();
-        next.history.max_items = count;
         let active = config.history.max_items == count;
         let cb = Rc::clone(on_action);
         option_chip(
@@ -73,14 +69,12 @@ pub(super) fn render_retention_section(
             active,
             palette,
             move |_, window, cx| {
-                cb(SettingsAction::UpdateConfig(next.clone()), window, cx);
+                cb(SettingsAction::SetMaxItems(count), window, cx);
             },
         )
     });
 
     let max_img_chips = MAX_IMAGE_MB_PRESETS.iter().map(|&(mb, label)| {
-        let mut next = config.clone();
-        next.history.max_image_mb = mb;
         let active = config.history.max_image_mb == mb;
         let cb = Rc::clone(on_action);
         option_chip(
@@ -89,7 +83,7 @@ pub(super) fn render_retention_section(
             active,
             palette,
             move |_, window, cx| {
-                cb(SettingsAction::UpdateConfig(next.clone()), window, cx);
+                cb(SettingsAction::SetMaxImageMb(mb), window, cx);
             },
         )
     });
@@ -154,8 +148,6 @@ pub(super) fn render_appearance_section(
         .into_iter()
         .enumerate()
         .map(|(idx, (mode, label))| {
-            let mut next = config.clone();
-            next.appearance.theme = mode;
             let cb = Rc::clone(on_action);
             option_chip(
                 ("theme-mode", idx),
@@ -163,7 +155,7 @@ pub(super) fn render_appearance_section(
                 config.appearance.theme == mode,
                 palette,
                 move |_, window, cx| {
-                    cb(SettingsAction::UpdateConfig(next.clone()), window, cx);
+                    cb(SettingsAction::SetThemeMode(mode), window, cx);
                 },
             )
         });
@@ -172,8 +164,6 @@ pub(super) fn render_appearance_section(
         .into_iter()
         .enumerate()
         .map(|(idx, (mode, label))| {
-            let mut next = config.clone();
-            next.appearance.backdrop = mode;
             let cb = Rc::clone(on_action);
             option_chip(
                 ("backdrop-mode", idx),
@@ -181,7 +171,7 @@ pub(super) fn render_appearance_section(
                 config.appearance.backdrop == mode,
                 palette,
                 move |_, window, cx| {
-                    cb(SettingsAction::UpdateConfig(next.clone()), window, cx);
+                    cb(SettingsAction::SetBackdropMode(mode), window, cx);
                 },
             )
         });
@@ -361,8 +351,6 @@ pub(super) fn render_system_section(
     on_action: SettingsActionCallback,
 ) -> impl IntoElement {
     let enabled = config.system.launch_at_startup;
-    let mut toggled = config.clone();
-    toggled.system.launch_at_startup = !enabled;
 
     settings_card(
         "System",
@@ -378,7 +366,7 @@ pub(super) fn render_system_section(
             .border_color(palette.border)
             .cursor_pointer()
             .on_click(move |_, window, cx| {
-                on_action(SettingsAction::UpdateConfig(toggled.clone()), window, cx);
+                on_action(SettingsAction::ToggleLaunchAtStartup, window, cx);
             })
             .flex()
             .items_center()

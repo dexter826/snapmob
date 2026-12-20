@@ -225,7 +225,8 @@ fn test_current_process_info_and_icon() {
         )
         .expect("create message-only test window")
     };
-    let owned_hwnd = OwnedHwnd::new(hwnd).expect("non-null test HWND");
+    // SAFETY: `hwnd` was just created on this test thread and is dropped before thread exit.
+    let owned_hwnd = unsafe { OwnedHwnd::new(hwnd) }.expect("non-null test HWND");
     let target = WindowTarget::from_hwnd(owned_hwnd.raw()).expect("WindowTarget from HWND");
     let via_window = provider
         .source_app(Some(&target))

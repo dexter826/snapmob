@@ -2,6 +2,7 @@ mod events;
 mod keymap;
 mod overlays;
 mod render;
+mod settings_actions;
 #[cfg(test)]
 mod tests;
 
@@ -19,16 +20,14 @@ use raymob_core::{
 };
 use raymob_platform::{WinWindowController, WindowTarget};
 
-pub use events::{notification_dismiss_duration, should_clear_notification_on_hide};
-pub use overlays::{
+use events::{notification_dismiss_duration, should_clear_notification_on_hide};
+use overlays::{
     ActiveOverlay, EscapeOutcome, footer_shows_actions, resolve_escape_action,
     should_render_settings_body,
 };
-#[allow(
-    unused_imports,
-    reason = "re-exported to preserve main_popup module public API"
-)]
-pub use overlays::{DeleteTriggerOutcome, resolve_delete_shortcut, resolve_overlay_dismiss};
+#[cfg(test)]
+use overlays::{DeleteTriggerOutcome, resolve_delete_shortcut, resolve_overlay_dismiss};
+use settings_actions::NumericSettingField;
 
 use crate::{
     coordinator::{UiCommand, UiNotification},
@@ -46,10 +45,74 @@ use crate::{
 pub type CommandSender = Rc<dyn Fn(UiCommand)>;
 pub type HideCallback = Rc<dyn Fn(Option<UiCommand>, &mut App)>;
 
-#[allow(
-    clippy::struct_excessive_bools,
-    reason = "UI view tracks independent visibility, pause, and appearance flags"
-)]
+pub struct MainPopupInit {
+    pub config: Config,
+    pub active_hotkey_backend: Option<HotkeyBackendKind>,
+    pub system_is_dark: bool,
+    pub backdrop_active: bool,
+    pub is_paused: bool,
+    pub send_command: CommandSender,
+    pub hide_and_send: HideCallback,
+}
+
+#[derive(Default)]
+pub(super) struct OverlayState {
+    pub(super) active: ActiveOverlay,
+    pub(super) type_filter: TypeFilterPopoverState,
+    pub(super) action_panel: ActionPanelState,
+    pub(super) confirm_dialog: Option<ConfirmDialogState>,
+    pub(super) confirm_return_to_settings: bool,
+}
+
+#[derive(Default)]
+pub(super) struct NotificationState {
+    pub(super) current: Option<UiNotification>,
+    pub(super) generation: u64,
+    pub(super) seen_while_visible: bool,
+}
+
+#[derive(Default)]
+pub(super) struct MediaCacheState {
+    pub(super) image_preview: ImagePreviewState,
+    pub(super) icon_cache: HashMap<String, Arc<RenderImage>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct AppearanceState {
+    pub(super) config: AppearanceConfig,
+    pub(super) system_is_dark: bool,
+    pub(super) backdrop_active: bool,
+    pub(super) palette: ThemePalette,
+}
+
+impl AppearanceState {
+    fn new(config: AppearanceConfig, system_is_dark: bool, backdrop_active: bool) -> Self {
+        Self {
+            config,
+            system_is_dark,
+            backdrop_active,
+            palette: ThemePalette::resolve(config.theme, system_is_dark),
+        }
+    }
+
+    pub(super) fn update_config(&mut self, config: AppearanceConfig) {
+        self.config = config;
+        self.palette = ThemePalette::resolve(config.theme, self.system_is_dark);
+    }
+
+    pub(super) fn set_all(
+        &mut self,
+        config: AppearanceConfig,
+        system_is_dark: bool,
+        backdrop_active: bool,
+    ) {
+        self.config = config;
+        self.system_is_dark = system_is_dark;
+        self.backdrop_active = backdrop_active;
+        self.palette = ThemePalette::resolve(config.theme, system_is_dark);
+    }
+}
+
 pub struct MainPopupView {
     pub(super) focus_handle: FocusHandle,
     pub(super) search_input: Entity<InputState>,
@@ -63,12 +126,7 @@ pub struct MainPopupView {
     pub(super) is_paused: bool,
     pub(super) popup_visible: bool,
     pub(super) reset_selection_on_next_snapshot: bool,
-    pub(super) active_overlay: ActiveOverlay,
-    pub(super) type_filter_state: TypeFilterPopoverState,
-    pub(super) action_panel_state: ActionPanelState,
-    pub(super) confirm_dialog_state: Option<ConfirmDialogState>,
-    pub(super) confirm_return_to_settings: bool,
-    pub(super) pending_settings_input_sync: bool,
+    pub(super) overlay: OverlayState,
     pub(super) settings_state: SettingsPanelState,
     pub(super) config: Config,
     pub(super) active_hotkey_backend: Option<HotkeyBackendKind>,
@@ -76,15 +134,9 @@ pub struct MainPopupView {
     pub(super) active_target_name: Option<String>,
     pub(super) selected_item: Option<ClipItem>,
     pub(super) selection_request_id: u64,
-    pub(super) image_preview: ImagePreviewState,
-    pub(super) icon_cache: HashMap<String, Arc<RenderImage>>,
-    pub(super) notification: Option<UiNotification>,
-    pub(super) notification_generation: u64,
-    pub(super) notification_seen_while_visible: bool,
-    pub(super) appearance: AppearanceConfig,
-    pub(super) system_is_dark: bool,
-    pub(super) backdrop_active: bool,
-    pub(super) palette: ThemePalette,
+    pub(super) media: MediaCacheState,
+    pub(super) notification: NotificationState,
+    pub(super) appearance: AppearanceState,
     pub(super) send_command: CommandSender,
     pub(super) hide_and_send: HideCallback,
     pub(super) window_controller: Option<Rc<WinWindowController>>,
@@ -92,24 +144,13 @@ pub struct MainPopupView {
 }
 
 impl MainPopupView {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        initial_config: Config,
-        active_hotkey_backend: Option<HotkeyBackendKind>,
-        system_is_dark: bool,
-        backdrop_active: bool,
-        is_paused: bool,
-        send_command: CommandSender,
-        hide_and_send: HideCallback,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(init: MainPopupInit, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search clipboard history..."));
         let action_filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search actions..."));
-        let settings_state = SettingsPanelState::new(&initial_config, window, cx);
+        let settings_state = SettingsPanelState::new(&init.config, window, cx);
         window.focus(&search_input.focus_handle(cx));
 
         let subscriptions = Self::bind_subscriptions(
@@ -120,8 +161,11 @@ impl MainPopupView {
             cx,
         );
 
-        let appearance = initial_config.appearance;
-        let palette = ThemePalette::resolve(appearance.theme, system_is_dark);
+        let appearance = AppearanceState::new(
+            init.config.appearance,
+            init.system_is_dark,
+            init.backdrop_active,
+        );
 
         Self {
             focus_handle,
@@ -133,33 +177,22 @@ impl MainPopupView {
             query: String::new(),
             filter: TypeFilter::All,
             total_items: 0,
-            is_paused,
+            is_paused: init.is_paused,
             popup_visible: false,
             reset_selection_on_next_snapshot: true,
-            active_overlay: ActiveOverlay::None,
-            type_filter_state: TypeFilterPopoverState::default(),
-            action_panel_state: ActionPanelState::default(),
-            confirm_dialog_state: None,
-            confirm_return_to_settings: false,
-            pending_settings_input_sync: false,
+            overlay: OverlayState::default(),
             settings_state,
-            config: initial_config,
-            active_hotkey_backend,
+            config: init.config,
+            active_hotkey_backend: init.active_hotkey_backend,
             active_target: None,
             active_target_name: None,
             selected_item: None,
             selection_request_id: 0,
-            image_preview: ImagePreviewState::Loading,
-            icon_cache: HashMap::new(),
-            notification: None,
-            notification_generation: 0,
-            notification_seen_while_visible: false,
+            media: MediaCacheState::default(),
+            notification: NotificationState::default(),
             appearance,
-            system_is_dark,
-            backdrop_active,
-            palette,
-            send_command,
-            hide_and_send,
+            send_command: init.send_command,
+            hide_and_send: init.hide_and_send,
             window_controller: None,
             _subscriptions: subscriptions,
         }
@@ -192,7 +225,7 @@ impl MainPopupView {
                     let next = input.read(cx).value().to_string();
                     if next != this.action_filter_query {
                         this.action_filter_query = next;
-                        this.action_panel_state.reset();
+                        this.overlay.action_panel.reset();
                         cx.notify();
                     }
                 }
@@ -209,22 +242,20 @@ impl MainPopupView {
             },
         );
 
-        let max_items_enter_sub = cx.subscribe_in(
+        let max_items_enter_sub = cx.subscribe(
             &settings_state.max_items_input,
-            window,
-            |this, _input, event: &InputEvent, window, cx| {
+            |this, _input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.submit_max_items(window, cx);
+                    this.submit_numeric_setting(NumericSettingField::MaxItems, cx);
                 }
             },
         );
 
-        let max_image_enter_sub = cx.subscribe_in(
+        let max_image_enter_sub = cx.subscribe(
             &settings_state.max_image_mb_input,
-            window,
-            |this, _input, event: &InputEvent, window, cx| {
+            |this, _input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.submit_max_image_mb(window, cx);
+                    this.submit_numeric_setting(NumericSettingField::MaxImageMb, cx);
                 }
             },
         );
@@ -232,7 +263,7 @@ impl MainPopupView {
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active()
                 && this.popup_visible
-                && this.active_overlay == ActiveOverlay::None
+                && this.overlay.active == ActiveOverlay::None
             {
                 let should_hide = this
                     .window_controller
@@ -265,10 +296,8 @@ impl MainPopupView {
         backdrop_active: bool,
         cx: &mut Context<Self>,
     ) {
-        self.appearance = appearance;
-        self.system_is_dark = system_is_dark;
-        self.backdrop_active = backdrop_active;
-        self.palette = ThemePalette::resolve(appearance.theme, system_is_dark);
+        self.appearance
+            .set_all(appearance, system_is_dark, backdrop_active);
         cx.notify();
     }
 
@@ -287,13 +316,13 @@ impl MainPopupView {
         self.query.clear();
         self.filter = TypeFilter::All;
 
-        if let Some(kind) = self.notification.as_ref().map(|notice| notice.kind)
-            && !self.notification_seen_while_visible
+        if let Some(kind) = self.notification.current.as_ref().map(|notice| notice.kind)
+            && !self.notification.seen_while_visible
         {
-            self.notification_seen_while_visible = true;
-            self.notification_generation = self.notification_generation.wrapping_add(1);
+            self.notification.seen_while_visible = true;
+            self.notification.generation = self.notification.generation.wrapping_add(1);
             Self::schedule_notification_dismiss(
-                self.notification_generation,
+                self.notification.generation,
                 notification_dismiss_duration(kind),
                 cx,
             );
@@ -311,7 +340,6 @@ impl MainPopupView {
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_state
             .sync_from_config(&self.config, window, cx);
-        self.pending_settings_input_sync = false;
         self.clear_transient_overlay_state();
         self.set_overlay(ActiveOverlay::Settings);
         window.focus(&self.focus_handle);
@@ -321,9 +349,9 @@ impl MainPopupView {
     /// Reverts visibility when Win32 `show()` fails (e.g. `ForegroundDenied`) without discarding
     /// a pending notification that the user never got to see.
     pub fn on_popup_show_failed(&mut self, cx: &mut Context<Self>) {
-        if self.notification.is_some() {
-            self.notification_seen_while_visible = false;
-            self.notification_generation = self.notification_generation.wrapping_add(1);
+        if self.notification.current.is_some() {
+            self.notification.seen_while_visible = false;
+            self.notification.generation = self.notification.generation.wrapping_add(1);
         }
         self.on_popup_hidden_external(None, cx);
     }
@@ -338,7 +366,7 @@ impl MainPopupView {
         }
         self.clear_preview_on_hide(window, cx);
         self.popup_visible = false;
-        if should_clear_notification_on_hide(self.notification_seen_while_visible) {
+        if should_clear_notification_on_hide(self.notification.seen_while_visible) {
             self.clear_notification();
         }
         self.clear_transient_overlay_state();
@@ -350,7 +378,7 @@ impl MainPopupView {
     /// Releases all GPU sprite-atlas textures held by this view (e.g., on app shutdown).
     pub fn release_all_gpu_images(&mut self, cx: &mut Context<Self>) {
         self.replace_image_preview(ImagePreviewState::Loading, None, cx);
-        for (_, old_icon) in self.icon_cache.drain() {
+        for (_, old_icon) in self.media.icon_cache.drain() {
             cx.drop_image(old_icon, None);
         }
     }
@@ -363,7 +391,7 @@ impl MainPopupView {
     ) {
         self.clear_preview_on_hide(window, cx);
         self.popup_visible = false;
-        if should_clear_notification_on_hide(self.notification_seen_while_visible) {
+        if should_clear_notification_on_hide(self.notification.seen_while_visible) {
             self.clear_notification();
         }
         self.clear_transient_overlay_state();

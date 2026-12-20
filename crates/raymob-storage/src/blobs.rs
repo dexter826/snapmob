@@ -166,7 +166,7 @@ impl BlobStore for EncryptedBlobStore {
 
     fn read(&self, id: &BlobId) -> Result<RgbaImage, Self::Error> {
         let file = File::open(self.path(id))?;
-        let bytes = read_png_file(file, MAX_PNG_BYTES + ENCRYPTION_OVERHEAD)?;
+        let bytes = read_bounded_file(file, MAX_PNG_BYTES + ENCRYPTION_OVERHEAD)?;
         let png = Zeroizing::new(self.crypto.decrypt_owned(blob_aad(id).as_bytes(), bytes)?);
         decode_png(&png, MAX_IMAGE_SIDE, MAX_PIXELS_BYTES)
     }
@@ -180,7 +180,7 @@ fn blob_aad(id: &BlobId) -> String {
     format!("blob-v1:{}", id.as_str())
 }
 
-pub(crate) fn read_png_file(file: File, limit: usize) -> Result<Vec<u8>, StorageError> {
+pub(crate) fn read_bounded_file(file: File, limit: usize) -> Result<Vec<u8>, StorageError> {
     let len = file.metadata()?.len();
     if len > limit as u64 {
         return Err(StorageError::ImageExceedsLimit);
@@ -190,7 +190,7 @@ pub(crate) fn read_png_file(file: File, limit: usize) -> Result<Vec<u8>, Storage
     bytes.try_reserve_exact(len + 1)?;
     file.take(len as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() != len {
-        return Err(io::Error::other("PNG file length changed during read").into());
+        return Err(io::Error::other("file length changed during read").into());
     }
     Ok(bytes)
 }

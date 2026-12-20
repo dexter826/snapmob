@@ -2,7 +2,7 @@ use std::{io, path::PathBuf};
 
 use thiserror::Error;
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Error)]
 pub enum CoreError {
     #[error("clip IDs must be positive")]
     InvalidClipId,
@@ -26,11 +26,10 @@ pub enum CoreError {
     UnsupportedConfigVersion(i64),
     #[error("invalid config: {0}")]
     InvalidConfig(String),
-    #[error("config I/O at {path}: {detail}")]
+    #[error("config I/O at {path}: {source}")]
     ConfigIo {
         path: PathBuf,
-        kind: io::ErrorKind,
-        raw_os_error: Option<i32>,
-        detail: String,
+        #[source]
+        source: io::Error,
     },
 }

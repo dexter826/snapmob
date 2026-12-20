@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use gpui::{App, Entity, Window, prelude::*};
 use gpui_component::input::InputState;
-use raymob_core::config::Config;
+use raymob_core::config::{BackdropMode, Config, ThemeMode};
 
 pub use render::render_settings_view;
 pub use validation::{append_excluded_app, parse_positive_setting};
@@ -36,10 +36,15 @@ pub const MAX_IMAGE_MB_PRESETS: [(u32, &str); 5] = [
 
 pub type SettingsActionCallback = Rc<dyn Fn(SettingsAction, &mut Window, &mut App)>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum SettingsAction {
     Back,
-    UpdateConfig(Config),
+    SetRetentionDays(u32),
+    SetMaxItems(u32),
+    SetMaxImageMb(u32),
+    SetThemeMode(ThemeMode),
+    SetBackdropMode(BackdropMode),
+    ToggleLaunchAtStartup,
     ToggleRecordHotkey,
     ResetHotkey,
     AddExcludedApp,

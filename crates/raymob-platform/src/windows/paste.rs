@@ -354,9 +354,10 @@ fn is_process_token_elevated(process: HANDLE) -> Result<bool, PlatformError> {
     let mut raw_token = HANDLE::default();
     // SAFETY: `process` is a valid process handle and `raw_token` is valid output storage.
     unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut raw_token) }?;
-    let token = OwnedHandle::from_raw(raw_token).ok_or(PlatformError::InvalidArgument(
-        "OpenProcessToken returned invalid handle",
-    ))?;
+    // SAFETY: `raw_token` was just opened by `OpenProcessToken` and is uniquely owned here.
+    let token = unsafe { OwnedHandle::from_raw(raw_token) }.ok_or(
+        PlatformError::InvalidArgument("OpenProcessToken returned invalid handle"),
+    )?;
 
     let mut elevation = TOKEN_ELEVATION::default();
     let mut returned_len: u32 = 0;
@@ -398,7 +399,8 @@ fn is_target_elevated_above_self(target: WindowTarget) -> bool {
         }
         Err(_) => return false,
     };
-    let Some(process) = OwnedHandle::from_raw(raw_process) else {
+    // SAFETY: `raw_process` was just opened by `OpenProcess` and is uniquely owned here.
+    let Some(process) = (unsafe { OwnedHandle::from_raw(raw_process) }) else {
         return false;
     };
 

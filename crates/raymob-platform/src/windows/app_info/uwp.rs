@@ -4,12 +4,12 @@
 use std::{
     ffi::OsStr,
     fs::{self, File},
-    io::Read,
+    io::{Cursor, Read},
     panic::catch_unwind,
     path::{Component, Path, PathBuf},
 };
 
-use image::ImageFormat;
+use image::{ImageFormat, ImageReader, Limits};
 use raymob_core::domain::RgbaImage;
 use windows::{
     Win32::{
@@ -24,6 +24,8 @@ use crate::windows::PlatformError;
 
 pub(super) const MAX_MANIFEST_BYTES: u64 = 512 * 1024;
 const MAX_LOGO_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_LOGO_DIM: u32 = 4096;
+const MAX_LOGO_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
 
 struct UwpSearchState {
     host_pid: u32,
@@ -87,11 +89,7 @@ pub(super) fn extract_appx_manifest_logo_32(
             if let Some(relative_logo) = parse_appx_logo_from_manifest_xml(&xml_str) {
                 if let Some(logo_path) = resolve_appx_logo_path(dir, &relative_logo) {
                     let bytes = read_bounded_file(&logo_path, MAX_LOGO_FILE_BYTES)?;
-                    let decoded = image::load_from_memory_with_format(&bytes, ImageFormat::Png)
-                        .map_err(|_| PlatformError::InvalidImageData)?
-                        .into_rgba8();
-                    let (w, h) = decoded.dimensions();
-                    return normalize_rgba_to_32(w, h, decoded.into_raw()).map(Some);
+                    return decode_uwp_logo_png_32(&bytes).map(Some);
                 }
             }
             return Ok(None);
@@ -99,6 +97,22 @@ pub(super) fn extract_appx_manifest_logo_32(
         current = dir.parent();
     }
     Ok(None)
+}
+
+fn decode_uwp_logo_png_32(bytes: &[u8]) -> Result<RgbaImage, PlatformError> {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_LOGO_DIM);
+    limits.max_image_height = Some(MAX_LOGO_DIM);
+    limits.max_alloc = Some(MAX_LOGO_DECODE_ALLOC);
+
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png);
+    reader.limits(limits);
+    let decoded = reader
+        .decode()
+        .map_err(|_| PlatformError::InvalidImageData)?
+        .into_rgba8();
+    let (w, h) = decoded.dimensions();
+    normalize_rgba_to_32(w, h, decoded.into_raw())
 }
 
 fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, PlatformError> {

@@ -11,7 +11,7 @@ use self::xml::{
     attr_value, collect_assembly_identities, extract_element_text_values, find_opening_tags,
     parse_xml_attributes, strip_xml_comments, validate_xml_structure,
 };
-use crate::run_command;
+use crate::{STAGE_DIR, run_command};
 
 const MANIFEST_RELATIVE_PATH: &str = "assets/manifest/raymob.exe.manifest";
 
@@ -96,7 +96,8 @@ pub(crate) fn embed_and_verify_manifest(
     let synced_manifest = synchronize_manifest_version(&source_manifest, version)
         .context("could not synchronize application manifest version")?;
 
-    let staged_manifest_path = root.join("target/msi/stage/raymob.exe.manifest");
+    let stage_dir = root.join(STAGE_DIR);
+    let staged_manifest_path = stage_dir.join("raymob.exe.manifest");
     fs::write(&staged_manifest_path, synced_manifest).with_context(|| {
         format!(
             "could not write staged manifest to {}",
@@ -113,7 +114,7 @@ pub(crate) fn embed_and_verify_manifest(
         "mt.exe embed application manifest (#1)",
     )?;
 
-    let extracted_path = root.join("target/msi/stage/embedded.manifest");
+    let extracted_path = stage_dir.join("embedded.manifest");
     let input_resource = format!("-inputresource:{};#1", staged_exe.display());
     let out_arg = format!("-out:{}", extracted_path.display());
     run_command(

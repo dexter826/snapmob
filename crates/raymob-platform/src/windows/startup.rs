@@ -95,7 +95,8 @@ fn open_hkcu_key(
         return Ok(None);
     }
     status.ok()?;
-    Ok(OwnedHkey::new(raw_key))
+    // SAFETY: `raw_key` was just opened by `RegOpenKeyExW` and is uniquely owned here.
+    Ok(unsafe { OwnedHkey::new(raw_key) })
 }
 
 fn query_reg_string(
@@ -189,7 +190,8 @@ impl StartupManager for WinStartupManager {
                 )
             }
             .ok()?;
-            let key = OwnedHkey::new(raw_key).ok_or(PlatformError::InvalidArgument(
+            // SAFETY: `raw_key` was just opened/created by `RegCreateKeyExW` and is uniquely owned here.
+            let key = unsafe { OwnedHkey::new(raw_key) }.ok_or(PlatformError::InvalidArgument(
                 "RegCreateKeyExW returned null HKEY",
             ))?;
             // SAFETY: `encoded` is a valid NUL-terminated UTF-16 REG_SZ byte slice.

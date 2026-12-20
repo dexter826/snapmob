@@ -24,7 +24,8 @@ const SQLITE_HEADER_BYTES: u64 = 100;
 
 /// Open the active store under the application's single-instance guard.
 ///
-/// `SecretStore` should report a confirmed unusable wrapped key as `io::ErrorKind::InvalidData`.
+/// `SecretStore` should report a confirmed unusable wrapped key as
+/// [`raymob_core::ports::SecretStoreError::UnusableKey`].
 /// Other wrapper errors are returned without resetting the active storage.
 ///
 /// # Errors
@@ -237,14 +238,13 @@ fn start_recovery(
         secret_store,
     )?);
     open_with_key(&pending.staged_dir, crypto)?.repo.close()?;
-    let _root = root.keep();
     let behavior = if had_previous_recovery {
         AllowOverwrite
     } else {
         DisallowOverwrite
     };
-    write_atomic(marker, pending.name.as_bytes(), behavior)
-        .map_err(|error| pending.error(error.into()))?;
+    write_atomic(marker, pending.name.as_bytes(), behavior)?;
+    let _root = root.keep();
     pending.install(data_dir, marker, secret_store, true)
 }
 
@@ -291,8 +291,8 @@ fn has_directory(path: &Path) -> Result<bool, StorageError> {
     }
 }
 
-fn invalid_layout(reason: &str) -> StorageError {
-    io::Error::new(io::ErrorKind::InvalidData, reason.to_owned()).into()
+fn invalid_layout(reason: &'static str) -> StorageError {
+    StorageError::InvalidRecoveryLayout(reason)
 }
 
 fn require_database(data_dir: &Path) -> Result<(), StorageError> {

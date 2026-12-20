@@ -8,6 +8,7 @@ use windows::{
         Foundation::{
             CloseHandle, E_INVALIDARG, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError,
             GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HLOCAL, HWND, LocalFree, SetLastError,
+            WAIT_EVENT,
         },
         Graphics::Gdi::{DeleteObject, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC},
         Security::Cryptography::CRYPT_INTEGER_BLOB,
@@ -18,14 +19,15 @@ use windows::{
             },
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
             Registry::{HKEY, RegCloseKey},
-            Threading::{CreateEventW, CreateMutexW, SetEvent},
+            Threading::{CreateEventW, CreateMutexW, INFINITE, SetEvent},
         },
         UI::{
             Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey},
             WindowsAndMessaging::{
-                DestroyIcon, DestroyWindow, GWLP_USERDATA, GetIconInfo, HHOOK, HICON, ICONINFO,
-                RegisterClassExW, SetWindowLongPtrW, UnhookWindowsHookEx, UnregisterClassW,
-                WNDCLASSEXW, WNDPROC,
+                DestroyIcon, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetIconInfo, HHOOK,
+                HICON, ICONINFO, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
+                PeekMessageW, QS_ALLINPUT, RegisterClassExW, SetWindowLongPtrW, TranslateMessage,
+                UnhookWindowsHookEx, UnregisterClassW, WM_QUIT, WNDCLASSEXW, WNDPROC,
             },
         },
     },
@@ -41,22 +43,16 @@ unsafe impl Send for OwnedHandle {}
 unsafe impl Sync for OwnedHandle {}
 
 impl OwnedHandle {
-    pub(super) fn event() -> Result<Self> {
-        // SAFETY: No attributes or name are needed for the unnamed manual-reset shutdown event.
-        unsafe { CreateEventW(None, true, false, None) }.map(Self)
-    }
-
-    pub(super) fn from_raw(handle: HANDLE) -> Option<Self> {
+    /// # Safety
+    /// If `handle` is valid (not invalid/null), the caller must transfer unique ownership of an
+    /// open Win32 kernel handle that may be closed via `CloseHandle` from any thread, and must not
+    /// close it elsewhere.
+    pub(super) unsafe fn from_raw(handle: HANDLE) -> Option<Self> {
         (!handle.is_invalid()).then_some(Self(handle))
     }
 
     pub(super) const fn raw(&self) -> HANDLE {
         self.0
-    }
-
-    pub(super) fn signal(&self) -> Result<()> {
-        // SAFETY: self owns a live event created with EVENT_MODIFY_STATE access.
-        unsafe { SetEvent(self.0) }
     }
 }
 
@@ -67,7 +63,72 @@ impl Drop for OwnedHandle {
     }
 }
 
-pub(super) struct OwnedHhook(pub(super) HHOOK);
+/// RAII owner for a manual-reset Win32 event handle created with `EVENT_MODIFY_STATE` access.
+pub(super) struct OwnedEvent(OwnedHandle);
+
+impl OwnedEvent {
+    pub(super) fn create_manual_reset() -> Result<Self> {
+        // SAFETY: No attributes or name are needed for the unnamed manual-reset shutdown event.
+        let handle = unsafe { CreateEventW(None, true, false, None) }?;
+        Ok(Self(OwnedHandle(handle)))
+    }
+
+    pub(super) const fn raw(&self) -> HANDLE {
+        self.0.raw()
+    }
+
+    pub(super) fn signal(&self) -> Result<()> {
+        // SAFETY: `self` owns a live event created with EVENT_MODIFY_STATE access.
+        unsafe { SetEvent(self.0.raw()) }
+    }
+}
+
+/// Pumps Win32 messages on the current thread until `stop` is signaled, `WM_QUIT` arrives, or
+/// waiting fails, invoking `dispatch` for each non-quit message.
+pub(super) fn run_message_loop_with(stop: &OwnedEvent, mut dispatch: impl FnMut(&MSG)) {
+    let handles = [stop.raw()];
+    let mut msg = MSG::default();
+    loop {
+        // SAFETY: `handles` points to the live shutdown event for the duration of the wait.
+        let ready = unsafe {
+            MsgWaitForMultipleObjectsEx(Some(&handles), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+        };
+        if ready != WAIT_EVENT(1) {
+            return;
+        }
+        // SAFETY: `msg` is valid output storage and no HWND filter is applied.
+        while unsafe { PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if msg.message == WM_QUIT {
+                return;
+            }
+            dispatch(&msg);
+        }
+    }
+}
+
+/// Pumps and dispatches Win32 messages on the current thread until `stop` is signaled, `WM_QUIT`
+/// arrives, or waiting fails.
+pub(super) fn run_message_loop(stop: &OwnedEvent) {
+    run_message_loop_with(stop, |msg| {
+        // SAFETY: Win32 just populated `msg` for this thread's message queue.
+        unsafe {
+            let _ = TranslateMessage(msg);
+            DispatchMessageW(msg);
+        }
+    });
+}
+
+pub(super) struct OwnedHhook(HHOOK);
+
+impl OwnedHhook {
+    /// # Safety
+    /// If `hook` is non-null, the caller must transfer unique ownership of a live `HHOOK`
+    /// installed on the current thread and drop this guard on that same thread without unhooking
+    /// it elsewhere.
+    pub(super) unsafe fn new(hook: HHOOK) -> Option<Self> {
+        (!hook.0.is_null()).then_some(Self(hook))
+    }
+}
 
 impl Drop for OwnedHhook {
     fn drop(&mut self) {
@@ -80,7 +141,10 @@ impl Drop for OwnedHhook {
 pub(super) struct OwnedHwnd(HWND);
 
 impl OwnedHwnd {
-    pub(super) fn new(hwnd: HWND) -> Option<Self> {
+    /// # Safety
+    /// If `hwnd` is non-null, the caller must transfer unique ownership of a live `HWND` created on
+    /// the current thread and drop this guard on that same thread without destroying it elsewhere.
+    pub(super) unsafe fn new(hwnd: HWND) -> Option<Self> {
         (!hwnd.0.is_null()).then_some(Self(hwnd))
     }
 
@@ -100,7 +164,10 @@ impl Drop for OwnedHwnd {
 pub(super) struct OwnedHicon(HICON);
 
 impl OwnedHicon {
-    pub(super) fn new(hicon: HICON) -> Option<Self> {
+    /// # Safety
+    /// If `hicon` is non-null, the caller must transfer unique ownership of a live `HICON` that
+    /// must be freed via `DestroyIcon`, and must not destroy it elsewhere.
+    pub(super) unsafe fn new(hicon: HICON) -> Option<Self> {
         (!hicon.0.is_null()).then_some(Self(hicon))
     }
 
@@ -195,7 +262,11 @@ pub(super) struct WindowUserDataGuard<'a, T> {
 }
 
 impl<'a, T> WindowUserDataGuard<'a, T> {
-    pub(super) fn install(hwnd: HWND, state: &'a T) -> Result<Self> {
+    /// # Safety
+    /// `hwnd` must be a live window owned by the current thread that outlives this guard (so `Drop`
+    /// runs before `DestroyWindow`), and its window procedure must only interpret `GWLP_USERDATA`
+    /// as `*const T` while this guard is alive.
+    pub(super) unsafe fn install(hwnd: HWND, state: &'a T) -> Result<Self> {
         // SAFETY: Clears thread error before SetWindowLongPtrW, which returns 0 on both
         // prior-zero and error.
         unsafe { SetLastError(ERROR_SUCCESS) };
@@ -433,7 +504,8 @@ impl OwnedMutex {
         let handle = unsafe { CreateMutexW(None, false, name) }?;
         // SAFETY: GetLastError reads the error status recorded by CreateMutexW on this thread.
         let last_error = unsafe { GetLastError() };
-        let owned = OwnedHandle::from_raw(handle).ok_or_else(Error::from_win32)?;
+        // SAFETY: `handle` was just returned by CreateMutexW and is uniquely owned here.
+        let owned = unsafe { OwnedHandle::from_raw(handle) }.ok_or_else(Error::from_win32)?;
         if last_error == ERROR_ALREADY_EXISTS {
             // Drop `owned` immediately so we do not keep the existing mutex alive.
             return Ok(None);
@@ -446,7 +518,11 @@ impl OwnedMutex {
 pub(super) struct OwnedHkey(HKEY);
 
 impl OwnedHkey {
-    pub(super) fn new(hkey: HKEY) -> Option<Self> {
+    /// # Safety
+    /// If `hkey` is non-null, the caller must transfer unique ownership of a live opened/created
+    /// `HKEY` (not a predefined root handle such as `HKEY_CURRENT_USER`) that must be closed via
+    /// `RegCloseKey`, and must not close it elsewhere.
+    pub(super) unsafe fn new(hkey: HKEY) -> Option<Self> {
         (!hkey.0.is_null()).then_some(Self(hkey))
     }
 
@@ -491,7 +567,11 @@ impl Drop for OwnedScreenDc {
 pub(super) struct OwnedHbitmap(HBITMAP);
 
 impl OwnedHbitmap {
-    pub(super) fn new(bitmap: HBITMAP) -> Option<Self> {
+    /// # Safety
+    /// If `bitmap` is non-null, the caller must transfer unique ownership of a live GDI `HBITMAP`
+    /// not selected into any DC that must be freed via `DeleteObject`, and must not delete it
+    /// elsewhere.
+    pub(super) unsafe fn new(bitmap: HBITMAP) -> Option<Self> {
         (!bitmap.0.is_null()).then_some(Self(bitmap))
     }
 
@@ -518,10 +598,14 @@ impl OwnedIconInfo {
         let mut info = ICONINFO::default();
         // SAFETY: `icon.raw()` is a live HICON and `info` is valid writable output storage.
         unsafe { GetIconInfo(icon.raw(), &raw mut info) }?;
-        Ok(Self {
-            color: OwnedHbitmap::new(info.hbmColor),
-            mask: OwnedHbitmap::new(info.hbmMask),
-        })
+        // SAFETY: `GetIconInfo` allocates fresh `hbmColor` and `hbmMask` bitmaps uniquely owned by the caller.
+        let (color, mask) = unsafe {
+            (
+                OwnedHbitmap::new(info.hbmColor),
+                OwnedHbitmap::new(info.hbmMask),
+            )
+        };
+        Ok(Self { color, mask })
     }
 }
 
@@ -532,7 +616,7 @@ mod tests {
 
     #[test]
     fn owned_handle_closes_event_on_drop() -> windows::core::Result<()> {
-        let owned = OwnedHandle::event()?;
+        let owned = OwnedEvent::create_manual_reset()?;
         let handle = owned.raw();
         let mut flags = 0;
         // SAFETY: The event is live and flags is a valid output.

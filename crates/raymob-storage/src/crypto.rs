@@ -6,9 +6,9 @@ use std::{
 
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce, Tag, aead::AeadInPlace};
 use hkdf::Hkdf;
-use raymob_core::ports::SecretStore;
+use raymob_core::ports::{SecretStore, SecretStoreError};
 use sha2::Sha256;
-use zeroize::{ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{StorageError, parent_dir, write_atomic};
 
@@ -54,16 +54,12 @@ impl CryptoBox {
         if wrapped.len() as u64 > MAX_WRAPPED_KEY_BYTES {
             return Err(StorageError::MasterKeyUnreadable);
         }
-        let master = Zeroizing::new(secret_store.unprotect(&wrapped).map_err(|error| {
-            if error
-                .downcast_ref::<io::Error>()
-                .is_some_and(|error| error.kind() == io::ErrorKind::InvalidData)
-            {
-                StorageError::MasterKeyUnreadable
-            } else {
-                StorageError::SecretStore(error)
-            }
-        })?);
+        let master = Zeroizing::new(secret_store.unprotect(&wrapped).map_err(
+            |error| match error {
+                SecretStoreError::UnusableKey(_) => StorageError::MasterKeyUnreadable,
+                err @ SecretStoreError::Backend(_) => StorageError::SecretStore(err),
+            },
+        )?);
         if master.len() != KEY_BYTES {
             return Err(StorageError::MasterKeyUnreadable);
         }
@@ -151,6 +147,7 @@ impl CryptoBox {
             .decrypt_in_place_detached(Nonce::from_slice(nonce), aad, payload, Tag::from_slice(tag))
             .map_err(|_| StorageError::CiphertextTampered)?;
         buffer.copy_within(NONCE_BYTES..NONCE_BYTES + payload_len, 0);
+        buffer[payload_len..].zeroize();
         buffer.truncate(payload_len);
         Ok(std::mem::take(&mut *buffer))
     }

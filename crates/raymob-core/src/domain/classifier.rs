@@ -1,60 +1,58 @@
 use super::{ClassifiedClip, ClipboardSnapshot, ColorValue, EmailAddress, HttpUrl};
 
 #[must_use]
-pub fn classify_snapshot(snapshot: &ClipboardSnapshot) -> Option<ClassifiedClip> {
+pub fn classify_snapshot(snapshot: ClipboardSnapshot) -> Option<ClassifiedClip> {
     if snapshot.has_hdrop {
         let paths: Vec<_> = snapshot
             .hdrop_paths
-            .iter()
+            .into_iter()
             .filter(|path| {
                 let bytes = path.as_os_str().as_encoded_bytes();
                 !bytes.is_empty() && !bytes.contains(&0)
             })
-            .cloned()
             .collect();
         if !paths.is_empty() {
             return Some(ClassifiedClip::File { paths });
         }
     }
 
-    let text = snapshot
-        .unicode_text
-        .as_deref()
-        .filter(|_| snapshot.has_unicode_text);
+    let text = snapshot.unicode_text.filter(|_| snapshot.has_unicode_text);
     if snapshot.has_unicode_text && snapshot.has_office_or_rich_text_formats {
         return text.and_then(classify_text);
     }
-    for (advertised, image) in [
-        (snapshot.has_png, &snapshot.png),
-        (snapshot.has_dib, &snapshot.dib),
-    ] {
-        if advertised {
-            if let Some(image) = image {
-                return Some(ClassifiedClip::Image(image.clone()));
-            }
+    if snapshot.has_png {
+        if let Some(image) = snapshot.png {
+            return Some(ClassifiedClip::Image(image));
+        }
+    }
+    if snapshot.has_dib {
+        if let Some(image) = snapshot.dib {
+            return Some(ClassifiedClip::Image(image));
         }
     }
     text.and_then(classify_text)
 }
 
-fn classify_text(text: &str) -> Option<ClassifiedClip> {
+fn classify_text(text: String) -> Option<ClassifiedClip> {
     if text.trim().is_empty() {
         return None;
     }
     // Parsers inspect trimmed views; every variant holds the original UTF-8 for paste and dedup.
-    if let Ok(color) = ColorValue::parse(text) {
+    if let Ok(color) = ColorValue::parse(&text) {
         return Some(ClassifiedClip::Color(color));
     }
-    if let Ok(url) = HttpUrl::parse(text) {
+    if let Ok(url) = HttpUrl::parse(&text) {
         return Some(ClassifiedClip::Link { url });
     }
-    if let Ok(address) = EmailAddress::parse(text) {
+    if let Ok(address) = EmailAddress::parse(&text) {
         return Some(ClassifiedClip::Email { address });
     }
+    let char_count = text.chars().count();
+    let word_count = text.split_whitespace().count();
     Some(ClassifiedClip::Text {
-        text: text.to_owned(),
-        char_count: text.chars().count(),
-        word_count: text.split_whitespace().count(),
+        text,
+        char_count,
+        word_count,
     })
 }
 
@@ -90,8 +88,7 @@ mod tests {
             ("hsla(120 none 50%)", [128, 128, 128, 255]),
             ("hsl(120 100% none)", [0, 0, 0, 255]),
         ] {
-            let Some(ClassifiedClip::Color(color)) = classify_snapshot(&text_snapshot(input))
-            else {
+            let Some(ClassifiedClip::Color(color)) = classify_snapshot(text_snapshot(input)) else {
                 panic!("expected a color for {input}");
             };
             assert_eq!(color.rgba(), expected, "{input}");
@@ -112,7 +109,7 @@ mod tests {
             "rgb(none% 0 0)",
         ] {
             assert_eq!(
-                classify_snapshot(&text_snapshot(input)).map(|clip| clip.content_type()),
+                classify_snapshot(text_snapshot(input)).map(|clip| clip.content_type()),
                 Some(ContentType::Text),
                 "{input}",
             );
@@ -129,7 +126,7 @@ mod tests {
             "hsl(120\n100% 50%)",
         ] {
             assert_eq!(
-                classify_snapshot(&text_snapshot(input)).map(|clip| clip.content_type()),
+                classify_snapshot(text_snapshot(input)).map(|clip| clip.content_type()),
                 Some(ContentType::Text),
                 "{input:?}",
             );
@@ -151,19 +148,19 @@ mod tests {
             ("\r\n  \t", None),
         ] {
             assert_eq!(
-                classify_snapshot(&text_snapshot(input)).map(|clip| clip.content_type()),
+                classify_snapshot(text_snapshot(input)).map(|clip| clip.content_type()),
                 expected,
                 "{input:?}",
             );
         }
         let input = " \tHTTPS://EXAMPLE.com/Đ?q=A ";
-        let Some(ClassifiedClip::Link { url }) = classify_snapshot(&text_snapshot(input)) else {
+        let Some(ClassifiedClip::Link { url }) = classify_snapshot(text_snapshot(input)) else {
             panic!("expected a link");
         };
         assert_eq!(url.raw(), input);
         assert_eq!(url.as_str(), "HTTPS://EXAMPLE.com/Đ?q=A");
         let input = " \tDev+tag@Example.com ";
-        let Some(ClassifiedClip::Email { address }) = classify_snapshot(&text_snapshot(input))
+        let Some(ClassifiedClip::Email { address }) = classify_snapshot(text_snapshot(input))
         else {
             panic!("expected an email address");
         };
@@ -182,20 +179,18 @@ mod tests {
             ..ClipboardSnapshot::default()
         };
         assert_eq!(
-            classify_snapshot(&snapshot).map(|clip| clip.content_type()),
+            classify_snapshot(snapshot.clone()).map(|clip| clip.content_type()),
             Some(ContentType::Text),
         );
         snapshot.has_png = true;
         snapshot.png = Some(RgbaImage::new(1, 1, vec![20, 30, 40, 255]).unwrap());
         snapshot.unicode_text = Some(" \r\n\t ".to_owned());
-        assert!(classify_snapshot(&snapshot).is_none());
+        assert!(classify_snapshot(snapshot.clone()).is_none());
         snapshot.unicode_text = None;
-        assert!(classify_snapshot(&snapshot).is_none());
+        assert!(classify_snapshot(snapshot.clone()).is_none());
         snapshot.has_unicode_text = false;
-        assert_eq!(
-            classify_snapshot(&snapshot),
-            snapshot.png.clone().map(ClassifiedClip::Image)
-        );
+        let expected = snapshot.png.clone().map(ClassifiedClip::Image);
+        assert_eq!(classify_snapshot(snapshot), expected);
     }
 
     #[test]
@@ -209,28 +204,28 @@ mod tests {
             ..ClipboardSnapshot::default()
         };
         assert_eq!(
-            classify_snapshot(&snapshot),
+            classify_snapshot(snapshot.clone()),
             Some(ClassifiedClip::Image(png.clone()))
         );
         snapshot.has_unicode_text = true;
         snapshot.unicode_text = Some("https://example.com".to_owned());
         assert_eq!(
-            classify_snapshot(&snapshot),
+            classify_snapshot(snapshot.clone()),
             Some(ClassifiedClip::Image(png))
         );
         assert!(RgbaImage::new(1, 1, vec![1, 2, 3]).is_err());
         snapshot.png = RgbaImage::new(1, 1, vec![1, 2, 3]).ok();
         assert_eq!(
-            classify_snapshot(&snapshot),
+            classify_snapshot(snapshot.clone()),
             snapshot.dib.clone().map(ClassifiedClip::Image)
         );
         snapshot.has_dib = false;
         assert_eq!(
-            classify_snapshot(&snapshot).map(|clip| clip.content_type()),
+            classify_snapshot(snapshot.clone()).map(|clip| clip.content_type()),
             Some(ContentType::Link),
         );
         snapshot.has_unicode_text = false;
-        assert!(classify_snapshot(&snapshot).is_none());
+        assert!(classify_snapshot(snapshot).is_none());
     }
 
     #[test]
@@ -248,7 +243,7 @@ mod tests {
             ..text_snapshot("Excel")
         };
         assert_eq!(
-            classify_snapshot(&snapshot),
+            classify_snapshot(snapshot),
             Some(ClassifiedClip::File {
                 paths: paths.to_vec()
             })
@@ -267,7 +262,7 @@ mod tests {
             text: captured,
             char_count,
             word_count,
-        }) = classify_snapshot(&snapshot)
+        }) = classify_snapshot(snapshot.clone())
         else {
             panic!("expected text when all file paths are invalid");
         };
@@ -275,7 +270,7 @@ mod tests {
         assert_eq!(char_count, 3 * 512 * 1024);
         assert_eq!(word_count, 512 * 1024);
         snapshot.has_unicode_text = false;
-        assert!(classify_snapshot(&snapshot).is_none());
+        assert!(classify_snapshot(snapshot).is_none());
     }
 
     #[test]

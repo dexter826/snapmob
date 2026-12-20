@@ -1,8 +1,6 @@
 // Win32 DPAPI CryptProtectData / CryptUnprotectData FFI is isolated in this private module.
 #![allow(unsafe_code)]
 
-use std::io;
-
 use raymob_core::ports::{SecretStore, SecretStoreError};
 use windows::{
     Win32::{
@@ -36,8 +34,8 @@ impl WinDpapiSecretStore {
 impl SecretStore for WinDpapiSecretStore {
     fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, SecretStoreError> {
         let Ok(len) = u32::try_from(plaintext.len()) else {
-            return Err(Box::new(PlatformError::InvalidArgument(
-                "DPAPI plaintext exceeds u32::MAX bytes",
+            return Err(SecretStoreError::Backend(Box::new(
+                PlatformError::InvalidArgument("DPAPI plaintext exceeds u32::MAX bytes"),
             )));
         };
         let input = CRYPT_INTEGER_BLOB {
@@ -58,7 +56,7 @@ impl SecretStore for WinDpapiSecretStore {
                 &raw mut output,
             )
         }
-        .map_err(|err| -> SecretStoreError { Box::new(PlatformError::Windows(err)) })?;
+        .map_err(|err| SecretStoreError::Backend(Box::new(PlatformError::Windows(err))))?;
 
         // SAFETY: CryptProtectData succeeded and transferred ownership of `output.pbData` (LocalAlloc).
         let guarded = unsafe { DpapiBuffer::from_blob(output) };
@@ -67,15 +65,13 @@ impl SecretStore for WinDpapiSecretStore {
 
     fn unprotect(&self, protected: &[u8]) -> Result<Vec<u8>, SecretStoreError> {
         if protected.is_empty() {
-            return Err(Box::new(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "DPAPI protected payload is empty",
+            return Err(SecretStoreError::UnusableKey(Box::new(
+                PlatformError::InvalidArgument("DPAPI protected payload is empty"),
             )));
         }
         let Ok(len) = u32::try_from(protected.len()) else {
-            return Err(Box::new(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "DPAPI protected payload exceeds u32::MAX bytes",
+            return Err(SecretStoreError::UnusableKey(Box::new(
+                PlatformError::InvalidArgument("DPAPI protected payload exceeds u32::MAX bytes"),
             )));
         };
         let input = CRYPT_INTEGER_BLOB {
@@ -141,9 +137,9 @@ fn is_unreadable_dpapi_hresult(code: HRESULT) -> bool {
 
 fn classify_unprotect_error(err: WinError) -> SecretStoreError {
     if is_unreadable_dpapi_hresult(err.code()) {
-        Box::new(io::Error::new(io::ErrorKind::InvalidData, err.to_string()))
+        SecretStoreError::UnusableKey(Box::new(PlatformError::Windows(err)))
     } else {
-        Box::new(PlatformError::Windows(err))
+        SecretStoreError::Backend(Box::new(PlatformError::Windows(err)))
     }
 }
 
@@ -154,9 +150,7 @@ fn classify_unprotect_hresult(code: HRESULT) -> SecretStoreError {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
-
-    use raymob_core::ports::SecretStore;
+    use raymob_core::ports::{SecretStore, SecretStoreError};
     use windows::Win32::Foundation::{
         CRYPT_E_ASN1_BADARGS, CRYPT_E_ASN1_MEMORY, E_ACCESSDENIED, E_OUTOFMEMORY,
         ERROR_NOT_ENOUGH_MEMORY, ERROR_SHARING_VIOLATION, NTE_BAD_KEYSET, NTE_BAD_PROV_TYPE,
@@ -179,7 +173,7 @@ mod tests {
             .expect("DPAPI unprotect succeeds");
         assert_eq!(recovered.as_slice(), plaintext);
 
-        // Tampering at header, middle, end, or truncating must all classify as InvalidData.
+        // Tampering at header, middle, end, or truncating must all classify as UnusableKey.
         let mut tampered_header = protected.clone();
         tampered_header[0] ^= 0xFF;
 
@@ -203,10 +197,10 @@ mod tests {
             let err = store
                 .unprotect(&blob)
                 .expect_err("tampered DPAPI blob must fail");
-            let io_err = err.downcast_ref::<io::Error>().unwrap_or_else(|| {
-                panic!("{label} tampered DPAPI blob must downcast to io::Error, got: {err:?}")
-            });
-            assert_eq!(io_err.kind(), io::ErrorKind::InvalidData, "{label}");
+            assert!(
+                matches!(err, SecretStoreError::UnusableKey(_)),
+                "{label} tampered DPAPI blob must classify as UnusableKey, got: {err:?}"
+            );
         }
     }
 
@@ -225,13 +219,11 @@ mod tests {
             let err = store
                 .unprotect(invalid)
                 .expect_err("invalid DPAPI blob must fail");
-            let io_err = err.downcast_ref::<io::Error>().unwrap_or_else(|| {
-                panic!(
-                    "invalid DPAPI blob (len={}) must downcast to io::Error, got: {err:?}",
-                    invalid.len()
-                )
-            });
-            assert_eq!(io_err.kind(), io::ErrorKind::InvalidData);
+            assert!(
+                matches!(err, SecretStoreError::UnusableKey(_)),
+                "invalid DPAPI blob (len={}) must classify as UnusableKey, got: {err:?}",
+                invalid.len()
+            );
         }
     }
 
@@ -251,13 +243,12 @@ mod tests {
             NTE_FAIL,
         ] {
             let err = classify_unprotect_hresult(code);
+            let SecretStoreError::Backend(inner) = err else {
+                panic!("non-corruption code {code:?} must classify as Backend, got: {err:?}");
+            };
             assert!(
-                err.downcast_ref::<io::Error>().is_none(),
-                "non-corruption code {code:?} must NOT classify as io::Error::InvalidData"
-            );
-            assert!(
-                err.downcast_ref::<PlatformError>().is_some(),
-                "non-corruption code {code:?} should remain PlatformError"
+                inner.downcast_ref::<PlatformError>().is_some(),
+                "non-corruption code {code:?} should preserve PlatformError"
             );
         }
     }

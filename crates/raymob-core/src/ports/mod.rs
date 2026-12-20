@@ -6,8 +6,8 @@ use thiserror::Error;
 
 use crate::config::AppearanceConfig;
 use crate::domain::{
-    BlobId, ClipId, ClipItem, ClipPayload, ClipboardSnapshot, ContentHash, ContentType,
-    HotkeyChord, HttpUrl, RgbaImage, SourceAppInfo,
+    BlobId, ClipId, ClipItem, ClipPayload, ClipboardSnapshot, ContentHash, HotkeyChord, HttpUrl,
+    RgbaImage, SourceAppInfo,
 };
 
 pub trait HistoryRepository {
@@ -75,14 +75,7 @@ pub struct NewClip {
 impl NewClip {
     #[must_use]
     pub fn with_id(self, id: ClipId) -> ClipItem {
-        let content_type = match &self.payload {
-            ClipPayload::Text { .. } => ContentType::Text,
-            ClipPayload::Link { .. } => ContentType::Link,
-            ClipPayload::Email { .. } => ContentType::Email,
-            ClipPayload::Color { .. } => ContentType::Color,
-            ClipPayload::Image { .. } => ContentType::Image,
-            ClipPayload::File { .. } => ContentType::File,
-        };
+        let content_type = self.payload.content_type();
         ClipItem {
             id,
             content_hash: self.content_hash,
@@ -168,7 +161,13 @@ pub trait IconCache {
     fn write(&mut self, key: &str, icon: &RgbaImage) -> Result<(), Self::Error>;
 }
 
-pub type SecretStoreError = Box<dyn Error + Send + Sync>;
+#[derive(Debug, Error)]
+pub enum SecretStoreError {
+    #[error("protected secret is corrupted or unusable: {0}")]
+    UnusableKey(#[source] Box<dyn Error + Send + Sync>),
+    #[error("secret store backend failed: {0}")]
+    Backend(#[source] Box<dyn Error + Send + Sync>),
+}
 
 pub trait SecretStore {
     /// # Errors

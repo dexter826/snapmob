@@ -68,7 +68,7 @@ impl ConfigStore {
                 let contents = encode(&config)?;
                 let backup_path = backup(path, &bytes)?;
                 write_atomic(path, contents.as_bytes(), OverwriteBehavior::AllowOverwrite)
-                    .map_err(|err| config_io(path, &err))?;
+                    .map_err(|err| config_io(path, err))?;
                 Ok(LoadedConfig {
                     config,
                     source: ConfigSource::Recovered {
@@ -95,8 +95,8 @@ impl ConfigStore {
         } else {
             OverwriteBehavior::DisallowOverwrite
         };
-        fs::create_dir_all(parent(path)).map_err(|err| config_io(path, &err))?;
-        write_atomic(path, contents.as_bytes(), behavior).map_err(|err| config_io(path, &err))
+        fs::create_dir_all(parent(path)).map_err(|err| config_io(path, err))?;
+        write_atomic(path, contents.as_bytes(), behavior).map_err(|err| config_io(path, err))
     }
 }
 
@@ -133,7 +133,7 @@ fn read_config(path: &Path) -> Result<Option<Vec<u8>>, CoreError> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(config_io(path, &err)),
+        Err(err) => Err(config_io(path, err)),
     }
 }
 
@@ -159,7 +159,7 @@ fn backup(path: &Path, bytes: &[u8]) -> Result<PathBuf, CoreError> {
         match write_atomic(&backup, bytes, OverwriteBehavior::DisallowOverwrite) {
             Ok(()) => return Ok(backup),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(config_io(&backup, &err)),
+            Err(err) => return Err(config_io(&backup, err)),
         }
     }
     Err(CoreError::InvalidConfig("no unused backup name".into()))
@@ -176,11 +176,9 @@ fn write_atomic(path: &Path, contents: &[u8], behavior: OverwriteBehavior) -> io
     }
 }
 
-fn config_io(path: &Path, err: &io::Error) -> CoreError {
+fn config_io(path: &Path, source: io::Error) -> CoreError {
     CoreError::ConfigIo {
         path: path.to_path_buf(),
-        kind: err.kind(),
-        raw_os_error: err.raw_os_error(),
-        detail: err.to_string(),
+        source,
     }
 }

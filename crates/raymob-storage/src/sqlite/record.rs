@@ -5,8 +5,8 @@ use std::{
 };
 
 use raymob_core::domain::{
-    BlobId, ClipId, ClipPayload, ContentHash, ContentType, EmailAddress, ExeName, HttpUrl,
-    SourceAppInfo,
+    BlobId, ClipId, ClipPayload, ColorValue, ContentHash, ContentType, EmailAddress, ExeName,
+    HttpUrl, SourceAppInfo,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -148,10 +148,16 @@ pub(super) fn decrypt_payload(
         StoredPayload::Email(raw) => ClipPayload::Email {
             address: EmailAddress::parse(&raw)?,
         },
-        StoredPayload::Color { raw, rgba } => ClipPayload::Color {
-            raw: raw.into_owned(),
-            rgba,
-        },
+        StoredPayload::Color { raw, rgba } => {
+            let parsed = ColorValue::parse(&raw)?;
+            if parsed.rgba() != rgba {
+                return Err(StorageError::InvalidRow);
+            }
+            ClipPayload::Color {
+                raw: raw.into_owned(),
+                rgba,
+            }
+        }
         StoredPayload::Image {
             blob_id,
             width,
@@ -351,4 +357,63 @@ fn native_units(path: &Path) -> impl Iterator<Item = NativeUnit> + '_ {
 fn decode_path(path: NativePath) -> PathBuf {
     use std::os::unix::ffi::OsStringExt;
     std::ffi::OsString::from_vec(path).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use raymob_core::{
+        CoreError,
+        ports::{SecretStore, SecretStoreError},
+    };
+
+    use super::*;
+
+    struct FakeSecretStore;
+
+    impl SecretStore for FakeSecretStore {
+        fn protect(&self, data: &[u8]) -> Result<Vec<u8>, SecretStoreError> {
+            Ok(data.iter().map(|byte| byte ^ 0xa5).collect())
+        }
+
+        fn unprotect(&self, data: &[u8]) -> Result<Vec<u8>, SecretStoreError> {
+            self.protect(data)
+        }
+    }
+
+    #[test]
+    fn decrypt_payload_validates_color_raw_and_rgba() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let crypto = CryptoBox::open_or_init(&root.path().join("master.key"), &FakeSecretStore)?;
+        let id = ClipId::new(1)?;
+        let hash = ContentHash::new([9; 32]);
+
+        let valid = ClipPayload::Color {
+            raw: " #ff0000 ".into(),
+            rgba: [255, 0, 0, 255],
+        };
+        let valid_ct = encrypt_payload(&crypto, id, &hash, &valid)?;
+        assert_eq!(decrypt_payload(&crypto, id, &hash, &valid_ct)?, valid);
+
+        let mismatched = ClipPayload::Color {
+            raw: "#ff0000".into(),
+            rgba: [0, 255, 0, 255],
+        };
+        let mismatched_ct = encrypt_payload(&crypto, id, &hash, &mismatched)?;
+        assert!(matches!(
+            decrypt_payload(&crypto, id, &hash, &mismatched_ct),
+            Err(StorageError::InvalidRow)
+        ));
+
+        let invalid_raw = ClipPayload::Color {
+            raw: "not-a-color".into(),
+            rgba: [255, 0, 0, 255],
+        };
+        let invalid_raw_ct = encrypt_payload(&crypto, id, &hash, &invalid_raw)?;
+        assert!(matches!(
+            decrypt_payload(&crypto, id, &hash, &invalid_raw_ct),
+            Err(StorageError::InvalidData(CoreError::InvalidColor))
+        ));
+
+        Ok(())
+    }
 }

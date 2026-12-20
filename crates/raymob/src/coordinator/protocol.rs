@@ -1,19 +1,20 @@
 use std::{
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
 
 use crossbeam_channel::{Receiver, Sender, select};
+use gpui::RenderImage;
 use raymob_core::{
     config::{AppearanceConfig, Config},
     domain::{BlobId, ClipId, ClipItem, HttpUrl, RgbaImage, TypeFilter},
     ports::{DeleteAllScope, HotkeyBackendKind, PasteMode, PasteOutcome},
 };
 use raymob_platform::{SelfWriteSuppressor, WinHotkeyManager, WindowTarget};
-use raymob_storage::{DecodedImage, OpenedStorage};
+use raymob_storage::OpenedStorage;
 
 use crate::ui::components::clip_list::ListRow;
 
@@ -139,7 +140,7 @@ pub enum UiCommand {
         path: PathBuf,
     },
     UpdateConfig(Config),
-    #[allow(dead_code, reason = "used by worker loop tests and explicit shutdown")]
+    #[cfg(test)]
     Shutdown,
 }
 
@@ -158,7 +159,7 @@ pub enum UiEvent {
     PreviewDecoded {
         request_id: u64,
         blob_id: BlobId,
-        image: Arc<DecodedImage>,
+        image: Arc<RenderImage>,
     },
     PreviewFailed {
         request_id: u64,
@@ -189,7 +190,7 @@ pub struct CoordinatorInit {
     pub storage: OpenedStorage,
     pub suppressor: Arc<SelfWriteSuppressor>,
     pub paused: Arc<AtomicBool>,
-    pub hotkey: Arc<Mutex<Option<WinHotkeyManager>>>,
+    pub hotkey: Option<WinHotkeyManager>,
     pub initial_notifications: Vec<UiNotification>,
 }
 

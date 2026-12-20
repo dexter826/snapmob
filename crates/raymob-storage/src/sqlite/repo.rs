@@ -15,9 +15,36 @@ use super::{
 };
 use crate::{CryptoBox, StorageError};
 
-const ITEM_COLUMNS: &str =
-    "id, content_hash, content_type, payload_ciphertext, search_text_ciphertext,
-    blob_id, is_pinned, times_copied, first_copied_at, last_copied_at";
+macro_rules! item_columns {
+    () => {
+        "id, content_hash, content_type, payload_ciphertext, search_text_ciphertext, \
+         blob_id, is_pinned, times_copied, first_copied_at, last_copied_at"
+    };
+}
+
+const SELECT_ALL_ITEMS_SQL: &str = concat!("SELECT ", item_columns!(), " FROM clip_items");
+const SELECT_ITEM_BY_ID_SQL: &str =
+    concat!("SELECT ", item_columns!(), " FROM clip_items WHERE id = ?1");
+const SELECT_ITEM_BY_HASH_SQL: &str = concat!(
+    "SELECT ",
+    item_columns!(),
+    " FROM clip_items WHERE content_hash = ?1"
+);
+
+#[derive(Clone, Copy)]
+enum LookupColumn {
+    Id,
+    ContentHash,
+}
+
+impl LookupColumn {
+    const fn select_sql(self) -> &'static str {
+        match self {
+            Self::Id => SELECT_ITEM_BY_ID_SQL,
+            Self::ContentHash => SELECT_ITEM_BY_HASH_SQL,
+        }
+    }
+}
 
 pub struct SqliteHistoryRepository {
     connection: Connection,
@@ -71,7 +98,12 @@ impl HistoryRepository for SqliteHistoryRepository {
 
     fn get(&self, id: ClipId) -> Result<Option<ClipItem>, Self::Error> {
         self.ensure_autocommit()?;
-        select_item(&self.connection, &self.crypto, "id", [id.value()])
+        select_item(
+            &self.connection,
+            &self.crypto,
+            LookupColumn::Id,
+            [id.value()],
+        )
     }
 
     fn visit(&self, visit: &mut dyn FnMut(&ClipItem)) -> Result<(), Self::Error> {
@@ -130,7 +162,7 @@ impl HistoryRepository for SqliteHistoryRepository {
         let Some(mut item) = select_item(
             &transaction,
             &self.crypto,
-            "content_hash",
+            LookupColumn::ContentHash,
             [hash.as_bytes()],
         )?
         else {
@@ -180,7 +212,9 @@ impl HistoryRepository for SqliteHistoryRepository {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut deleted = Vec::new();
         for &id in ids {
-            let Some(item) = select_item(&transaction, &self.crypto, "id", [id.value()])? else {
+            let Some(item) =
+                select_item(&transaction, &self.crypto, LookupColumn::Id, [id.value()])?
+            else {
                 continue;
             };
             let unreferenced_blob = match item.payload {
@@ -216,7 +250,7 @@ fn visit_rows(
     crypto: &CryptoBox,
     visit: &mut dyn FnMut(&ClipItem),
 ) -> Result<(), StorageError> {
-    let mut statement = connection.prepare(&format!("SELECT {ITEM_COLUMNS} FROM clip_items"))?;
+    let mut statement = connection.prepare(SELECT_ALL_ITEMS_SQL)?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
         visit(&decode_row(row, crypto)?);
@@ -270,12 +304,10 @@ fn insert_row(
 fn select_item(
     connection: &Connection,
     crypto: &CryptoBox,
-    column: &str,
+    column: LookupColumn,
     params: impl Params,
 ) -> Result<Option<ClipItem>, StorageError> {
-    let mut statement = connection.prepare_cached(&format!(
-        "SELECT {ITEM_COLUMNS} FROM clip_items WHERE {column} = ?1"
-    ))?;
+    let mut statement = connection.prepare_cached(column.select_sql())?;
     let mut rows = statement.query(params)?;
     rows.next()?.map(|row| decode_row(row, crypto)).transpose()
 }
@@ -289,7 +321,7 @@ fn update_item(
 ) -> Result<Option<ClipItem>, StorageError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     transaction.execute(sql, params)?;
-    let item = select_item(&transaction, crypto, "id", [id.value()])?;
+    let item = select_item(&transaction, crypto, LookupColumn::Id, [id.value()])?;
     transaction.commit()?;
     Ok(item)
 }

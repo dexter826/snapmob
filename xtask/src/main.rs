@@ -15,6 +15,7 @@ use std::{
 use anyhow::{Context as _, Result, bail};
 
 pub(crate) const ICON_RELATIVE_PATH: &str = "assets/icons/raymob.ico";
+pub(crate) const STAGE_DIR: &str = "target/msi/stage";
 const WXS_RELATIVE_PATH: &str = "packaging/wix/raymob.wxs";
 const LICENSE_RTF_RELATIVE_PATH: &str = "packaging/wix/License.rtf";
 
@@ -132,10 +133,11 @@ fn run_msi(root: &Path) -> Result<()> {
         .with_context(|| format!("could not create {}", msi_dir.display()))?;
 
     let output_msi = PathBuf::from(format!("target/msi/RayMOB-{version}-x64.msi"));
+    let staged_exe_rel = PathBuf::from(format!("{STAGE_DIR}/raymob.exe"));
     let wix_args = wix::build_wix_args(
         Path::new(WXS_RELATIVE_PATH),
         &version,
-        Path::new("target/msi/stage/raymob.exe"),
+        &staged_exe_rel,
         Path::new(ICON_RELATIVE_PATH),
         Path::new(LICENSE_RTF_RELATIVE_PATH),
         &output_msi,
@@ -185,7 +187,7 @@ fn stage_release_binary(root: &Path) -> Result<PathBuf> {
         );
     }
 
-    let stage_dir = root.join("target/msi/stage");
+    let stage_dir = root.join(STAGE_DIR);
     fs::create_dir_all(&stage_dir)
         .with_context(|| format!("could not create staging directory {}", stage_dir.display()))?;
 

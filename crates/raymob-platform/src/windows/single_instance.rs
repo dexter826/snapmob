@@ -11,13 +11,11 @@ use std::{
 use crossbeam_channel::{Receiver, Sender, bounded};
 use windows::{
     Win32::{
-        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WAIT_EVENT, WPARAM},
-        System::{LibraryLoader::GetModuleHandleW, Threading::INFINITE},
+        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
+        System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, GWLP_USERDATA,
-            GetWindowLongPtrW, HWND_MESSAGE, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
-            PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT, TranslateMessage, WINDOW_EX_STYLE,
-            WINDOW_STYLE, WM_APP, WM_QUIT,
+            CreateWindowExW, DefWindowProcW, FindWindowExW, GWLP_USERDATA, GetWindowLongPtrW,
+            HWND_MESSAGE, PostMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
         },
     },
     core::HSTRING,
@@ -25,7 +23,9 @@ use windows::{
 
 use super::{
     PlatformError,
-    raii::{OwnedHandle, OwnedHwnd, OwnedMutex, OwnedWindowClass, WindowUserDataGuard},
+    raii::{
+        OwnedEvent, OwnedHwnd, OwnedMutex, OwnedWindowClass, WindowUserDataGuard, run_message_loop,
+    },
 };
 
 pub const DEFAULT_MUTEX_NAME: &str = r"Local\MOB.RayMOB.SingleInstance";
@@ -41,7 +41,7 @@ struct WakeWindowState {
 
 /// Guards single-instance ownership and delivers wake signals from secondary launches.
 pub struct SingleInstanceGuard {
-    stop: Arc<OwnedHandle>,
+    stop: Arc<OwnedEvent>,
     worker: Option<JoinHandle<()>>,
     wake_rx: Receiver<()>,
     _mutex: OwnedMutex,
@@ -77,7 +77,7 @@ impl SingleInstanceGuard {
             return Ok(None);
         };
 
-        let stop = Arc::new(OwnedHandle::event()?);
+        let stop = Arc::new(OwnedEvent::create_manual_reset()?);
         let worker_stop = Arc::clone(&stop);
         let (wake_tx, wake_rx) = bounded(16);
         let (ready_tx, ready_rx) = bounded(1);
@@ -166,7 +166,7 @@ fn run_wake_thread(
     class_name: &HSTRING,
     window_title: &HSTRING,
     wake_tx: Sender<()>,
-    stop: &OwnedHandle,
+    stop: &OwnedEvent,
     ready_tx: &Sender<Result<(), PlatformError>>,
 ) {
     let state = Box::new(WakeWindowState { wake_tx });
@@ -183,28 +183,7 @@ fn run_wake_thread(
         }
     };
 
-    let handles = [stop.raw()];
-    let mut msg = MSG::default();
-    loop {
-        // SAFETY: `handles` points to the live shutdown event for the duration of the wait.
-        let ready = unsafe {
-            MsgWaitForMultipleObjectsEx(Some(&handles), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
-        };
-        if ready != WAIT_EVENT(1) {
-            return;
-        }
-        // SAFETY: `msg` is valid output storage and no HWND filter is applied.
-        while unsafe { PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
-            if msg.message == WM_QUIT {
-                return;
-            }
-            // SAFETY: Win32 just populated `msg` for this thread's message queue.
-            unsafe {
-                let _ = TranslateMessage(&raw const msg);
-                DispatchMessageW(&raw const msg);
-            }
-        }
-    }
+    run_message_loop(stop);
 }
 
 fn create_wake_window<'a>(
@@ -236,8 +215,11 @@ fn create_wake_window<'a>(
             None,
         )
     }?;
-    let owned_hwnd = OwnedHwnd::new(hwnd).ok_or(PlatformError::InvalidWindowHandle)?;
-    let user_data = WindowUserDataGuard::install(owned_hwnd.raw(), state)?;
+    // SAFETY: `hwnd` was just created on this thread and is uniquely owned by `WakeWindowResources`.
+    let owned_hwnd = unsafe { OwnedHwnd::new(hwnd) }.ok_or(PlatformError::InvalidWindowHandle)?;
+    // SAFETY: `owned_hwnd` is live on this thread, `_user_data` drops before `_hwnd` in
+    // `WakeWindowResources`, and `wake_wnd_proc` only reads `GWLP_USERDATA` as `*const WakeWindowState`.
+    let user_data = unsafe { WindowUserDataGuard::install(owned_hwnd.raw(), state) }?;
 
     Ok(WakeWindowResources {
         _user_data: user_data,

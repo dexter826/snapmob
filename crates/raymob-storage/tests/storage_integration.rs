@@ -31,7 +31,7 @@ struct FakeSecretStore {
 impl SecretStore for FakeSecretStore {
     fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, SecretStoreError> {
         if let Some(kind) = self.protect_error {
-            return Err(io::Error::from(kind).into());
+            return Err(SecretStoreError::Backend(Box::new(io::Error::from(kind))));
         }
         Ok(b"fake:"
             .iter()
@@ -42,11 +42,11 @@ impl SecretStore for FakeSecretStore {
 
     fn unprotect(&self, protected: &[u8]) -> Result<Vec<u8>, SecretStoreError> {
         if let Some(kind) = self.unprotect_error {
-            return Err(io::Error::from(kind).into());
+            return Err(SecretStoreError::Backend(Box::new(io::Error::from(kind))));
         }
-        let body = protected
-            .strip_prefix(b"fake:")
-            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+        let body = protected.strip_prefix(b"fake:").ok_or_else(|| {
+            SecretStoreError::UnusableKey(Box::new(io::Error::from(io::ErrorKind::InvalidData)))
+        })?;
         Ok(body.iter().map(|byte| byte ^ 0xa5).collect())
     }
 }

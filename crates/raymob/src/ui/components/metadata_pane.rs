@@ -118,7 +118,7 @@ pub fn render_metadata_pane(
     // Row 2: Content Type
     rows = rows.child(metadata_kv_row(
         "Content Type",
-        content_type_label(item.content_type).to_owned(),
+        content_type_label(item.content_type),
         palette,
     ));
 
@@ -235,7 +235,11 @@ fn type_specific_row(payload: &ClipPayload) -> Option<(&'static str, String)> {
     }
 }
 
-fn metadata_kv_row(label: &str, value: String, palette: &ThemePalette) -> impl IntoElement {
+fn metadata_kv_row(
+    label: &'static str,
+    value: impl IntoElement,
+    palette: &ThemePalette,
+) -> impl IntoElement {
     div()
         .w_full()
         .flex()
@@ -247,7 +251,7 @@ fn metadata_kv_row(label: &str, value: String, palette: &ThemePalette) -> impl I
                 .flex_shrink_0()
                 .text_size(px(11.5))
                 .text_color(palette.text_muted)
-                .child(label.to_owned()),
+                .child(label),
         )
         .child(
             div()
