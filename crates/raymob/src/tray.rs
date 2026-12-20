@@ -6,11 +6,11 @@ use std::sync::{
 use anyhow::{Context as _, Result};
 use gpui::{App, MenuItem, actions};
 use gpui_tray::{Icon, Tray};
-use image::{ImageFormat, imageops::FilterType};
+use image::ImageFormat;
 
 const APP_NAME: &str = "RayMOB";
-const TRAY_ICON_SIZE: u32 = 32;
-const APP_ICON_ICO: &[u8] = include_bytes!("../../../assets/icons/raymob.ico");
+const TRAY_NORMAL_PNG: &[u8] = include_bytes!("../../../assets/icons/tray_normal.png");
+const TRAY_PAUSED_PNG: &[u8] = include_bytes!("../../../assets/icons/tray_paused.png");
 
 actions!(raymob_tray, [OpenPopup, TogglePause, OpenSettings, QuitApp]);
 
@@ -27,15 +27,8 @@ impl TrayController {
     /// # Errors
     /// Returns an error if the embedded icon cannot be decoded or the system tray fails to register.
     pub fn new(paused: &Arc<AtomicBool>, cx: &mut App) -> Result<Self> {
-        let normal_rgba = decode_base_icon_rgba()?;
-        let paused_rgba = derive_paused_icon_rgba(&normal_rgba);
-
-        let normal_icon = Icon::from_rgba(normal_rgba, TRAY_ICON_SIZE, TRAY_ICON_SIZE)
-            .build()
-            .context("could not build normal tray icon")?;
-        let paused_icon = Icon::from_rgba(paused_rgba, TRAY_ICON_SIZE, TRAY_ICON_SIZE)
-            .build()
-            .context("could not build paused tray icon")?;
+        let normal_icon = decode_tray_icon(TRAY_NORMAL_PNG, "assets/icons/tray_normal.png")?;
+        let paused_icon = decode_tray_icon(TRAY_PAUSED_PNG, "assets/icons/tray_paused.png")?;
 
         let initial_paused = paused.load(Ordering::Acquire);
         let initial_icon = if initial_paused {
@@ -106,58 +99,34 @@ fn build_tray_menu(paused: bool) -> Vec<MenuItem> {
     ]
 }
 
-fn decode_base_icon_rgba() -> Result<Vec<u8>> {
-    let decoded = image::load_from_memory_with_format(APP_ICON_ICO, ImageFormat::Ico)
-        .context("could not decode assets/icons/raymob.ico")?;
-    let resized = if decoded.width() == TRAY_ICON_SIZE && decoded.height() == TRAY_ICON_SIZE {
-        decoded.into_rgba8()
-    } else {
-        decoded
-            .resize_exact(TRAY_ICON_SIZE, TRAY_ICON_SIZE, FilterType::Lanczos3)
-            .into_rgba8()
-    };
-    Ok(resized.into_raw())
+fn decode_png_rgba(bytes: &[u8], asset_label: &str) -> Result<(Vec<u8>, u32, u32)> {
+    let decoded = image::load_from_memory_with_format(bytes, ImageFormat::Png)
+        .with_context(|| format!("could not decode {asset_label}"))?;
+    let rgba = decoded.into_rgba8();
+    let (width, height) = rgba.dimensions();
+    Ok((rgba.into_raw(), width, height))
 }
 
-/// Derives a distinct paused 32x32 RGBA tray icon: desaturated/dimmed base with an amber
-/// circular pause badge in the lower-right corner.
-fn derive_paused_icon_rgba(normal: &[u8]) -> Vec<u8> {
-    let mut out = normal.to_vec();
+fn decode_tray_icon(bytes: &[u8], asset_label: &str) -> Result<Icon> {
+    let (rgba, width, height) = decode_png_rgba(bytes, asset_label)?;
+    Icon::from_rgba(rgba, width, height)
+        .build()
+        .with_context(|| format!("could not build tray icon from {asset_label}"))
+}
 
-    // Desaturate and dim base icon slightly so the paused state is clear at 16px-32px.
-    for pixel in out.as_chunks_mut::<4>().0 {
-        let lum =
-            (u16::from(pixel[0]) * 77 + u16::from(pixel[1]) * 150 + u16::from(pixel[2]) * 29) >> 8;
-        #[allow(clippy::cast_possible_truncation)]
-        let gray = (lum * 7 / 10) as u8;
-        pixel[0] = gray;
-        pixel[1] = gray;
-        pixel[2] = gray;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_embedded_tray_pngs_are_32x32_and_distinct() {
+        let (normal, nw, nh) =
+            decode_png_rgba(TRAY_NORMAL_PNG, "tray_normal.png").expect("normal tray PNG decodes");
+        let (paused, pw, ph) =
+            decode_png_rgba(TRAY_PAUSED_PNG, "tray_paused.png").expect("paused tray PNG decodes");
+
+        assert_eq!((nw, nh), (32, 32));
+        assert_eq!((pw, ph), (32, 32));
+        assert_ne!(normal, paused, "paused tray icon must differ from normal");
     }
-
-    // Draw an amber circular badge (radius 7.5px centered at (23, 23)) with two dark pause bars.
-    let size = TRAY_ICON_SIZE;
-    let cx = 23u32;
-    let cy = 23u32;
-    for y in 15..size {
-        for x in 15..size {
-            let dx = x.abs_diff(cx);
-            let dy = y.abs_diff(cy);
-            let dist_sq = dx * dx + dy * dy;
-            if dist_sq <= 64 {
-                let offset = ((y * size + x) * 4) as usize;
-                let in_left_bar = (20..=21).contains(&x) && (19..=27).contains(&y);
-                let in_right_bar = (25..=26).contains(&x) && (19..=27).contains(&y);
-                if in_left_bar || in_right_bar {
-                    out[offset..offset + 4].copy_from_slice(&[24, 24, 28, 255]);
-                } else if dist_sq <= 52 {
-                    out[offset..offset + 4].copy_from_slice(&[245, 166, 35, 255]);
-                } else {
-                    out[offset..offset + 4].copy_from_slice(&[30, 30, 34, 255]);
-                }
-            }
-        }
-    }
-
-    out
 }

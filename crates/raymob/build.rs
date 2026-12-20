@@ -10,6 +10,7 @@ fn main() -> std::io::Result<()> {
     // GPUI links manifest ID 1; mt.exe replaces it on the post-link copy.
     winresource::WindowsResource::new()
         .set_icon(ICON)
+        .set("CompanyName", "MOB")
         .set("ProductName", "RayMOB")
         .set("FileDescription", "RayMOB Clipboard History")
         .compile()
