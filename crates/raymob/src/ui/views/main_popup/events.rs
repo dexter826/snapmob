@@ -1,18 +1,17 @@
 use std::time::Duration;
 
 use gpui::{Context, ScrollStrategy, Window};
-use raymob_core::domain::{BlobId, ClipId, ClipItem, ClipPayload, RgbaImage};
+use raymob_core::{
+    config::Config,
+    domain::{BlobId, ClipId, ClipItem, ClipPayload},
+    ports::HotkeyBackendKind,
+};
 
 use super::MainPopupView;
 use crate::{
     coordinator::{AppStateSnapshot, NotificationKind, UiCommand, UiEvent, UiNotification},
-    ui::{
-        components::{clip_list::scroll_target_for_row, preview_pane::ImagePreviewState},
-        rgba_to_render_image,
-    },
+    ui::components::{clip_list::scroll_target_for_row, preview_pane::ImagePreviewState},
 };
-
-const MAX_CACHED_ICONS: usize = 64;
 
 /// Returns how long a transient footer notification stays visible before auto-dismissing.
 #[must_use]
@@ -67,12 +66,7 @@ impl MainPopupView {
                 config,
                 active_hotkey_backend,
             } => {
-                self.appearance.update_config(config.appearance);
-                self.config = config;
-                self.active_hotkey_backend = active_hotkey_backend;
-                self.settings_state
-                    .sync_numeric_inputs_from_config(&self.config, window, cx);
-                cx.notify();
+                self.handle_config_updated(config, active_hotkey_backend, window, cx);
             }
             UiEvent::SelectedItemLoaded {
                 request_id,
@@ -117,6 +111,19 @@ impl MainPopupView {
                     cx.notify();
                 }
             }
+            UiEvent::ImageThumbnailLoaded { blob_id, image } => {
+                self.cache_image_thumbnail(blob_id, image, Some(window), cx);
+                cx.notify();
+            }
+            UiEvent::ImageThumbnailFailed { blob_id } => {
+                self.media.requested_thumbnails.insert(blob_id);
+            }
+            UiEvent::FaviconLoaded { host, image } => {
+                self.handle_favicon_loaded(host, image, window, cx);
+            }
+            UiEvent::LinkPreviewLoaded { url, preview } => {
+                self.handle_link_preview_loaded(url, preview, window, cx);
+            }
             UiEvent::IconResolved { icon_key, icon } => {
                 if self.cache_source_icon(icon_key, &icon, Some(window), cx) {
                     cx.notify();
@@ -146,6 +153,33 @@ impl MainPopupView {
         }
     }
 
+    fn handle_config_updated(
+        &mut self,
+        config: Config,
+        active_hotkey_backend: Option<HotkeyBackendKind>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_link_previews = self.config.privacy.fetch_link_previews;
+        self.appearance.update_config(config.appearance);
+        self.config = config;
+        self.active_hotkey_backend = active_hotkey_backend;
+        self.settings_state
+            .sync_numeric_inputs_from_config(&self.config, window, cx);
+        if prev_link_previews && !self.config.privacy.fetch_link_previews {
+            self.clear_link_media(Some(window), cx);
+        } else if !prev_link_previews && self.config.privacy.fetch_link_previews {
+            self.media.requested_favicon_hosts.clear();
+            self.request_missing_list_media();
+            if self.popup_visible
+                && let Some(selected_id) = self.list_state.selected_id()
+            {
+                self.request_selected_detail(Some(selected_id), true, Some(window), cx);
+            }
+        }
+        cx.notify();
+    }
+
     fn selected_image_matches(&self, blob_id: &BlobId) -> bool {
         self.selected_item.as_ref().is_some_and(|item| {
             matches!(
@@ -168,28 +202,6 @@ impl MainPopupView {
         }
     }
 
-    fn cache_source_icon(
-        &mut self,
-        icon_key: String,
-        icon: &RgbaImage,
-        mut window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if self.media.icon_cache.contains_key(&icon_key) {
-            return false;
-        }
-        let Some(render_image) = rgba_to_render_image(icon) else {
-            return false;
-        };
-        if self.media.icon_cache.len() >= MAX_CACHED_ICONS {
-            for (_, old_icon) in self.media.icon_cache.drain() {
-                cx.drop_image(old_icon, window.as_deref_mut());
-            }
-        }
-        self.media.icon_cache.insert(icon_key, render_image);
-        true
-    }
-
     fn apply_snapshot(
         &mut self,
         snapshot: AppStateSnapshot,
@@ -209,6 +221,13 @@ impl MainPopupView {
             prev_selected
         };
         self.list_state.set_rows(snapshot.rows, preserve);
+
+        if self.total_items == 0 && self.list_state.rows().is_empty() {
+            self.clear_image_thumbnails(Some(window), cx);
+            self.clear_link_media(Some(window), cx);
+        } else {
+            self.request_missing_list_media();
+        }
 
         let next_selected = self.list_state.selected_id();
         if self.popup_visible {

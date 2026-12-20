@@ -219,3 +219,24 @@ fn config_replace_denied_preserves_original_and_backups() {
     assert_eq!(fs::read(&recovery_backup).unwrap(), b"broken = [");
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
 }
+
+#[test]
+fn legacy_config_without_fetch_link_previews_loads_default_true() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    assert!(!SPEC_V1.contains("fetch_link_previews"));
+    fs::write(&path, SPEC_V1).unwrap();
+
+    let loaded = ConfigStore::load_or_recover(&path).unwrap();
+    assert_eq!(loaded.source, ConfigSource::Loaded);
+    assert!(!loaded.recovered_from_backup());
+    assert!(loaded.config.privacy.fetch_link_previews);
+
+    let mut updated = loaded.config;
+    updated.privacy.fetch_link_previews = false;
+    ConfigStore::save_atomic(&path, &updated).unwrap();
+
+    let reloaded = ConfigStore::load_or_recover(&path).unwrap();
+    assert_eq!(reloaded.source, ConfigSource::Loaded);
+    assert!(!reloaded.config.privacy.fetch_link_previews);
+}

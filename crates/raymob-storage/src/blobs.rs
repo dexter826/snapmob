@@ -18,15 +18,21 @@ use zeroize::Zeroizing;
 use crate::{
     CryptoBox, StorageError,
     crypto::{ENCRYPTION_OVERHEAD, random_bytes},
+    thumbnail::build_cover_thumbnail,
     write_atomic,
 };
 
 const MIB: usize = 1024 * 1024;
 const MAX_PIXELS_BYTES: usize = 128 * MIB;
 const MAX_PNG_BYTES: usize = 136 * MIB;
-const MAX_IMAGE_SIDE: u32 = 16_384;
+pub(crate) const MAX_IMAGE_SIDE: u32 = 16_384;
 const CACHE_ENTRIES: NonZeroUsize = NonZeroUsize::new(24).expect("nonzero cache capacity");
 const CACHE_BYTES: usize = 32 * MIB;
+
+pub const THUMB_SIDE: u32 = 48;
+const MAX_THUMB_BYTES: usize = 32 * 1024;
+const THUMB_PIXELS_BYTES: usize = (THUMB_SIDE as usize) * (THUMB_SIDE as usize) * 4;
+const THUMB_CACHE_ENTRIES: NonZeroUsize = NonZeroUsize::new(128).expect("nonzero cache capacity");
 
 pub type DecodedImage = RgbaImage;
 
@@ -34,11 +40,17 @@ pub struct EncryptedBlobStore {
     directory: PathBuf,
     crypto: Arc<CryptoBox>,
     cache: Mutex<PreviewCache>,
+    thumb_cache: Mutex<ThumbCache>,
 }
 
 struct PreviewCache {
     generation: u64,
     bytes: usize,
+    entries: LruCache<BlobId, Arc<DecodedImage>>,
+}
+
+struct ThumbCache {
+    generation: u64,
     entries: LruCache<BlobId, Arc<DecodedImage>>,
 }
 
@@ -52,6 +64,10 @@ impl EncryptedBlobStore {
                 generation: 0,
                 bytes: 0,
                 entries: LruCache::new(CACHE_ENTRIES),
+            }),
+            thumb_cache: Mutex::new(ThumbCache {
+                generation: 0,
+                entries: LruCache::new(THUMB_CACHE_ENTRIES),
             }),
         }
     }
@@ -86,6 +102,49 @@ impl EncryptedBlobStore {
         Ok(image)
     }
 
+    /// Decode a 48x48 cover thumbnail from the encrypted thumbnail file, generating and persisting
+    /// it lazily for legacy blobs that predate thumbnail generation.
+    ///
+    /// # Errors
+    /// Returns an I/O, authentication, or bounded PNG decoding error.
+    pub fn decode_thumbnail_cached(&self, id: &BlobId) -> Result<Arc<DecodedImage>, StorageError> {
+        let generation = {
+            let mut cache = self.thumb_cache.lock();
+            if let Some(image) = cache.entries.get(id) {
+                return Ok(Arc::clone(image));
+            }
+            cache.generation
+        };
+        let thumb = match File::open(self.thumb_path(id)) {
+            Ok(file) => {
+                let bytes = read_bounded_file(file, MAX_THUMB_BYTES + ENCRYPTION_OVERHEAD)?;
+                let png =
+                    Zeroizing::new(self.crypto.decrypt_owned(thumb_aad(id).as_bytes(), bytes)?);
+                let image = decode_png(&png, THUMB_SIDE, THUMB_PIXELS_BYTES)?;
+                if (image.width(), image.height()) != (THUMB_SIDE, THUMB_SIDE) {
+                    return Err(StorageError::InvalidImage);
+                }
+                image
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let full = self.read(id)?;
+                let generated = build_cover_thumbnail(&full, THUMB_SIDE)?;
+                let _ = self.write_thumbnail(id, &generated);
+                generated
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let thumb = Arc::new(thumb);
+        let mut cache = self.thumb_cache.lock();
+        if cache.generation == generation {
+            if let Some(existing) = cache.entries.get(id) {
+                return Ok(Arc::clone(existing));
+            }
+            cache.entries.put(id.clone(), Arc::clone(&thumb));
+        }
+        Ok(thumb)
+    }
+
     pub fn shrink_cache_on_hide(&self) {
         let mut cache = self.cache.lock();
         cache.generation = cache.generation.wrapping_add(1);
@@ -104,15 +163,24 @@ impl EncryptedBlobStore {
             Err(error) => return Err(error.into()),
         };
         let mut removed = 0;
+        let mut swept = HashSet::new();
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
-            let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".enc")) else {
+            let Some(stem) = name.to_str().and_then(|name| {
+                name.strip_suffix(".thumb.enc")
+                    .or_else(|| name.strip_suffix(".enc"))
+            }) else {
                 continue;
             };
             let Ok(id) = BlobId::new(stem) else { continue };
-            if !referenced.contains(&id) && entry.file_type()?.is_file() {
-                removed += usize::from(self.remove(&id)?);
+            if !referenced.contains(&id)
+                && !swept.contains(&id)
+                && entry.file_type()?.is_file()
+                && self.remove(&id)?
+            {
+                swept.insert(id);
+                removed += 1;
             }
         }
         Ok(removed)
@@ -122,18 +190,45 @@ impl EncryptedBlobStore {
         self.directory.join(format!("{}.enc", id.as_str()))
     }
 
+    fn thumb_path(&self, id: &BlobId) -> PathBuf {
+        self.directory.join(format!("{}.thumb.enc", id.as_str()))
+    }
+
+    fn write_thumbnail(&self, id: &BlobId, thumb: &RgbaImage) -> Result<(), StorageError> {
+        let png = Zeroizing::new(encode_png(thumb, MAX_THUMB_BYTES)?);
+        let ciphertext = self.crypto.encrypt(thumb_aad(id).as_bytes(), &png)?;
+        write_atomic(
+            &self.thumb_path(id),
+            &ciphertext,
+            atomicwrites::AllowOverwrite,
+        )?;
+        Ok(())
+    }
+
     fn remove(&self, id: &BlobId) -> Result<bool, StorageError> {
-        let removed = match fs::remove_file(self.path(id)) {
+        let removed_main = match fs::remove_file(self.path(id)) {
             Ok(()) => true,
             Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(error.into()),
         };
-        let mut cache = self.cache.lock();
-        cache.generation = cache.generation.wrapping_add(1);
-        if let Some(image) = cache.entries.pop(id) {
-            cache.bytes -= image.rgba().len();
+        let removed_thumb = match fs::remove_file(self.thumb_path(id)) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        {
+            let mut cache = self.cache.lock();
+            cache.generation = cache.generation.wrapping_add(1);
+            if let Some(image) = cache.entries.pop(id) {
+                cache.bytes -= image.rgba().len();
+            }
         }
-        Ok(removed)
+        {
+            let mut thumb_cache = self.thumb_cache.lock();
+            thumb_cache.generation = thumb_cache.generation.wrapping_add(1);
+            thumb_cache.entries.pop(id);
+        }
+        Ok(removed_main || removed_thumb)
     }
 }
 
@@ -158,6 +253,9 @@ impl BlobStore for EncryptedBlobStore {
             &ciphertext,
             atomicwrites::DisallowOverwrite,
         )?;
+        if let Ok(thumb) = build_cover_thumbnail(image, THUMB_SIDE) {
+            let _ = self.write_thumbnail(&id, &thumb);
+        }
         Ok(BlobWrite::Stored(StoredImage {
             id,
             byte_size: png.len() as u64,
@@ -178,6 +276,10 @@ impl BlobStore for EncryptedBlobStore {
 
 fn blob_aad(id: &BlobId) -> String {
     format!("blob-v1:{}", id.as_str())
+}
+
+fn thumb_aad(id: &BlobId) -> String {
+    format!("thumb-v1:{}", id.as_str())
 }
 
 pub(crate) fn read_bounded_file(file: File, limit: usize) -> Result<Vec<u8>, StorageError> {

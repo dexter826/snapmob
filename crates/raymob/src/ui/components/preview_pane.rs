@@ -6,7 +6,7 @@ use gpui::{
 };
 use raymob_core::domain::{ClipItem, ClipPayload};
 
-use crate::ui::theme::ThemePalette;
+use crate::{coordinator::LinkPreviewRender, ui::theme::ThemePalette};
 
 const MAX_TEXT_PREVIEW_BYTES: usize = 32 * 1024;
 const MAX_VISIBLE_FILE_ROWS: usize = 200;
@@ -82,6 +82,7 @@ pub enum ImagePreviewState {
 pub fn render_preview_pane(
     item: Option<&ClipItem>,
     image_preview: &ImagePreviewState,
+    link_preview: Option<&LinkPreviewRender>,
     palette: &ThemePalette,
 ) -> impl IntoElement {
     let Some(item) = item else {
@@ -103,7 +104,9 @@ pub fn render_preview_pane(
 
     let body = match &item.payload {
         ClipPayload::Text { text, .. } => render_text_preview(text, palette).into_any_element(),
-        ClipPayload::Link { url } => render_link_preview(url.as_str(), palette).into_any_element(),
+        ClipPayload::Link { url } => {
+            render_link_preview(url.as_str(), link_preview, palette).into_any_element()
+        }
         ClipPayload::Email { address } => {
             render_email_preview(address.as_str(), palette).into_any_element()
         }
@@ -151,35 +154,93 @@ fn render_text_preview(text: &str, palette: &ThemePalette) -> impl IntoElement {
         })
 }
 
-fn render_link_preview(url: &str, palette: &ThemePalette) -> impl IntoElement {
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .child(
-            div()
-                .px_3()
-                .py(px(10.0))
-                .rounded(px(8.0))
-                .bg(palette.surface_elevated)
-                .border_1()
-                .border_color(palette.border)
-                .child(
+fn render_link_preview(
+    url: &str,
+    link_preview: Option<&LinkPreviewRender>,
+    palette: &ThemePalette,
+) -> impl IntoElement {
+    let card = if let Some(lp) = link_preview
+        && (lp.og_image.is_some() || lp.title.is_some() || lp.description.is_some())
+    {
+        div()
+            .p_3()
+            .rounded(px(8.0))
+            .bg(palette.surface_elevated)
+            .border_1()
+            .border_color(palette.border)
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .when_some(lp.og_image.as_ref(), |el, og| {
+                el.child(
                     div()
-                        .text_size(px(13.5))
-                        .line_height(px(20.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.badge_link)
-                        .child(url.to_owned()),
-                ),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(palette.text_muted)
-                .child("Press Enter to paste link or Ctrl+Enter to copy"),
-        )
+                        .w_full()
+                        .rounded(px(6.0))
+                        .overflow_hidden()
+                        .bg(palette.surface)
+                        .border_1()
+                        .border_color(palette.border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            img(Arc::clone(og))
+                                .w_full()
+                                .max_h(px(164.0))
+                                .rounded(px(6.0))
+                                .object_fit(ObjectFit::Contain),
+                        ),
+                )
+            })
+            .when_some(lp.title.as_deref(), |el, title| {
+                el.child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.text_primary)
+                        .child(title.to_owned()),
+                )
+            })
+            .when_some(lp.description.as_deref(), |el, description| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .line_height(px(17.0))
+                        .text_color(palette.text_secondary)
+                        .child(description.to_owned()),
+                )
+            })
+            .child(
+                div()
+                    .text_xs()
+                    .line_height(px(16.0))
+                    .text_color(palette.badge_link)
+                    .child(url.to_owned()),
+            )
+    } else {
+        div()
+            .px_3()
+            .py(px(10.0))
+            .rounded(px(8.0))
+            .bg(palette.surface_elevated)
+            .border_1()
+            .border_color(palette.border)
+            .child(
+                div()
+                    .text_size(px(13.5))
+                    .line_height(px(20.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.badge_link)
+                    .child(url.to_owned()),
+            )
+    };
+
+    div().w_full().flex().flex_col().gap_3().child(card).child(
+        div()
+            .text_xs()
+            .text_color(palette.text_muted)
+            .child("Press Enter to paste link or Ctrl+Enter to copy"),
+    )
 }
 
 fn render_email_preview(address: &str, palette: &ThemePalette) -> impl IntoElement {

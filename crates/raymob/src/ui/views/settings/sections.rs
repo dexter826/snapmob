@@ -10,7 +10,7 @@ use raymob_core::{
 use super::{
     MAX_IMAGE_MB_PRESETS, MAX_ITEMS_PRESETS, RETENTION_DAY_PRESETS, SettingsAction,
     SettingsActionCallback, SettingsPanelState,
-    render::{field_label, option_chip, render_numeric_setting_row, settings_card},
+    render::{field_label, option_chip, render_numeric_setting_row, settings_card, toggle_row},
 };
 use crate::ui::{components::hotkey_recorder::render_hotkey_recorder, theme::ThemePalette};
 
@@ -235,28 +235,57 @@ pub(super) fn render_privacy_section(
             .into_any_element()
     };
 
+    let toggle_previews = Rc::clone(on_action);
+
     settings_card(
-        "Privacy / Excluded Apps",
-        "Clipboard copies originating from these executables are never recorded.",
+        "Privacy",
+        "Control link preview network requests and excluded applications.",
         palette,
         div()
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .child(render_excluded_app_input_bar(
-                &state.excluded_app_input,
+            .gap(px(12.0))
+            .child(toggle_row(
+                "link-previews-toggle-row",
+                "Link Previews",
+                Some(
+                    "Fetch website favicons and Open Graph previews for public HTTPS links (skips sensitive URLs and private IPs)",
+                ),
+                config.privacy.fetch_link_previews,
                 palette,
-                Rc::clone(on_action),
+                move |_, window, cx| {
+                    toggle_previews(SettingsAction::ToggleFetchLinkPreviews, window, cx);
+                },
             ))
-            .when_some(state.excluded_app_error.as_deref(), |el, msg| {
-                el.child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(palette.danger)
-                        .child(msg.to_owned()),
-                )
-            })
-            .child(list_el),
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(field_label("Excluded Apps", palette))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(palette.text_muted)
+                            .child(
+                                "Clipboard copies originating from these executables are never recorded.",
+                            ),
+                    )
+                    .child(render_excluded_app_input_bar(
+                        &state.excluded_app_input,
+                        palette,
+                        Rc::clone(on_action),
+                    ))
+                    .when_some(state.excluded_app_error.as_deref(), |el, msg| {
+                        el.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(palette.danger)
+                                .child(msg.to_owned()),
+                        )
+                    })
+                    .child(list_el),
+            ),
     )
 }
 
@@ -350,59 +379,20 @@ pub(super) fn render_system_section(
     palette: &ThemePalette,
     on_action: SettingsActionCallback,
 ) -> impl IntoElement {
-    let enabled = config.system.launch_at_startup;
-
     settings_card(
         "System",
         "Control whether RayMOB launches automatically when you sign in to Windows.",
         palette,
-        div()
-            .id("startup-toggle-row")
-            .h(px(34.0))
-            .px(px(10.0))
-            .rounded(px(6.0))
-            .bg(palette.surface)
-            .border_1()
-            .border_color(palette.border)
-            .cursor_pointer()
-            .on_click(move |_, window, cx| {
+        toggle_row(
+            "startup-toggle-row",
+            "Launch RayMOB at Windows Startup",
+            None,
+            config.system.launch_at_startup,
+            palette,
+            move |_, window, cx| {
                 on_action(SettingsAction::ToggleLaunchAtStartup, window, cx);
-            })
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette.text_primary)
-                    .child("Launch RayMOB at Windows Startup"),
-            )
-            .child(
-                div()
-                    .px(px(10.0))
-                    .py(px(3.0))
-                    .rounded(px(999.0))
-                    .bg(if enabled {
-                        palette.accent.opacity(0.24)
-                    } else {
-                        palette.surface_subtle
-                    })
-                    .border_1()
-                    .border_color(if enabled {
-                        palette.accent
-                    } else {
-                        palette.border
-                    })
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if enabled {
-                        palette.accent
-                    } else {
-                        palette.text_muted
-                    })
-                    .child(if enabled { "On" } else { "Off" }),
-            ),
+            },
+        ),
     )
 }
 

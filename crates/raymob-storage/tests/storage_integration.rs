@@ -15,7 +15,8 @@ use raymob_core::ports::{
 };
 use raymob_core::services::ClipboardService;
 use raymob_storage::{
-    CryptoBox, DiskIconCache, OpenedStorage, StorageError, StorageRecovery, open_or_recover_storage,
+    CachedLinkPage, CryptoBox, DiskIconCache, DiskLinkPreviewCache, OpenedStorage, StorageError,
+    StorageRecovery, THUMB_SIDE, build_cover_thumbnail, open_or_recover_storage,
 };
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -962,5 +963,208 @@ fn disk_icon_cache_roundtrips_under_a_safe_path() -> TestResult {
     assert_eq!(DiskIconCache::new(dir.clone()).read(key)?, Some(pixels));
     assert_eq!(fs::read_dir(dir)?.count(), 1);
     assert!(!root.path().join("never-a-file-name.png").exists());
+    Ok(())
+}
+
+#[test]
+fn cover_thumbnail_center_crops_and_handles_small_images() -> TestResult {
+    // 200x100 landscape: left/right 50px bands are red, center 100x100 square is green.
+    let mut landscape = Vec::with_capacity(200 * 100 * 4);
+    for _y in 0..100 {
+        for x in 0..200 {
+            if (50..150).contains(&x) {
+                landscape.extend_from_slice(&[0, 200, 0, 255]);
+            } else {
+                landscape.extend_from_slice(&[200, 0, 0, 255]);
+            }
+        }
+    }
+    let thumb = build_cover_thumbnail(&RgbaImage::new(200, 100, landscape)?, THUMB_SIDE)?;
+    assert_eq!((thumb.width(), thumb.height()), (THUMB_SIDE, THUMB_SIDE));
+    assert!(
+        thumb
+            .rgba()
+            .chunks_exact(4)
+            .all(|px| px == [0, 200, 0, 255])
+    );
+
+    // 1x1 and 4x4 small images upscale cleanly to 48x48.
+    let one_px = RgbaImage::new(1, 1, vec![10, 20, 30, 255])?;
+    let up_one = build_cover_thumbnail(&one_px, THUMB_SIDE)?;
+    assert_eq!((up_one.width(), up_one.height()), (THUMB_SIDE, THUMB_SIDE));
+    assert!(
+        up_one
+            .rgba()
+            .chunks_exact(4)
+            .all(|px| px == [10, 20, 30, 255])
+    );
+
+    let small = RgbaImage::new(4, 4, vec![42; 4 * 4 * 4])?;
+    let up_small = build_cover_thumbnail(&small, THUMB_SIDE)?;
+    assert_eq!(
+        (up_small.width(), up_small.height()),
+        (THUMB_SIDE, THUMB_SIDE)
+    );
+    assert!(
+        up_small
+            .rgba()
+            .chunks_exact(4)
+            .all(|px| px == [42, 42, 42, 42])
+    );
+
+    assert!(matches!(
+        build_cover_thumbnail(&one_px, 0),
+        Err(StorageError::InvalidImage)
+    ));
+    Ok(())
+}
+
+#[test]
+fn encrypted_thumbnails_support_fresh_write_legacy_fallback_delete_and_sweep() -> TestResult {
+    let root = TempDir::new()?;
+    let mut store = open(root.path())?;
+    let blobs_dir = root.path().join("blobs");
+
+    // 1. Fresh write creates encrypted .thumb.enc alongside .enc.
+    let pixels = RgbaImage::new(96, 96, vec![120; 96 * 96 * 4])?;
+    let first = write_blob(&mut store, &pixels, 2)?.id;
+    let first_thumb_path = blobs_dir.join(format!("{}.thumb.enc", first.as_str()));
+    assert!(first_thumb_path.is_file());
+    let thumb_bytes = fs::read(&first_thumb_path)?;
+    assert!(
+        !thumb_bytes
+            .windows(8)
+            .any(|window| window == b"\x89PNG\r\n\x1a\n")
+    );
+
+    let cached_thumb = store.blobs.decode_thumbnail_cached(&first)?;
+    assert_eq!(
+        (cached_thumb.width(), cached_thumb.height()),
+        (THUMB_SIDE, THUMB_SIDE)
+    );
+    // shrink_cache_on_hide must NOT evict thumb_cache.
+    store.blobs.shrink_cache_on_hide();
+    assert!(Arc::ptr_eq(
+        &cached_thumb,
+        &store.blobs.decode_thumbnail_cached(&first)?
+    ));
+
+    // 2. Legacy blob fallback (missing .thumb.enc) regenerates and persists .thumb.enc.
+    let second = write_blob(&mut store, &pixels, 2)?.id;
+    let second_thumb_path = blobs_dir.join(format!("{}.thumb.enc", second.as_str()));
+    fs::remove_file(&second_thumb_path)?;
+    assert!(!second_thumb_path.exists());
+    let regenerated = store.blobs.decode_thumbnail_cached(&second)?;
+    assert_eq!(
+        (regenerated.width(), regenerated.height()),
+        (THUMB_SIDE, THUMB_SIDE)
+    );
+    assert!(second_thumb_path.is_file());
+
+    // Swapping ciphertext between IDs fails AAD authentication on fresh store.
+    let reopened = open(root.path())?;
+    fs::write(&second_thumb_path, &thumb_bytes)?;
+    assert!(matches!(
+        reopened.blobs.decode_thumbnail_cached(&second),
+        Err(StorageError::CiphertextTampered)
+    ));
+    drop(reopened);
+
+    // 3. Delete removes both .enc and .thumb.enc.
+    store.blobs.delete(&second)?;
+    assert!(!blobs_dir.join(format!("{}.enc", second.as_str())).exists());
+    assert!(!second_thumb_path.exists());
+
+    // 4. Sweep removes orphaned .enc + .thumb.enc AND lone orphaned .thumb.enc.
+    let lone_thumb = blobs_dir.join("loneorphan.thumb.enc");
+    fs::write(&lone_thumb, b"orphan thumb")?;
+    let keep = write_blob(&mut store, &pixels, 2)?.id;
+    store.repo.insert(new_clip(1, image_payload(&keep))?)?;
+    // Unreferenced: `first` (has .enc + .thumb.enc) and `loneorphan` (lone .thumb.enc) = 2.
+    assert_eq!(
+        store
+            .blobs
+            .sweep_orphans(&store.repo.referenced_blob_ids()?)?,
+        2
+    );
+    assert!(!first_thumb_path.exists());
+    assert!(!blobs_dir.join(format!("{}.enc", first.as_str())).exists());
+    assert!(!lone_thumb.exists());
+    assert!(blobs_dir.join(format!("{}.enc", keep.as_str())).is_file());
+    assert!(
+        blobs_dir
+            .join(format!("{}.thumb.enc", keep.as_str()))
+            .is_file()
+    );
+    Ok(())
+}
+
+#[test]
+fn disk_link_preview_cache_roundtrips_favicons_pages_and_clear() -> TestResult {
+    let root = TempDir::new()?;
+    let cache_dir = root.path().join("link_previews");
+    let cache = DiskLinkPreviewCache::new(cache_dir.clone());
+
+    // Favicon roundtrip (memory + reload from disk + case-insensitive host).
+    let icon = RgbaImage::new(32, 32, vec![180; 32 * 32 * 4])?;
+    assert_eq!(cache.read_favicon("example.com")?, None);
+    cache.write_favicon("Example.COM", &icon)?;
+    assert_eq!(cache.read_favicon("example.com")?, Some(icon.clone()));
+    assert_eq!(
+        DiskLinkPreviewCache::new(cache_dir.clone()).read_favicon("example.com")?,
+        Some(icon)
+    );
+    let bad_icon = RgbaImage::new(16, 16, vec![1; 16 * 16 * 4])?;
+    assert!(matches!(
+        cache.write_favicon("example.com", &bad_icon),
+        Err(StorageError::InvalidImage)
+    ));
+
+    // Page + OG image roundtrip (memory + fresh reload from disk).
+    let url = "https://example.com/articles/rust";
+    let og_image = RgbaImage::new(320, 180, vec![90; 320 * 180 * 4])?;
+    let page = CachedLinkPage {
+        title: Some("Rust Article".to_owned()),
+        description: Some("Systems programming".to_owned()),
+        og_image: Some(og_image),
+    };
+    assert_eq!(cache.read_page(url)?, None);
+    cache.write_page(url, &page)?;
+    assert_eq!(cache.read_page(url)?, Some(page.clone()));
+    assert_eq!(
+        DiskLinkPreviewCache::new(cache_dir.clone()).read_page(url)?,
+        Some(page)
+    );
+
+    // Overwriting page without OG image clears stale .png on disk.
+    let no_img_page = CachedLinkPage {
+        title: Some("Updated Title".to_owned()),
+        description: None,
+        og_image: None,
+    };
+    cache.write_page(url, &no_img_page)?;
+    assert_eq!(
+        DiskLinkPreviewCache::new(cache_dir.clone()).read_page(url)?,
+        Some(no_img_page)
+    );
+
+    // Oversized OG image is rejected.
+    let oversized_og = RgbaImage::new(641, 360, vec![1; 641 * 360 * 4])?;
+    let oversized_page = CachedLinkPage {
+        title: Some("Big".to_owned()),
+        description: None,
+        og_image: Some(oversized_og),
+    };
+    assert!(matches!(
+        cache.write_page(url, &oversized_page),
+        Err(StorageError::ImageExceedsLimit)
+    ));
+
+    // Clear removes both in-memory entries and disk files.
+    cache.clear()?;
+    assert_eq!(cache.read_favicon("example.com")?, None);
+    assert_eq!(cache.read_page(url)?, None);
+    assert!(!cache_dir.join("favicons").exists());
+    assert!(!cache_dir.join("pages").exists());
     Ok(())
 }

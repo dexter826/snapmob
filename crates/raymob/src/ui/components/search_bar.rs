@@ -4,7 +4,7 @@ use gpui::{
 use gpui_component::input::{Input, InputState};
 use raymob_core::domain::TypeFilter;
 
-use crate::ui::theme::ThemePalette;
+use crate::ui::{components::footer_bar::keycap, theme::ThemePalette};
 
 #[must_use]
 pub const fn type_filter_label(filter: TypeFilter) -> &'static str {
@@ -87,15 +87,6 @@ pub fn render_search_bar(
                         .text_color(pill_text)
                         .child(format!("{} ▾", type_filter_label(filter))),
                 )
-                .child(
-                    div()
-                        .px(px(5.0))
-                        .py(px(1.0))
-                        .rounded(px(4.0))
-                        .bg(palette.keycap_bg)
-                        .text_color(palette.text_muted)
-                        .text_size(px(10.0))
-                        .child("^P"),
-                ),
+                .child(keycap("Ctrl+P", palette)),
         )
 }

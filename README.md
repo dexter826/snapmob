@@ -8,7 +8,7 @@ RayMOB is a local-first clipboard history application for Windows 11 built with 
 
 ## Features
 
-- **Six content types**: Classifies `Text`, `Link`, `Email`, `Color`, `Image`, and `File` entries. Keeps Excel and Office cell copies as `Text` instead of bitmap captures.
+- **Six content types with rich previews**: Classifies `Text`, `Link`, `Email`, `Color`, `Image`, and `File` entries. Shows offline image thumbnails in the list and optional public HTTPS favicons and Open Graph link cards. Keeps Excel and Office cell copies as `Text` instead of bitmap captures.
 - **Vietnamese-aware fuzzy search**: Matches clipboard text, URLs, emails, color hex codes, file paths, and source application names with `nucleo-matcher` and diacritic folding.
 - **Encrypted local storage**: Stores clipboard history in bundled SQLite (`WAL` mode) with per-field ChaCha20-Poly1305 encryption, encrypted image blobs, and a Windows DPAPI-sealed master key.
 - **Native Windows 11 desktop integration**: Renders a borderless floating popup with DWM rounded corners, `Mica` / `Acrylic` / `Solid` backdrop modes, `Dark` / `Light` / `System` themes, and a System Tray icon hidden from the Taskbar and `Alt+Tab`.
@@ -117,6 +117,7 @@ RayMOB stores user settings in `%APPDATA%\RayMOB\config.toml` (`schema_version =
 | `appearance.theme` | `string` | `"dark"` | Color theme: `"dark"`, `"light"`, or `"system"` |
 | `appearance.backdrop` | `string` | `"mica"` | Window surface: `"mica"`, `"acrylic"`, or `"solid"` |
 | `privacy.excluded_apps` | `string[]` | `["1Password.exe", "Bitwarden.exe", "KeePass.exe", "KeePassXC.exe"]` | Executable names ignored during clipboard capture |
+| `privacy.fetch_link_previews` | `bool` | `true` | Fetch website favicons and Open Graph previews for public HTTPS links (skips sensitive URLs and private IPs) |
 | `system.launch_at_startup` | `bool` | `false` | Registers `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\RayMOB` with `--minimized` |
 
 ### Local Data Paths
@@ -127,6 +128,7 @@ RayMOB stores user settings in `%APPDATA%\RayMOB\config.toml` (`schema_version =
 | `%LOCALAPPDATA%\RayMOB\history.db` | Encrypted SQLite clipboard database (`WAL` mode) |
 | `%LOCALAPPDATA%\RayMOB\blobs\` | Encrypted binary image payloads |
 | `%LOCALAPPDATA%\RayMOB\icons\` | Cached 32×32 source-application icons |
+| `%LOCALAPPDATA%\RayMOB\link_previews\` | Cached website favicons and Open Graph link previews |
 | `%LOCALAPPDATA%\RayMOB\master.key` | Windows DPAPI-sealed master encryption key |
 
 ## Keyboard Shortcuts
@@ -150,7 +152,7 @@ Standard Windows text-editing keys (`Ctrl+X`, `Ctrl+C`, `Ctrl+V`, `Ctrl+A`, `Hom
 
 ## Security and Offline Posture
 
-- **Zero network activity**: RayMOB makes no network requests, sends no telemetry, and keeps all data on the local Windows user profile.
+- **Local-first storage and optional Link Previews**: Clipboard history stays 100% local and encrypted on your Windows user profile, and RayMOB sends no telemetry. Optional Link Previews (`privacy.fetch_link_previews`, on by default) fetches public HTTPS favicons and Open Graph metadata with SSRF, private-IP, and sensitive-URL guards, and can be disabled in Settings for strict zero-network operation.
 - **At-rest encryption**: Encrypts clipboard payloads and image blobs with ChaCha20-Poly1305 using a per-user random key sealed by Windows DPAPI (`CRYPTPROTECT_UI_FORBIDDEN`).
 - **Isolated `unsafe` surface**: Limits Win32 FFI to `raymob-platform` behind RAII guards and panic-safe callbacks; all other workspace crates forbid `unsafe`.
 

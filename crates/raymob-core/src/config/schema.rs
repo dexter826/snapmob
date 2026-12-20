@@ -41,6 +41,7 @@ impl Default for Config {
                 .into_iter()
                 .map(|name| ExeName::parse(name).expect("valid built-in excluded executable"))
                 .collect(),
+                fetch_link_previews: true,
             },
             system: SystemConfig {
                 launch_at_startup: false,
@@ -117,6 +118,12 @@ pub struct PrivacyConfig {
         deserialize_with = "deserialize_apps"
     )]
     pub excluded_apps: Vec<ExeName>,
+    #[serde(default = "default_fetch_link_previews")]
+    pub fetch_link_previews: bool,
+}
+
+const fn default_fetch_link_previews() -> bool {
+    true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]

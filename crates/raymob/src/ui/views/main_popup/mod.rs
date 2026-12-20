@@ -1,12 +1,17 @@
 mod events;
 mod keymap;
+mod media;
 mod overlays;
 mod render;
 mod settings_actions;
 #[cfg(test)]
 mod tests;
 
-use std::{collections::HashMap, rc::Rc, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    sync::Arc,
+};
 
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, RenderImage, ScrollStrategy, Subscription,
@@ -15,7 +20,7 @@ use gpui::{
 use gpui_component::input::{InputEvent, InputState};
 use raymob_core::{
     config::{AppearanceConfig, Config},
-    domain::{ClipItem, TypeFilter},
+    domain::{BlobId, ClipItem, TypeFilter},
     ports::HotkeyBackendKind,
 };
 use raymob_platform::{WinWindowController, WindowTarget};
@@ -30,7 +35,7 @@ use overlays::{DeleteTriggerOutcome, resolve_delete_shortcut, resolve_overlay_di
 use settings_actions::NumericSettingField;
 
 use crate::{
-    coordinator::{UiCommand, UiNotification},
+    coordinator::{LinkPreviewRender, UiCommand, UiNotification},
     ui::{
         components::{
             action_panel::ActionPanelState, clip_list::ClipListState,
@@ -75,6 +80,11 @@ pub(super) struct NotificationState {
 pub(super) struct MediaCacheState {
     pub(super) image_preview: ImagePreviewState,
     pub(super) icon_cache: HashMap<String, Arc<RenderImage>>,
+    pub(super) image_thumbnails: HashMap<BlobId, Arc<RenderImage>>,
+    pub(super) requested_thumbnails: HashSet<BlobId>,
+    pub(super) favicons: HashMap<String, Arc<RenderImage>>,
+    pub(super) requested_favicon_hosts: HashSet<String>,
+    pub(super) link_previews: HashMap<String, LinkPreviewRender>,
 }
 
 #[derive(Clone, Copy)]
@@ -381,6 +391,8 @@ impl MainPopupView {
         for (_, old_icon) in self.media.icon_cache.drain() {
             cx.drop_image(old_icon, None);
         }
+        self.clear_image_thumbnails(None, cx);
+        self.clear_link_media(None, cx);
     }
 
     pub(super) fn hide_popup(

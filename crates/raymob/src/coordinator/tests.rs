@@ -629,6 +629,7 @@ fn build_temp_worker_state<'a>(
         startup_manager: None,
         hotkey: None,
         watcher: None,
+        link_worker: None,
         paused: Arc::new(AtomicBool::new(false)),
         query: String::new(),
         filter: raymob_core::domain::TypeFilter::All,
@@ -857,6 +858,102 @@ fn test_noop_update_config_emits_no_saved_notification_or_state_refresh() {
         saw_config_updated,
         "no-op UpdateConfig still emits ConfigUpdated to keep Settings inputs synced"
     );
+
+    drop(worker);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_catalog_populates_image_and_link_metadata_and_decodes_thumbnails() {
+    use raymob_core::{
+        config::Config,
+        domain::{ClipboardSnapshot, RgbaImage, SourceAppInfo, TypeFilter},
+        ports::ClipboardEvent,
+    };
+
+    let unique = format!("raymob-s3-media-{}-{}", std::process::id(), now_unix_ms());
+    let root = std::env::temp_dir().join(unique);
+    let data_dir = root.join("data");
+    let config_path = root.join("config.toml");
+    std::fs::create_dir_all(&data_dir).expect("create temp data dir");
+
+    let (events_tx, events_rx) = bounded(64);
+    let (_shutdown_tx, shutdown_rx) = bounded(1);
+    let shutdown_flag = AtomicBool::new(false);
+    let mut worker = build_temp_worker_state(
+        data_dir,
+        config_path,
+        Config::default(),
+        &events_tx,
+        &shutdown_rx,
+        &shutdown_flag,
+    );
+
+    let now = now_unix_ms();
+    worker.on_clipboard_event(make_text_event("https://example.com/article", now));
+    worker.on_clipboard_event(make_text_event(
+        "http://insecure.example.com/page",
+        now + 10,
+    ));
+    worker.on_clipboard_event(ClipboardEvent {
+        snapshot: ClipboardSnapshot {
+            has_png: true,
+            png: Some(RgbaImage::new(64, 64, vec![180; 64 * 64 * 4]).expect("64x64 rgba")),
+            ..ClipboardSnapshot::default()
+        },
+        source_app: SourceAppInfo {
+            exe_name: ExeName::parse("snippingtool.exe").expect("exe"),
+            display_name: "Snipping Tool".to_owned(),
+            exe_path: None,
+            icon_key: None,
+        },
+        copied_at_ms: now + 20,
+    });
+    while events_rx.try_recv().is_ok() {}
+
+    let rows = worker.catalog.query_rows("", TypeFilter::All);
+    let entries: Vec<_> = rows
+        .into_iter()
+        .filter_map(|row| match row {
+            crate::ui::components::clip_list::ListRow::Entry(entry) => Some(entry),
+            crate::ui::components::clip_list::ListRow::SectionHeader(_) => None,
+        })
+        .collect();
+    assert_eq!(entries.len(), 3);
+
+    let img_entry = entries
+        .iter()
+        .find(|e| e.image_blob_id.is_some())
+        .expect("image entry with blob_id");
+    let blob_id = img_entry.image_blob_id.clone().expect("blob id");
+
+    let public_link = entries
+        .iter()
+        .find(|e| e.link_host.as_deref() == Some("example.com"))
+        .expect("public link entry");
+    assert_eq!(
+        public_link
+            .link_url
+            .as_ref()
+            .map(raymob_core::domain::HttpUrl::as_str),
+        Some("https://example.com/article")
+    );
+
+    let blocked_link = entries
+        .iter()
+        .find(|e| e.link_host.as_deref() == Some("insecure.example.com"))
+        .expect("http link entry");
+    assert_eq!(
+        blocked_link.link_url, None,
+        "non-HTTPS link must have link_url = None"
+    );
+
+    worker.on_command(UiCommand::RequestImageThumbnails(vec![blob_id.clone()]));
+    let event = events_rx.try_recv().expect("thumbnail loaded event");
+    assert!(matches!(
+        event,
+        UiEvent::ImageThumbnailLoaded { blob_id: loaded_id, .. } if loaded_id == blob_id
+    ));
 
     drop(worker);
     let _ = std::fs::remove_dir_all(&root);

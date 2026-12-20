@@ -5,7 +5,10 @@ use std::{
 
 use chrono::{Local, NaiveDate};
 use raymob_core::{
-    domain::{BlobId, ClipId, ClipItem, ClipPayload, ContentType, TypeFilter},
+    domain::{
+        BlobId, ClipId, ClipItem, ClipPayload, ContentType, HttpUrl, LinkPreviewScope, TypeFilter,
+        classify_link_preview_scope, extract_host_lowercase,
+    },
     services::SearchIndex,
 };
 
@@ -64,22 +67,44 @@ impl RetentionScheduler {
     }
 }
 
-/// In-memory search index plus O(1) indexed-item count and cached color swatches.
+/// In-memory search index plus O(1) indexed-item count and cached row media metadata.
 #[derive(Default)]
 pub(super) struct IndexedCatalog {
     index: SearchIndex,
     indexed_ids: HashSet<ClipId>,
     color_swatches: HashMap<ClipId, [u8; 4]>,
+    image_blobs: HashMap<ClipId, BlobId>,
+    link_meta: HashMap<ClipId, (Option<String>, Option<HttpUrl>)>,
 }
 
 impl IndexedCatalog {
     pub(super) fn upsert(&mut self, item: &ClipItem) {
         self.index.upsert(item);
         self.indexed_ids.insert(item.id);
-        if let ClipPayload::Color { rgba, .. } = item.payload {
-            self.color_swatches.insert(item.id, rgba);
-        } else {
-            self.color_swatches.remove(&item.id);
+        match &item.payload {
+            ClipPayload::Color { rgba, .. } => {
+                self.color_swatches.insert(item.id, *rgba);
+                self.image_blobs.remove(&item.id);
+                self.link_meta.remove(&item.id);
+            }
+            ClipPayload::Image { blob_id, .. } => {
+                self.image_blobs.insert(item.id, blob_id.clone());
+                self.color_swatches.remove(&item.id);
+                self.link_meta.remove(&item.id);
+            }
+            ClipPayload::Link { url } => {
+                let host = extract_host_lowercase(url);
+                let preview_url = (classify_link_preview_scope(url) != LinkPreviewScope::Blocked)
+                    .then(|| url.clone());
+                self.link_meta.insert(item.id, (host, preview_url));
+                self.color_swatches.remove(&item.id);
+                self.image_blobs.remove(&item.id);
+            }
+            _ => {
+                self.color_swatches.remove(&item.id);
+                self.image_blobs.remove(&item.id);
+                self.link_meta.remove(&item.id);
+            }
         }
     }
 
@@ -87,13 +112,15 @@ impl IndexedCatalog {
         self.index.remove(id);
         self.indexed_ids.remove(&id);
         self.color_swatches.remove(&id);
+        self.image_blobs.remove(&id);
+        self.link_meta.remove(&id);
     }
 
     pub(super) fn total_items(&self) -> usize {
         self.indexed_ids.len()
     }
 
-    /// Runs ONE authenticated visit pass to rebuild the index, ID set, color swatches, and
+    /// Runs ONE authenticated visit pass to rebuild the index, ID set, row metadata, and
     /// collect all referenced `BlobId`s atomically.
     pub(super) fn rebuild_from_visit<E>(
         &mut self,
@@ -102,6 +129,8 @@ impl IndexedCatalog {
         let mut next_index = SearchIndex::default();
         let mut next_ids = HashSet::new();
         let mut next_colors = HashMap::new();
+        let mut next_image_blobs = HashMap::new();
+        let mut next_link_meta = HashMap::new();
         let mut referenced_blobs = HashSet::new();
 
         visit(&mut |item| {
@@ -112,7 +141,15 @@ impl IndexedCatalog {
                     next_colors.insert(item.id, *rgba);
                 }
                 ClipPayload::Image { blob_id, .. } => {
+                    next_image_blobs.insert(item.id, blob_id.clone());
                     referenced_blobs.insert(blob_id.clone());
+                }
+                ClipPayload::Link { url } => {
+                    let host = extract_host_lowercase(url);
+                    let preview_url = (classify_link_preview_scope(url)
+                        != LinkPreviewScope::Blocked)
+                        .then(|| url.clone());
+                    next_link_meta.insert(item.id, (host, preview_url));
                 }
                 _ => {}
             }
@@ -121,6 +158,8 @@ impl IndexedCatalog {
         self.index = next_index;
         self.indexed_ids = next_ids;
         self.color_swatches = next_colors;
+        self.image_blobs = next_image_blobs;
+        self.link_meta = next_link_meta;
         Ok(referenced_blobs)
     }
 
@@ -153,12 +192,19 @@ impl IndexedCatalog {
                     } else {
                         row.snippet.clone()
                     };
+                    let (link_host, link_url) = self
+                        .link_meta
+                        .get(&id)
+                        .map_or((None, None), |(host, url)| (host.clone(), url.clone()));
                     rows.push(ListRow::Entry(ClipListEntry {
                         id,
                         content_type: row.content_type,
                         snippet,
                         is_pinned: row.is_pinned,
                         color_rgba: self.color_swatches.get(&id).copied(),
+                        image_blob_id: self.image_blobs.get(&id).cloned(),
+                        link_host,
+                        link_url,
                     }));
                 }
             }

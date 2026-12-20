@@ -36,7 +36,7 @@ pub const MAX_IMAGE_MB_PRESETS: [(u32, &str); 5] = [
 
 pub type SettingsActionCallback = Rc<dyn Fn(SettingsAction, &mut Window, &mut App)>;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsAction {
     Back,
     SetRetentionDays(u32),
@@ -45,6 +45,7 @@ pub enum SettingsAction {
     SetThemeMode(ThemeMode),
     SetBackdropMode(BackdropMode),
     ToggleLaunchAtStartup,
+    ToggleFetchLinkPreviews,
     ToggleRecordHotkey,
     ResetHotkey,
     AddExcludedApp,

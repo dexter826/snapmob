@@ -50,6 +50,11 @@ impl MainPopupView {
                     cfg.system.launch_at_startup = !cfg.system.launch_at_startup;
                 });
             }
+            SettingsAction::ToggleFetchLinkPreviews => {
+                self.update_config(cx, |cfg| {
+                    cfg.privacy.fetch_link_previews = !cfg.privacy.fetch_link_previews;
+                });
+            }
             SettingsAction::ToggleRecordHotkey => {
                 self.settings_state.is_recording_hotkey = !self.settings_state.is_recording_hotkey;
                 self.settings_state.hotkey_error = None;

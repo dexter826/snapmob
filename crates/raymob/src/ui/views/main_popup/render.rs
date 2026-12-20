@@ -4,13 +4,16 @@ use gpui::{
     App, ClickEvent, Context, IntoElement, ParentElement, Render, Styled, Window, div, prelude::*,
     px, relative, uniform_list,
 };
-use raymob_core::{domain::TypeFilter, ports::PasteMode};
+use raymob_core::{
+    domain::{ClipPayload, TypeFilter},
+    ports::PasteMode,
+};
 
 use super::{ActiveOverlay, MainPopupView, footer_shows_actions, should_render_settings_body};
 use crate::ui::{
     components::{
         action_panel::{ActionExecuteCallback, ActionKind, render_action_panel},
-        clip_list::{ListRow, render_entry_row, render_section_header},
+        clip_list::{ListMediaMaps, ListRow, render_entry_row, render_section_header},
         confirm_dialog::{
             ConfirmAction, ConfirmActionCallback, ConfirmDialogKind, ConfirmDialogState,
             render_confirm_dialog,
@@ -58,6 +61,10 @@ impl MainPopupView {
                 let rows = this.list_state.rows();
                 let selected_row = this.list_state.selected_row_index();
                 let palette = this.appearance.palette;
+                let media = ListMediaMaps {
+                    image_thumbnails: &this.media.image_thumbnails,
+                    favicons: &this.media.favicons,
+                };
 
                 range
                     .filter_map(|row_index| {
@@ -69,8 +76,15 @@ impl MainPopupView {
                             ListRow::Entry(entry) => {
                                 let is_selected = selected_row == Some(row_index);
                                 let click_view = entity.downgrade();
-                                let el = render_entry_row(row_index, entry, is_selected, &palette)
-                                    .on_click(move |event: &ClickEvent, window, cx| {
+                                let el = render_entry_row(
+                                    row_index,
+                                    entry,
+                                    is_selected,
+                                    &media,
+                                    &palette,
+                                )
+                                .on_click(
+                                    move |event: &ClickEvent, window, cx| {
                                         let Some(entity) = click_view.upgrade() else {
                                             return;
                                         };
@@ -80,7 +94,8 @@ impl MainPopupView {
                                                 this.paste_selected(PasteMode::Default, window, cx);
                                             }
                                         });
-                                    });
+                                    },
+                                );
                                 Some(el.into_any_element())
                             }
                         }
@@ -108,6 +123,13 @@ impl MainPopupView {
             .as_ref()
             .and_then(|item| item.source_app.icon_key.as_deref())
             .and_then(|key| self.media.icon_cache.get(key));
+        let link_preview = self
+            .selected_item
+            .as_ref()
+            .and_then(|item| match &item.payload {
+                ClipPayload::Link { url } => self.media.link_previews.get(url.as_str()),
+                _ => None,
+            });
 
         div()
             .flex_1()
@@ -119,6 +141,7 @@ impl MainPopupView {
             .child(render_preview_pane(
                 self.selected_item.as_ref(),
                 &self.media.image_preview,
+                link_preview,
                 &palette,
             ))
             .child(div().h(px(1.0)).w_full().bg(palette.border))

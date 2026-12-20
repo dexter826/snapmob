@@ -93,6 +93,13 @@ pub fn notification_for_paste_outcome(outcome: PasteOutcome) -> Option<UiNotific
 }
 
 #[derive(Clone, Debug)]
+pub struct LinkPreviewRender {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub og_image: Option<Arc<RenderImage>>,
+}
+
+#[derive(Clone, Debug)]
 pub struct AppStateSnapshot {
     pub rows: Vec<ListRow>,
     pub total_items: usize,
@@ -139,6 +146,8 @@ pub enum UiCommand {
     RevealInExplorer {
         path: PathBuf,
     },
+    RequestImageThumbnails(Vec<BlobId>),
+    RequestLinkFavicons(Vec<(String, HttpUrl)>),
     UpdateConfig(Config),
     #[cfg(test)]
     Shutdown,
@@ -164,6 +173,21 @@ pub enum UiEvent {
     PreviewFailed {
         request_id: u64,
         blob_id: BlobId,
+    },
+    ImageThumbnailLoaded {
+        blob_id: BlobId,
+        image: Arc<RenderImage>,
+    },
+    ImageThumbnailFailed {
+        blob_id: BlobId,
+    },
+    FaviconLoaded {
+        host: String,
+        image: Arc<RenderImage>,
+    },
+    LinkPreviewLoaded {
+        url: String,
+        preview: LinkPreviewRender,
     },
     IconResolved {
         icon_key: String,

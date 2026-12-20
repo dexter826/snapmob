@@ -18,8 +18,8 @@ use raymob_core::{
     services::{ClipboardService, RetentionPolicy},
 };
 use raymob_platform::{
-    WinAppInfoProvider, WinClipboardWatcher, WinDpapiSecretStore, WinHotkeyManager, WinPasteEngine,
-    WinShellLauncher, WinStartupManager,
+    WinAppInfoProvider, WinClipboardWatcher, WinDpapiSecretStore, WinHotkeyManager,
+    WinLinkPreviewFetcher, WinPasteEngine, WinShellLauncher, WinStartupManager,
 };
 use raymob_storage::{
     CryptoBox, DiskIconCache, EncryptedBlobStore, SqliteHistoryRepository, StorageError,
@@ -30,6 +30,7 @@ use super::{
     catalog::{
         DEFAULT_RETENTION_BURST_CAP, DEFAULT_RETENTION_DELAY, IndexedCatalog, RetentionScheduler,
     },
+    link_worker::LinkPreviewWorker,
     now_unix_ms,
     protocol::{AppStateSnapshot, CoordinatorInit, UiCommand, UiEvent, UiNotification, emit_event},
 };
@@ -57,6 +58,7 @@ pub(super) struct WorkerState<'a> {
     pub(super) startup_manager: Option<WinStartupManager>,
     pub(super) hotkey: Option<WinHotkeyManager>,
     pub(super) watcher: Option<WinClipboardWatcher>,
+    pub(super) link_worker: Option<LinkPreviewWorker>,
     pub(super) paused: Arc<AtomicBool>,
     pub(super) query: String,
     pub(super) filter: TypeFilter,
@@ -197,7 +199,7 @@ pub(super) fn run_worker_thread(
     cmd_rx: &Receiver<UiCommand>,
     events_tx: &Sender<UiEvent>,
     shutdown_rx: &Receiver<()>,
-    shutdown_flag: &AtomicBool,
+    shutdown_flag: &Arc<AtomicBool>,
 ) {
     let app_info = Arc::new(WinAppInfoProvider::new());
     let startup_manager = std::env::current_exe().ok().map(WinStartupManager::new);
@@ -207,6 +209,21 @@ pub(super) fn run_worker_thread(
     {
         initial_config.system.launch_at_startup = actual_enabled;
     }
+
+    let link_worker = match LinkPreviewWorker::start(
+        init.data_dir.join("link_previews"),
+        Arc::new(WinLinkPreviewFetcher::new()),
+        initial_config.privacy.fetch_link_previews,
+        events_tx.clone(),
+        shutdown_rx.clone(),
+        Arc::clone(shutdown_flag),
+    ) {
+        Ok(worker) => Some(worker),
+        Err(err) => {
+            tracing::error!("could not start LinkPreviewWorker: {err}");
+            None
+        }
+    };
 
     let mut state = WorkerState {
         data_dir: init.data_dir,
@@ -222,13 +239,14 @@ pub(super) fn run_worker_thread(
         startup_manager,
         hotkey: init.hotkey,
         watcher: None,
+        link_worker,
         paused: Arc::clone(&init.paused),
         query: String::new(),
         filter: TypeFilter::All,
         retention: RetentionScheduler::new(DEFAULT_RETENTION_DELAY, DEFAULT_RETENTION_BURST_CAP),
         events_tx,
         shutdown_rx,
-        shutdown_flag,
+        shutdown_flag: shutdown_flag.as_ref(),
     };
 
     for notification in init.initial_notifications {
@@ -279,6 +297,9 @@ pub(super) fn run_worker_thread(
 
     run_worker_loop(&mut state, cmd_rx, &clip_rx, shutdown_rx);
 
+    if let Some(mut link_worker) = state.link_worker.take() {
+        link_worker.shutdown();
+    }
     drop(state.watcher.take());
     drop(state.hotkey.take());
 }

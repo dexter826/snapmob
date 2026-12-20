@@ -1,6 +1,11 @@
-use gpui::{FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px, rgba};
+use std::{collections::HashMap, sync::Arc};
+
+use gpui::{
+    FontWeight, IntoElement, ObjectFit, ParentElement, RenderImage, Styled, StyledImage, div, img,
+    prelude::*, px, rgba,
+};
 use raymob_core::{
-    domain::{ClipId, ContentType},
+    domain::{BlobId, ClipId, ContentType, HttpUrl},
     services::SearchSectionKind,
 };
 
@@ -9,6 +14,11 @@ use crate::ui::theme::ThemePalette;
 /// Uniform height shared by both section headers and clip rows (required by GPUI `uniform_list`).
 pub const LIST_ROW_HEIGHT_PX: f32 = 34.0;
 
+pub struct ListMediaMaps<'a> {
+    pub image_thumbnails: &'a HashMap<BlobId, Arc<RenderImage>>,
+    pub favicons: &'a HashMap<String, Arc<RenderImage>>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClipListEntry {
     pub id: ClipId,
@@ -16,6 +26,9 @@ pub struct ClipListEntry {
     pub snippet: String,
     pub is_pinned: bool,
     pub color_rgba: Option<[u8; 4]>,
+    pub image_blob_id: Option<BlobId>,
+    pub link_host: Option<String>,
+    pub link_url: Option<HttpUrl>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -259,17 +272,57 @@ pub fn render_section_header(kind: SearchSectionKind, palette: &ThemePalette) ->
         )
 }
 
-pub fn render_entry_row(
-    row_index: usize,
+fn render_entry_icon(
     entry: &ClipListEntry,
-    is_selected: bool,
+    media: &ListMediaMaps<'_>,
     palette: &ThemePalette,
-) -> gpui::Stateful<gpui::Div> {
+) -> gpui::Div {
     let badge_color = palette.badge_color(entry.content_type);
-    let badge = if let Some([r, g, b, a]) = entry.color_rgba {
+    if entry.content_type == ContentType::Image
+        && let Some(thumb) = entry
+            .image_blob_id
+            .as_ref()
+            .and_then(|id| media.image_thumbnails.get(id))
+    {
         div()
-            .w(px(18.0))
-            .h(px(18.0))
+            .w(px(20.0))
+            .h(px(20.0))
+            .rounded(px(4.0))
+            .overflow_hidden()
+            .border_1()
+            .border_color(palette.border)
+            .flex_shrink_0()
+            .child(
+                img(Arc::clone(thumb))
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .object_fit(ObjectFit::Cover),
+            )
+    } else if entry.content_type == ContentType::Link
+        && let Some(fav) = entry
+            .link_host
+            .as_ref()
+            .and_then(|host| media.favicons.get(host))
+    {
+        div()
+            .w(px(20.0))
+            .h(px(20.0))
+            .rounded(px(4.0))
+            .overflow_hidden()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                img(Arc::clone(fav))
+                    .w(px(18.0))
+                    .h(px(18.0))
+                    .object_fit(ObjectFit::Contain),
+            )
+    } else if let Some([r, g, b, a]) = entry.color_rgba {
+        div()
+            .w(px(20.0))
+            .h(px(20.0))
             .flex_shrink_0()
             .rounded(px(4.0))
             .bg(rgba(u32::from_be_bytes([r, g, b, a])))
@@ -277,8 +330,8 @@ pub fn render_entry_row(
             .border_color(palette.border)
     } else {
         div()
-            .w(px(18.0))
-            .h(px(18.0))
+            .w(px(20.0))
+            .h(px(20.0))
             .flex_shrink_0()
             .rounded(px(4.0))
             .bg(badge_color.opacity(0.18))
@@ -291,7 +344,17 @@ pub fn render_entry_row(
             .font_weight(FontWeight::BOLD)
             .text_color(badge_color)
             .child(type_glyph(entry.content_type))
-    };
+    }
+}
+
+pub fn render_entry_row(
+    row_index: usize,
+    entry: &ClipListEntry,
+    is_selected: bool,
+    media: &ListMediaMaps<'_>,
+    palette: &ThemePalette,
+) -> gpui::Stateful<gpui::Div> {
+    let badge = render_entry_icon(entry, media, palette);
 
     let row_bg = if is_selected {
         palette.selection_bg
@@ -382,6 +445,9 @@ mod tests {
             snippet: format!("clip-{id}"),
             is_pinned: pinned,
             color_rgba: None,
+            image_blob_id: None,
+            link_host: None,
+            link_url: None,
         })
     }
 

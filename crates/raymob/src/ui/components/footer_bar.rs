@@ -215,7 +215,7 @@ fn render_action_hints(
                         })
                         .child("Actions"),
                 )
-                .child(keycap("^K", palette)),
+                .child(keycap("Ctrl+K", palette)),
         )
 }
 

@@ -278,3 +278,77 @@ pub(super) fn option_chip(
         })
         .child(label)
 }
+
+pub(super) fn toggle_row(
+    id: &'static str,
+    title: &'static str,
+    subtitle: Option<&'static str>,
+    enabled: bool,
+    palette: &ThemePalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .min_h(px(34.0))
+        .px(px(10.0))
+        .py(px(8.0))
+        .rounded(px(6.0))
+        .bg(palette.surface)
+        .border_1()
+        .border_color(palette.border)
+        .cursor_pointer()
+        .on_click(on_click)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_primary)
+                        .child(title),
+                )
+                .when_some(subtitle, |el, text| {
+                    el.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(palette.text_muted)
+                            .child(text),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .px(px(10.0))
+                .py(px(3.0))
+                .rounded(px(999.0))
+                .bg(if enabled {
+                    palette.accent.opacity(0.24)
+                } else {
+                    palette.surface_subtle
+                })
+                .border_1()
+                .border_color(if enabled {
+                    palette.accent
+                } else {
+                    palette.border
+                })
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if enabled {
+                    palette.accent
+                } else {
+                    palette.text_muted
+                })
+                .child(if enabled { "On" } else { "Off" }),
+        )
+}

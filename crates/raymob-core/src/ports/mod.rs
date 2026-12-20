@@ -7,7 +7,7 @@ use thiserror::Error;
 use crate::config::AppearanceConfig;
 use crate::domain::{
     BlobId, ClipId, ClipItem, ClipPayload, ClipboardSnapshot, ContentHash, HotkeyChord, HttpUrl,
-    RgbaImage, SourceAppInfo,
+    LinkPreviewData, LinkPreviewScope, RgbaImage, SourceAppInfo,
 };
 
 pub trait HistoryRepository {
@@ -309,4 +309,8 @@ pub trait ShellLauncher {
     /// # Errors
     /// Returns a platform error if the path cannot be revealed.
     fn reveal_in_explorer(&self, path: &Path) -> Result<(), Self::Error>;
+}
+
+pub trait LinkPreviewFetcher: Send + Sync {
+    fn fetch(&self, url: &HttpUrl, scope: LinkPreviewScope) -> Option<LinkPreviewData>;
 }

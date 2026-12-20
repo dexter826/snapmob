@@ -61,6 +61,12 @@ impl WorkerState<'_> {
             watcher.set_excluded_apps(candidate.privacy.excluded_apps.clone());
         }
 
+        if candidate.privacy.fetch_link_previews != prev.privacy.fetch_link_previews
+            && let Some(link_worker) = &self.link_worker
+        {
+            link_worker.set_enabled(candidate.privacy.fetch_link_previews);
+        }
+
         let config_changed = candidate != prev;
         let retention_changed = candidate.history.retention_days != prev.history.retention_days
             || candidate.history.max_items != prev.history.max_items;

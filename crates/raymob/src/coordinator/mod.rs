@@ -1,6 +1,8 @@
 mod catalog;
 mod config_sync;
 mod handlers;
+mod link_worker;
+mod media;
 mod protocol;
 #[cfg(test)]
 mod tests;
@@ -20,8 +22,8 @@ use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 #[cfg(test)]
 pub use protocol::ADMIN_PASTE_NOTICE;
 pub use protocol::{
-    AppStateSnapshot, CoordinatorInit, NotificationKind, UiCommand, UiEvent, UiNotification,
-    notification_for_paste_outcome, now_unix_ms, should_surface_paste_notice,
+    AppStateSnapshot, CoordinatorInit, LinkPreviewRender, NotificationKind, UiCommand, UiEvent,
+    UiNotification, notification_for_paste_outcome, now_unix_ms, should_surface_paste_notice,
 };
 
 const EVENT_CHANNEL_CAPACITY: usize = 128;

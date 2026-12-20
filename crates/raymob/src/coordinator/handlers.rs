@@ -1,14 +1,13 @@
-use std::{
-    path::Path,
-    sync::{Arc, atomic::Ordering},
-    time::Instant,
-};
+use std::{sync::atomic::Ordering, time::Instant};
 
 use raymob_core::{
-    domain::{ClipId, ClipPayload, TypeFilter},
+    domain::{
+        ClipId, ClipPayload, LinkPreviewScope, TypeFilter, classify_link_preview_scope,
+        extract_host_lowercase,
+    },
     ports::{
-        AppInfoProvider, BlobStore, ClipboardEvent, DeleteAllScope, HistoryRepository, IconCache,
-        InsertError, PasteContent, PasteEngine, PasteMode, PasteOutcome, ShellLauncher,
+        AppInfoProvider, BlobStore, ClipboardEvent, DeleteAllScope, HistoryRepository, InsertError,
+        PasteContent, PasteEngine, PasteMode, PasteOutcome, ShellLauncher,
     },
     services::{IngestError, IngestOutcome},
 };
@@ -21,7 +20,6 @@ use super::{
     should_surface_paste_notice,
     worker::{WorkerBackend, WorkerState},
 };
-use crate::ui::rgba_to_render_image;
 
 impl WorkerState<'_> {
     fn handle_select_item(&mut self, id: ClipId, request_id: u64, refresh_metadata_only: bool) {
@@ -56,6 +54,21 @@ impl WorkerState<'_> {
                 })
             })
             .flatten();
+        let link_lookup = self
+            .config
+            .privacy
+            .fetch_link_previews
+            .then(|| {
+                item.as_ref().and_then(|loaded| match &loaded.payload {
+                    ClipPayload::Link { url } => {
+                        let host = extract_host_lowercase(url)?;
+                        (classify_link_preview_scope(url) != LinkPreviewScope::Blocked)
+                            .then(|| (host, url.clone()))
+                    }
+                    _ => None,
+                })
+            })
+            .flatten();
 
         self.emit(UiEvent::SelectedItemLoaded {
             request_id,
@@ -63,75 +76,16 @@ impl WorkerState<'_> {
             preserve_preview: refresh_metadata_only,
         });
 
-        if let Some(blob_id) = preview_blob_id
-            && let Some(service) = self.service.as_ref()
-        {
-            match service.blobs().decode_preview_cached(&blob_id) {
-                Ok(image) => {
-                    if let Some(render_image) = rgba_to_render_image(&image) {
-                        self.emit(UiEvent::PreviewDecoded {
-                            request_id,
-                            blob_id,
-                            image: render_image,
-                        });
-                    } else {
-                        tracing::warn!(
-                            "failed to convert decoded preview {} to RenderImage",
-                            blob_id.as_str()
-                        );
-                        self.emit(UiEvent::PreviewFailed {
-                            request_id,
-                            blob_id,
-                        });
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!("failed to decode preview {}: {err}", blob_id.as_str());
-                    self.emit(UiEvent::PreviewFailed {
-                        request_id,
-                        blob_id,
-                    });
-                }
-            }
+        if let Some(blob_id) = preview_blob_id {
+            self.decode_selected_preview(request_id, blob_id);
+        }
+
+        if let Some((host, url)) = link_lookup {
+            self.request_selected_link_preview(host, url);
         }
 
         if let Some((icon_key, exe_path)) = icon_lookup {
             self.resolve_source_icon(icon_key, exe_path.as_deref());
-        }
-    }
-
-    fn resolve_source_icon(&mut self, icon_key: String, exe_path: Option<&Path>) {
-        match self.icons.read(&icon_key) {
-            Ok(Some(icon)) => {
-                self.emit(UiEvent::IconResolved {
-                    icon_key,
-                    icon: Arc::new(icon),
-                });
-                return;
-            }
-            Ok(None) => {}
-            Err(err) => {
-                tracing::debug!("icon cache read failed for {icon_key}: {err}");
-            }
-        }
-
-        let Some(exe_path) = exe_path else {
-            return;
-        };
-        match self.app_info.extract_icon_rgba_32(exe_path) {
-            Ok(Some(icon)) => {
-                if let Err(err) = self.icons.write(&icon_key, &icon) {
-                    tracing::debug!("icon cache write failed for {icon_key}: {err}");
-                }
-                self.emit(UiEvent::IconResolved {
-                    icon_key,
-                    icon: Arc::new(icon),
-                });
-            }
-            Ok(None) => {}
-            Err(err) => {
-                tracing::debug!("icon extraction failed for {}: {err}", exe_path.display());
-            }
         }
     }
 
@@ -301,6 +255,9 @@ impl WorkerState<'_> {
                 for deleted_id in outcome.deleted {
                     self.catalog.remove(deleted_id);
                 }
+                if let Some(link_worker) = self.link_worker.as_ref() {
+                    link_worker.clear_cache();
+                }
                 self.publish_state();
             }
             Err(err) => {
@@ -410,6 +367,12 @@ impl WorkerBackend for WorkerState<'_> {
                         "Could not reveal file in Explorer: {err}"
                     ))));
                 }
+            }
+            UiCommand::RequestImageThumbnails(blob_ids) => {
+                self.handle_request_image_thumbnails(blob_ids);
+            }
+            UiCommand::RequestLinkFavicons(pairs) => {
+                self.handle_request_link_favicons(pairs);
             }
             UiCommand::UpdateConfig(next_config) => {
                 self.handle_update_config(next_config);

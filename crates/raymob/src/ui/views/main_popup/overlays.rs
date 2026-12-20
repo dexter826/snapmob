@@ -84,7 +84,7 @@ pub const fn should_render_settings_body(
         || (matches!(active_overlay, ActiveOverlay::ConfirmDeleteAll) && confirm_return_to_settings)
 }
 
-/// Returns whether the footer should show the paste hint and clickable `Actions [^K]` button.
+/// Returns whether the footer should show the paste hint and clickable `Actions [Ctrl+K]` button.
 #[must_use]
 pub const fn footer_shows_actions(
     active_overlay: ActiveOverlay,

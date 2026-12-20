@@ -20,7 +20,7 @@ crossbeam-channel = "0.5"
 gpui = "=0.2.2"
 gpui-component = "=0.5.1"
 gpui-tray = "=0.3.0"
-image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+image = { version = "0.25", default-features = false, features = ["ico", "png", "jpeg", "webp"] }
 parking_lot = "0.12"
 raw-window-handle = "0.6"
 serde = "1"

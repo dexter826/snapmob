@@ -4,8 +4,10 @@ mod blobs;
 mod crypto;
 mod error;
 mod icons;
+mod link_cache;
 mod recovery;
 mod sqlite;
+mod thumbnail;
 
 use std::{
     io::{self, Write},
@@ -16,12 +18,14 @@ use std::{
 use atomicwrites::{OverwriteBehavior, move_atomic, replace_atomic};
 use tempfile::NamedTempFile;
 
-pub use blobs::{DecodedImage, EncryptedBlobStore};
+pub use blobs::{DecodedImage, EncryptedBlobStore, THUMB_SIDE};
 pub use crypto::CryptoBox;
 pub use error::StorageError;
 pub use icons::DiskIconCache;
+pub use link_cache::{CachedLinkPage, DiskLinkPreviewCache};
 pub use recovery::open_or_recover_storage;
 pub use sqlite::SqliteHistoryRepository;
+pub use thumbnail::build_cover_thumbnail;
 
 pub struct OpenedStorage {
     pub repo: SqliteHistoryRepository,
