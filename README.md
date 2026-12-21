@@ -16,6 +16,8 @@
 
 SnapMOB là ứng dụng quản lý lịch sử clipboard viết bằng Rust và GPUI. Toàn bộ dữ liệu được lưu và mã hóa cục bộ trên máy, tra cứu và dán lại qua cửa sổ hai khung điều khiển bằng bàn phím.
 
+<img width="1008" height="667" alt="Screenshot 2026-12-21 222056" src="https://github.com/user-attachments/assets/52ab8a5f-fee1-4f87-900a-82057120b9bd" />
+
 ## Tính năng
 
 - **Phân loại tự động 6 định dạng**: Văn bản, hình ảnh, tệp tin, đường dẫn, email và mã màu.
