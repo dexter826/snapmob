@@ -51,6 +51,8 @@ Tải bộ cài **`SnapMOB-<version>-x64.msi`** tại [GitHub Releases](https://
 
 Mọi tùy chọn (phím tắt, giao diện, lưu trữ, ứng dụng loại trừ, xem trước liên kết, khởi động cùng Windows) đều chỉnh trực tiếp trong **Cài đặt (`Ctrl+,`)** hoặc tệp cấu hình TOML:
 
+SnapMOB kiểm tra bản phát hành mới trên GitHub tối đa một lần mỗi ngày và có thể tắt trong **Cài đặt → System**.
+
 | Đường dẫn | Nội dung |
 | :--- | :--- |
 | `%APPDATA%\SnapMOB\config.toml` | Tệp cấu hình ứng dụng |
