@@ -1,0 +1,112 @@
+use snapmob_core::services::{
+    LatestRelease, UpdateCheckOutcome, parse_latest_release_json, parse_version_tag,
+};
+
+fn release_json(tag: &str, html_url: &str) -> String {
+    format!(r#"{{"tag_name":"{tag}","html_url":"{html_url}"}}"#)
+}
+
+const RELEASE_URL: &str = "https://github.com/dexter826/snapmob/releases/tag/v0.2.0";
+
+#[test]
+fn parse_version_tag_accepts_valid_tags() {
+    assert_eq!(parse_version_tag("v1.2.3"), Some((1, 2, 3)));
+    assert_eq!(parse_version_tag("1.2.3"), Some((1, 2, 3)));
+    assert_eq!(parse_version_tag("  v0.10.0 "), Some((0, 10, 0)));
+    assert_eq!(parse_version_tag("V2.0.0"), Some((2, 0, 0)));
+}
+
+#[test]
+fn parse_version_tag_rejects_malformed_tags() {
+    assert_eq!(parse_version_tag("v1.2"), None);
+    assert_eq!(parse_version_tag("v1.2.3.4"), None);
+    assert_eq!(parse_version_tag("v1.2.x"), None);
+    assert_eq!(parse_version_tag("v1.2.3-alpha"), None);
+    assert_eq!(parse_version_tag(""), None);
+    assert_eq!(parse_version_tag("v"), None);
+    assert_eq!(parse_version_tag("v1..3"), None);
+    assert_eq!(parse_version_tag("v99999999999999999999.0.0"), None);
+}
+
+#[test]
+fn newer_tag_reports_available() {
+    let body = release_json("v0.2.0", RELEASE_URL);
+    match parse_latest_release_json(&body, "0.1.0") {
+        UpdateCheckOutcome::Available(LatestRelease {
+            version_text,
+            html_url,
+        }) => {
+            assert_eq!(version_text, "0.2.0");
+            assert_eq!(html_url.as_str(), RELEASE_URL);
+        }
+        other => panic!("expected Available, got {other:?}"),
+    }
+}
+
+#[test]
+fn equal_or_older_tag_reports_up_to_date() {
+    let body = release_json("v0.2.0", RELEASE_URL);
+    assert_eq!(
+        parse_latest_release_json(&body, "0.2.0"),
+        UpdateCheckOutcome::UpToDate
+    );
+    assert_eq!(
+        parse_latest_release_json(&body, "0.3.0"),
+        UpdateCheckOutcome::UpToDate
+    );
+}
+
+#[test]
+fn rate_limit_body_reports_failed() {
+    assert_eq!(
+        parse_latest_release_json(r#"{"message":"API rate limit exceeded"}"#, "0.1.0"),
+        UpdateCheckOutcome::Failed
+    );
+}
+
+#[test]
+fn malformed_bodies_report_failed() {
+    assert_eq!(parse_latest_release_json("", "0.1.0"), UpdateCheckOutcome::Failed);
+    assert_eq!(
+        parse_latest_release_json("[]", "0.1.0"),
+        UpdateCheckOutcome::Failed
+    );
+    assert_eq!(
+        parse_latest_release_json(
+            &release_json("", RELEASE_URL),
+            "0.1.0"
+        ),
+        UpdateCheckOutcome::Failed
+    );
+    assert_eq!(
+        parse_latest_release_json(r#"{"tag_name":"v0.2.0"}"#, "0.1.0"),
+        UpdateCheckOutcome::Failed
+    );
+    assert_eq!(
+        parse_latest_release_json(
+            &release_json("v0.2.x", RELEASE_URL),
+            "0.1.0"
+        ),
+        UpdateCheckOutcome::Failed
+    );
+    assert_eq!(
+        parse_latest_release_json(&release_json("v9.9.9", RELEASE_URL), "not-a-version"),
+        UpdateCheckOutcome::Failed
+    );
+}
+
+#[test]
+fn non_github_html_url_reports_failed() {
+    for url in [
+        "https://evil.example.com/x",
+        "https://github.com.evil.example.com/x",
+        "https://www.github.com/x",
+        "not a url",
+    ] {
+        assert_eq!(
+            parse_latest_release_json(&release_json("v0.2.0", url), "0.1.0"),
+            UpdateCheckOutcome::Failed,
+            "url: {url}"
+        );
+    }
+}
