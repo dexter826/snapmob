@@ -322,3 +322,9 @@ pub trait LinkPreviewFetcher: Send + Sync {
 
     fn cancel_inflight(&self) {}
 }
+
+pub trait UpdateReleaseFetcher: Send + Sync {
+    fn fetch_latest_release_json(&self, cancel: &AtomicBool) -> Option<String>;
+
+    fn cancel_inflight(&self) {}
+}

@@ -16,6 +16,7 @@ pub enum UpdateCheckOutcome {
 /// Parses a `v<x>.<y>.<z>` release tag (leading `v` optional) into numeric
 /// segments. Returns `None` for any other shape, including prerelease
 /// suffixes and non-numeric segments.
+#[must_use]
 pub fn parse_version_tag(tag: &str) -> Option<(u32, u32, u32)> {
     let text = tag.trim();
     let text = text
@@ -42,6 +43,7 @@ fn parse_segment(segment: &str) -> Option<u32> {
 /// Parses a GitHub latest-release JSON body and compares its `tag_name`
 /// against `current_version`. Any malformed input, missing field, or
 /// non-GitHub `html_url` host yields [`UpdateCheckOutcome::Failed`].
+#[must_use]
 pub fn parse_latest_release_json(body: &str, current_version: &str) -> UpdateCheckOutcome {
     parse_latest_release_json_inner(body, current_version).unwrap_or(UpdateCheckOutcome::Failed)
 }
