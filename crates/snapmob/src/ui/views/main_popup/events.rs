@@ -5,6 +5,7 @@ use snapmob_core::{
     config::Config,
     domain::{BlobId, ClipId, ClipItem, ClipPayload},
     ports::HotkeyBackendKind,
+    services::UpdateCheckOutcome,
 };
 
 use super::MainPopupView;
@@ -12,6 +13,7 @@ use crate::{
     coordinator::{
         AppStateSnapshot, LinkPreviewRender, NotificationKind, UiCommand, UiEvent, UiNotification,
     },
+    ui::views::settings::UpdateCheckUiState,
     ui::components::{
         clip_list::scroll_target_for_row,
         preview_pane::{ImagePreviewState, MAX_TEXT_PREVIEW_BYTES},
@@ -48,6 +50,38 @@ pub(super) fn preview_text_for_item(
         }
         ClipPayload::Email { address } => Some((address.as_str().to_owned(), false)),
         ClipPayload::Color { .. } | ClipPayload::Image { .. } | ClipPayload::File { .. } => None,
+    }
+}
+
+/// Maps a coordinator update-check outcome to the Settings status to store
+/// plus the notification to show, if any. Automatic failures and automatic
+/// up-to-date results stay silent; an available update always notifies.
+#[must_use]
+pub(super) fn update_ui_for_check_outcome(
+    manual: bool,
+    outcome: &UpdateCheckOutcome,
+) -> (UpdateCheckUiState, Option<UiNotification>) {
+    match outcome {
+        UpdateCheckOutcome::UpToDate => (
+            UpdateCheckUiState::UpToDate,
+            manual.then(|| UiNotification::info("You're on the latest version.")),
+        ),
+        UpdateCheckOutcome::Available(release) => (
+            UpdateCheckUiState::Available {
+                version: release.version_text.clone(),
+                url: release.html_url.clone(),
+            },
+            Some(UiNotification::info(format!(
+                "SnapMOB {} is available — open Settings to download",
+                release.version_text
+            ))),
+        ),
+        UpdateCheckOutcome::Failed => (
+            UpdateCheckUiState::Failed,
+            manual.then(|| {
+                UiNotification::error("Could not check for updates. Check your connection.")
+            }),
+        ),
     }
 }
 
@@ -190,13 +224,25 @@ impl MainPopupView {
                 self.is_paused = is_paused;
                 cx.notify();
             }
-            UiEvent::UpdateCheckCompleted { .. } => {
-                // Wired to Settings state in the UI task.
-            }
+            UiEvent::UpdateCheckCompleted { manual, outcome } => self.handle_update_check_completed(manual, &outcome, cx),
             UiEvent::Notification(notice) => {
                 self.set_notification(notice, cx);
             }
         }
+    }
+
+    fn handle_update_check_completed(
+        &mut self,
+        manual: bool,
+        outcome: &UpdateCheckOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        let (status, notice) = update_ui_for_check_outcome(manual, outcome);
+        self.settings_state.update_status = status;
+        if let Some(notice) = notice {
+            self.set_notification(notice, cx);
+        }
+        cx.notify();
     }
 
     fn handle_config_updated(

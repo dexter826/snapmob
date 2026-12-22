@@ -331,3 +331,76 @@ fn test_preview_focus_bypasses_list_navigation_only_for_unmodified_vertical_keys
         ModifierChord::None
     ));
 }
+
+use snapmob_core::{
+    domain::HttpUrl,
+    services::{LatestRelease, UpdateCheckOutcome},
+};
+
+use super::events::update_ui_for_check_outcome;
+use crate::ui::views::settings::UpdateCheckUiState;
+
+fn available_outcome() -> UpdateCheckOutcome {
+    UpdateCheckOutcome::Available(LatestRelease {
+        version_text: "0.2.0".to_owned(),
+        html_url: HttpUrl::parse("https://github.com/dexter826/snapmob/releases/tag/v0.2.0")
+            .unwrap(),
+    })
+}
+
+#[test]
+fn update_outcome_mapping_manual_up_to_date_notifies() {
+    let (state, notice) = update_ui_for_check_outcome(true, &UpdateCheckOutcome::UpToDate);
+    assert_eq!(state, UpdateCheckUiState::UpToDate);
+    let notice = notice.expect("manual up-to-date must notify");
+    assert_eq!(notice.kind, NotificationKind::Info);
+    assert_eq!(notice.message, "You're on the latest version.");
+}
+
+#[test]
+fn update_outcome_mapping_automatic_up_to_date_is_silent() {
+    let (state, notice) = update_ui_for_check_outcome(false, &UpdateCheckOutcome::UpToDate);
+    assert_eq!(state, UpdateCheckUiState::UpToDate);
+    assert!(notice.is_none());
+}
+
+#[test]
+fn update_outcome_mapping_available_notifies_manual_and_automatic() {
+    let expected_url =
+        HttpUrl::parse("https://github.com/dexter826/snapmob/releases/tag/v0.2.0").unwrap();
+    for manual in [true, false] {
+        let (state, notice) = update_ui_for_check_outcome(manual, &available_outcome());
+        assert_eq!(
+            state,
+            UpdateCheckUiState::Available {
+                version: "0.2.0".to_owned(),
+                url: expected_url.clone(),
+            }
+        );
+        let notice = notice.expect("available must always notify");
+        assert_eq!(notice.kind, NotificationKind::Info);
+        assert_eq!(
+            notice.message,
+            "SnapMOB 0.2.0 is available — open Settings to download"
+        );
+    }
+}
+
+#[test]
+fn update_outcome_mapping_manual_failed_notifies_error() {
+    let (state, notice) = update_ui_for_check_outcome(true, &UpdateCheckOutcome::Failed);
+    assert_eq!(state, UpdateCheckUiState::Failed);
+    let notice = notice.expect("manual failure must notify");
+    assert_eq!(notice.kind, NotificationKind::Error);
+    assert_eq!(
+        notice.message,
+        "Could not check for updates. Check your connection."
+    );
+}
+
+#[test]
+fn update_outcome_mapping_automatic_failed_is_silent() {
+    let (state, notice) = update_ui_for_check_outcome(false, &UpdateCheckOutcome::Failed);
+    assert_eq!(state, UpdateCheckUiState::Failed);
+    assert!(notice.is_none());
+}

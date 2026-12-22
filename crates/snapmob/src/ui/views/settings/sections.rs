@@ -9,7 +9,7 @@ use snapmob_core::{
 
 use super::{
     MAX_IMAGE_MB_PRESETS, MAX_ITEMS_PRESETS, RETENTION_DAY_PRESETS, SettingsAction,
-    SettingsActionCallback, SettingsPanelState,
+    SettingsActionCallback, SettingsPanelState, UpdateCheckUiState,
     render::{field_label, option_chip, render_numeric_setting_row, settings_card, toggle_row},
 };
 use crate::ui::{components::hotkey_recorder::render_hotkey_recorder, theme::ThemePalette};
@@ -376,24 +376,164 @@ fn render_excluded_app_row(
 
 pub(super) fn render_system_section(
     config: &Config,
+    state: &SettingsPanelState,
     palette: &ThemePalette,
     on_action: SettingsActionCallback,
 ) -> impl IntoElement {
+    let startup_action = Rc::clone(&on_action);
+    let updates_toggle_action = Rc::clone(&on_action);
+    let check_action = Rc::clone(&on_action);
+
+    let available_version = match &state.update_status {
+        UpdateCheckUiState::Available { version, .. } => Some(version.clone()),
+        _ => None,
+    };
+
     settings_card(
         "System",
-        "Control whether SnapMOB launches automatically when you sign in to Windows.",
+        "Launch SnapMOB at Windows startup and control update checks.",
         palette,
-        toggle_row(
-            "startup-toggle-row",
-            "Launch SnapMOB at Windows Startup",
-            None,
-            config.system.launch_at_startup,
-            palette,
-            move |_, window, cx| {
-                on_action(SettingsAction::ToggleLaunchAtStartup, window, cx);
-            },
-        ),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(palette.text_muted)
+                    .child(format!("SnapMOB {}", env!("CARGO_PKG_VERSION"))),
+            )
+            .child(toggle_row(
+                "startup-toggle-row",
+                "Launch SnapMOB at Windows Startup",
+                None,
+                config.system.launch_at_startup,
+                palette,
+                move |_, window, cx| {
+                    startup_action(SettingsAction::ToggleLaunchAtStartup, window, cx);
+                },
+            ))
+            .child(toggle_row(
+                "updates-toggle-row",
+                "Automatically check for updates",
+                Some(
+                    "SnapMOB contacts GitHub at most once a day to check for a newer version. No clipboard data is sent.",
+                ),
+                config.system.check_for_updates,
+                palette,
+                move |_, window, cx| {
+                    updates_toggle_action(SettingsAction::ToggleCheckForUpdates, window, cx);
+                },
+            ))
+            .child(render_check_updates_row(state, palette, check_action))
+            .when_some(available_version.as_deref(), move |el, version| {
+                el.child(render_update_available_row(version, palette, on_action))
+            }),
     )
+}
+
+fn render_check_updates_row(
+    state: &SettingsPanelState,
+    palette: &ThemePalette,
+    on_action: SettingsActionCallback,
+) -> impl IntoElement {
+    let hover = palette.hover_bg;
+    let checking = matches!(state.update_status, UpdateCheckUiState::Checking);
+    let (status_text, status_danger) = match &state.update_status {
+        UpdateCheckUiState::Idle | UpdateCheckUiState::Available { .. } => (None, false),
+        UpdateCheckUiState::Checking => (Some("Checking for updates…"), false),
+        UpdateCheckUiState::UpToDate => (Some("You're on the latest version."), false),
+        UpdateCheckUiState::Failed => (
+            Some("Could not check for updates. Check your connection."),
+            true,
+        ),
+    };
+
+    div()
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .child(
+            div()
+                .id("check-updates-btn")
+                .h(px(28.0))
+                .px(px(10.0))
+                .rounded(px(6.0))
+                .bg(palette.surface_subtle)
+                .border_1()
+                .border_color(palette.border)
+                .flex()
+                .items_center()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if checking {
+                    palette.text_muted
+                } else {
+                    palette.text_primary
+                })
+                .when(!checking, |el| {
+                    el.cursor_pointer()
+                        .hover(move |style| style.bg(hover))
+                        .on_click(move |_, window, cx| {
+                            on_action(SettingsAction::CheckForUpdates, window, cx);
+                        })
+                })
+                .child("Check now"),
+        )
+        .when_some(status_text, |el, text| {
+            el.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(if status_danger {
+                        palette.danger
+                    } else {
+                        palette.text_muted
+                    })
+                    .child(text),
+            )
+        })
+}
+
+fn render_update_available_row(
+    version: &str,
+    palette: &ThemePalette,
+    on_action: SettingsActionCallback,
+) -> impl IntoElement {
+    let hover = palette.hover_bg;
+
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.text_primary)
+                .child(format!("Update available: SnapMOB {version}")),
+        )
+        .child(
+            div()
+                .id("update-download-btn")
+                .h(px(28.0))
+                .px(px(10.0))
+                .rounded(px(6.0))
+                .bg(palette.surface_subtle)
+                .border_1()
+                .border_color(palette.border)
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .on_click(move |_, window, cx| {
+                    on_action(SettingsAction::OpenReleasePage, window, cx);
+                })
+                .flex()
+                .items_center()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.text_primary)
+                .child("Download"),
+        )
 }
 
 pub(super) fn render_danger_section(

@@ -7,6 +7,7 @@ use std::rc::Rc;
 use gpui::{App, Entity, Window, prelude::*};
 use gpui_component::input::InputState;
 use snapmob_core::config::{BackdropMode, Config, ThemeMode};
+use snapmob_core::domain::HttpUrl;
 
 pub use render::render_settings_view;
 pub use validation::{append_excluded_app, parse_positive_setting};
@@ -46,6 +47,9 @@ pub enum SettingsAction {
     SetBackdropMode(BackdropMode),
     ToggleLaunchAtStartup,
     ToggleFetchLinkPreviews,
+    ToggleCheckForUpdates,
+    CheckForUpdates,
+    OpenReleasePage,
     ToggleRecordHotkey,
     ResetHotkey,
     AddExcludedApp,
@@ -55,7 +59,17 @@ pub enum SettingsAction {
     OpenClearHistoryConfirm,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateCheckUiState {
+    Idle,
+    Checking,
+    UpToDate,
+    Failed,
+    Available { version: String, url: HttpUrl },
+}
+
 pub struct SettingsPanelState {
+    pub update_status: UpdateCheckUiState,
     pub is_recording_hotkey: bool,
     pub hotkey_error: Option<String>,
     pub excluded_app_input: Entity<InputState>,
@@ -84,6 +98,7 @@ impl SettingsPanelState {
         });
 
         Self {
+            update_status: UpdateCheckUiState::Idle,
             is_recording_hotkey: false,
             hotkey_error: None,
             excluded_app_input,
