@@ -17,9 +17,9 @@ use snapmob_core::{
     },
     ports::{
         BlobStore, BlobWrite, ClipboardEvent, DeletedClip, HistoryRepository, InsertError, NewClip,
-        PasteOutcome, RetentionEntry,
+        PasteOutcome, RetentionEntry, UpdateReleaseFetcher,
     },
-    services::{ClipboardService, IngestOutcome, RetentionPolicy},
+    services::{ClipboardService, IngestOutcome, RetentionPolicy, UpdateCheckOutcome},
 };
 
 use super::{
@@ -603,6 +603,34 @@ impl snapmob_core::ports::SecretStore for TestSecretStore {
     }
 }
 
+struct FakeUpdateFetcher {
+    calls: Arc<AtomicUsize>,
+    response: Mutex<Option<String>>,
+}
+
+impl FakeUpdateFetcher {
+    fn none() -> Self {
+        Self {
+            calls: Arc::new(AtomicUsize::new(0)),
+            response: Mutex::new(None),
+        }
+    }
+
+    fn with_response(body: &str) -> Self {
+        Self {
+            calls: Arc::new(AtomicUsize::new(0)),
+            response: Mutex::new(Some(body.to_owned())),
+        }
+    }
+}
+
+impl UpdateReleaseFetcher for FakeUpdateFetcher {
+    fn fetch_latest_release_json(&self, _cancel: &AtomicBool) -> Option<String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.response.lock().unwrap().clone()
+    }
+}
+
 fn build_temp_worker_state<'a>(
     data_dir: std::path::PathBuf,
     config_path: std::path::PathBuf,
@@ -611,14 +639,36 @@ fn build_temp_worker_state<'a>(
     shutdown_rx: &'a Receiver<()>,
     shutdown_flag: &'a AtomicBool,
 ) -> WorkerState<'a> {
+    build_temp_worker_state_inner(
+        data_dir,
+        config_path,
+        config,
+        events_tx,
+        shutdown_rx,
+        shutdown_flag,
+        Arc::new(FakeUpdateFetcher::none()),
+    )
+    .0
+}
+
+fn build_temp_worker_state_inner<'a>(
+    data_dir: std::path::PathBuf,
+    config_path: std::path::PathBuf,
+    config: snapmob_core::config::Config,
+    events_tx: &'a Sender<UiEvent>,
+    shutdown_rx: &'a Receiver<()>,
+    shutdown_flag: &'a AtomicBool,
+    update_fetcher: Arc<dyn UpdateReleaseFetcher>,
+) -> (WorkerState<'a>, Receiver<UiCommand>) {
     use snapmob_platform::{
         SelfWriteSuppressor, WinAppInfoProvider, WinPasteEngine, WinShellLauncher,
     };
     use snapmob_storage::open_or_recover_storage;
 
+    let (cmd_tx, cmd_rx) = bounded(16);
     let storage = open_or_recover_storage(&data_dir, &TestSecretStore).expect("open storage");
     let suppressor = Arc::new(SelfWriteSuppressor::new());
-    WorkerState {
+    let state = WorkerState {
         data_dir,
         config_path,
         config,
@@ -637,10 +687,14 @@ fn build_temp_worker_state<'a>(
         query: String::new(),
         filter: snapmob_core::domain::TypeFilter::All,
         retention: RetentionScheduler::new(Duration::from_secs(3600), DEFAULT_RETENTION_BURST_CAP),
+        update_fetcher,
+        update_in_flight: false,
+        cmd_tx,
         events_tx,
         shutdown_rx,
         shutdown_flag,
-    }
+    };
+    (state, cmd_rx)
 }
 
 #[test]
@@ -954,6 +1008,275 @@ fn test_catalog_populates_image_and_link_metadata_and_decodes_thumbnails() {
         event,
         UiEvent::ImageThumbnailLoaded { blob_id: loaded_id, .. } if loaded_id == blob_id
     ));
+
+    drop(worker);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+const NEWER_RELEASE_JSON: &str =
+    r#"{"tag_name":"v999.0.0","html_url":"https://github.com/dexter826/snapmob/releases/tag/v999.0.0"}"#;
+
+fn drain_update_completed(
+    events_rx: &Receiver<UiEvent>,
+) -> Option<(bool, UpdateCheckOutcome)> {
+    let mut found = None;
+    while let Ok(event) = events_rx.try_recv() {
+        if let UiEvent::UpdateCheckCompleted { manual, outcome } = event {
+            found = Some((manual, outcome));
+        }
+    }
+    found
+}
+
+fn feed_next_finished(worker: &mut WorkerState<'_>, cmd_rx: &Receiver<UiCommand>) {
+    let finished = cmd_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("fetch thread must report its result");
+    worker.on_command(finished);
+}
+
+#[test]
+fn manual_check_fetches_and_reports_available() {
+    use snapmob_core::config::{Config, ConfigStore};
+
+    let unique = format!("snapmob-upd1-{}-{}", std::process::id(), now_unix_ms());
+    let root = std::env::temp_dir().join(unique);
+    let data_dir = root.join("data");
+    let config_path = root.join("config.toml");
+    std::fs::create_dir_all(&data_dir).expect("create temp data dir");
+    let config = Config::default();
+    ConfigStore::save_atomic(&config_path, &config).expect("save initial config");
+
+    let (events_tx, events_rx) = bounded(64);
+    let (_shutdown_tx, shutdown_rx) = bounded(1);
+    let shutdown_flag = AtomicBool::new(false);
+    let fetcher = Arc::new(FakeUpdateFetcher::with_response(NEWER_RELEASE_JSON));
+    let calls = Arc::clone(&fetcher.calls);
+    let (mut worker, cmd_rx) = build_temp_worker_state_inner(
+        data_dir,
+        config_path.clone(),
+        config,
+        &events_tx,
+        &shutdown_rx,
+        &shutdown_flag,
+        fetcher,
+    );
+
+    worker.on_command(UiCommand::CheckForUpdates { manual: true });
+    feed_next_finished(&mut worker, &cmd_rx);
+
+    let (manual, outcome) =
+        drain_update_completed(&events_rx).expect("update completion event");
+    assert!(manual);
+    assert!(matches!(outcome, UpdateCheckOutcome::Available(_)));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let reloaded = ConfigStore::load_or_recover(&config_path)
+        .unwrap()
+        .config;
+    assert!(reloaded.system.last_update_check_unix_ms > 0);
+
+    drop(worker);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn automatic_check_skipped_within_interval() {
+    use snapmob_core::config::{Config, ConfigStore};
+
+    let unique = format!("snapmob-upd2-{}-{}", std::process::id(), now_unix_ms());
+    let root = std::env::temp_dir().join(unique);
+    let data_dir = root.join("data");
+    let config_path = root.join("config.toml");
+    std::fs::create_dir_all(&data_dir).expect("create temp data dir");
+    let mut config = Config::default();
+    config.system.last_update_check_unix_ms = now_unix_ms();
+    ConfigStore::save_atomic(&config_path, &config).expect("save initial config");
+
+    let (events_tx, events_rx) = bounded(64);
+    let (_shutdown_tx, shutdown_rx) = bounded(1);
+    let shutdown_flag = AtomicBool::new(false);
+    let fetcher = Arc::new(FakeUpdateFetcher::with_response(NEWER_RELEASE_JSON));
+    let calls = Arc::clone(&fetcher.calls);
+    let (mut worker, cmd_rx) = build_temp_worker_state_inner(
+        data_dir,
+        config_path.clone(),
+        config,
+        &events_tx,
+        &shutdown_rx,
+        &shutdown_flag,
+        fetcher,
+    );
+
+    worker.on_command(UiCommand::CheckForUpdates { manual: false });
+
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(cmd_rx.try_recv().is_err());
+    assert!(drain_update_completed(&events_rx).is_none());
+
+    drop(worker);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn automatic_check_skipped_when_toggle_off() {
+    use snapmob_core::config::{Config, ConfigStore};
+
+    let unique = format!("snapmob-upd3-{}-{}", std::process::id(), now_unix_ms());
+    let root = std::env::temp_dir().join(unique);
+    let data_dir = root.join("data");
+    let config_path = root.join("config.toml");
+    std::fs::create_dir_all(&data_dir).expect("create temp data dir");
+    let mut config = Config::default();
+    config.system.check_for_updates = false;
+    ConfigStore::save_atomic(&config_path, &config).expect("save initial config");
+
+    let (events_tx, events_rx) = bounded(64);
+    let (_shutdown_tx, shutdown_rx) = bounded(1);
+    let shutdown_flag = AtomicBool::new(false);
+    let fetcher = Arc::new(FakeUpdateFetcher::with_response(NEWER_RELEASE_JSON));
+    let calls = Arc::clone(&fetcher.calls);
+    let (mut worker, cmd_rx) = build_temp_worker_state_inner(
+        data_dir,
+        config_path.clone(),
+        config,
+        &events_tx,
+        &shutdown_rx,
+        &shutdown_flag,
+        fetcher,
+    );
+
+    worker.on_command(UiCommand::CheckForUpdates { manual: false });
+
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(cmd_rx.try_recv().is_err());
+    assert!(drain_update_completed(&events_rx).is_none());
+
+    drop(worker);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn automatic_check_runs_when_due() {
+    use snapmob_core::config::{Config, ConfigStore};
+
+    let unique = format!("snapmob-upd4-{}-{}", std::process::id(), now_unix_ms());
+    let root = std::env::temp_dir().join(unique);
+    let data_dir = root.join("data");
+    let config_path = root.join("config.toml");
+    std::fs::create_dir_all(&data_dir).expect("create temp data dir");
+    let mut config = Config::default();
+    config.system.last_update_check_unix_ms = now_unix_ms() - 25_i64 * 60 * 60 * 1_000;
+    ConfigStore::save_atomic(&config_path, &config).expect("save initial config");
+
+    let (events_tx, events_rx) = bounded(64);
+    let (_shutdown_tx, shutdown_rx) = bounded(1);
+    let shutdown_flag = AtomicBool::new(false);
+    let fetcher = Arc::new(FakeUpdateFetcher::with_response(NEWER_RELEASE_JSON));
+    let calls = Arc::clone(&fetcher.calls);
+    let (mut worker, cmd_rx) = build_temp_worker_state_inner(
+        data_dir,
+        config_path.clone(),
+        config,
+        &events_tx,
+        &shutdown_rx,
+        &shutdown_flag,
+        fetcher,
+    );
+
+    worker.on_command(UiCommand::CheckForUpdates { manual: false });
+    feed_next_finished(&mut worker, &cmd_rx);
+
+    let (manual, outcome) =
+        drain_update_completed(&events_rx).expect("update completion event");
+    assert!(!manual);
+    assert!(matches!(outcome, UpdateCheckOutcome::Available(_)));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    drop(worker);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn second_manual_check_while_in_flight_does_not_refetch() {
+    use snapmob_core::config::{Config, ConfigStore};
+
+    let unique = format!("snapmob-upd5-{}-{}", std::process::id(), now_unix_ms());
+    let root = std::env::temp_dir().join(unique);
+    let data_dir = root.join("data");
+    let config_path = root.join("config.toml");
+    std::fs::create_dir_all(&data_dir).expect("create temp data dir");
+    let config = Config::default();
+    ConfigStore::save_atomic(&config_path, &config).expect("save initial config");
+
+    let (events_tx, events_rx) = bounded(64);
+    let (_shutdown_tx, shutdown_rx) = bounded(1);
+    let shutdown_flag = AtomicBool::new(false);
+    let fetcher = Arc::new(FakeUpdateFetcher::with_response(NEWER_RELEASE_JSON));
+    let calls = Arc::clone(&fetcher.calls);
+    let (mut worker, cmd_rx) = build_temp_worker_state_inner(
+        data_dir,
+        config_path.clone(),
+        config,
+        &events_tx,
+        &shutdown_rx,
+        &shutdown_flag,
+        fetcher,
+    );
+
+    worker.on_command(UiCommand::CheckForUpdates { manual: true });
+    worker.on_command(UiCommand::CheckForUpdates { manual: true });
+    feed_next_finished(&mut worker, &cmd_rx);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(drain_update_completed(&events_rx).is_some());
+
+    worker.on_command(UiCommand::CheckForUpdates { manual: true });
+    feed_next_finished(&mut worker, &cmd_rx);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(drain_update_completed(&events_rx).is_some());
+
+    drop(worker);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn failed_fetch_still_records_attempt_timestamp() {
+    use snapmob_core::config::{Config, ConfigStore};
+
+    let unique = format!("snapmob-upd6-{}-{}", std::process::id(), now_unix_ms());
+    let root = std::env::temp_dir().join(unique);
+    let data_dir = root.join("data");
+    let config_path = root.join("config.toml");
+    std::fs::create_dir_all(&data_dir).expect("create temp data dir");
+    let config = Config::default();
+    ConfigStore::save_atomic(&config_path, &config).expect("save initial config");
+
+    let (events_tx, events_rx) = bounded(64);
+    let (_shutdown_tx, shutdown_rx) = bounded(1);
+    let shutdown_flag = AtomicBool::new(false);
+    let fetcher = Arc::new(FakeUpdateFetcher::none());
+    let calls = Arc::clone(&fetcher.calls);
+    let (mut worker, cmd_rx) = build_temp_worker_state_inner(
+        data_dir,
+        config_path.clone(),
+        config,
+        &events_tx,
+        &shutdown_rx,
+        &shutdown_flag,
+        fetcher,
+    );
+
+    worker.on_command(UiCommand::CheckForUpdates { manual: true });
+    feed_next_finished(&mut worker, &cmd_rx);
+
+    let (manual, outcome) =
+        drain_update_completed(&events_rx).expect("update completion event");
+    assert!(manual);
+    assert_eq!(outcome, UpdateCheckOutcome::Failed);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let reloaded = ConfigStore::load_or_recover(&config_path)
+        .unwrap()
+        .config;
+    assert!(reloaded.system.last_update_check_unix_ms > 0);
 
     drop(worker);
     let _ = std::fs::remove_dir_all(&root);

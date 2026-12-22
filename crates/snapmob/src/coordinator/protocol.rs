@@ -12,6 +12,7 @@ use snapmob_core::{
     config::{AppearanceConfig, Config},
     domain::{BlobId, ClipId, ClipItem, HttpUrl, RgbaImage, TypeFilter},
     ports::{DeleteAllScope, HotkeyBackendKind, PasteMode, PasteOutcome},
+    services::UpdateCheckOutcome,
 };
 use snapmob_platform::{SelfWriteSuppressor, WinHotkeyManager, WindowTarget};
 use snapmob_storage::OpenedStorage;
@@ -150,6 +151,15 @@ pub enum UiCommand {
     RequestImageThumbnails(Vec<BlobId>),
     RequestLinkFavicons(Vec<String>),
     UpdateConfig(Config),
+    CheckForUpdates {
+        manual: bool,
+    },
+    /// Internal: delivered by the fetch thread through the same command
+    /// channel so the coordinator clears its in-flight flag on its own loop.
+    UpdateCheckFinished {
+        manual: bool,
+        outcome: UpdateCheckOutcome,
+    },
     #[cfg(test)]
     Shutdown,
 }
@@ -206,6 +216,10 @@ pub enum UiEvent {
     },
     PauseChanged {
         is_paused: bool,
+    },
+    UpdateCheckCompleted {
+        manual: bool,
+        outcome: UpdateCheckOutcome,
     },
     Notification(UiNotification),
 }

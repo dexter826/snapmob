@@ -6,6 +6,7 @@ mod media;
 mod protocol;
 #[cfg(test)]
 mod tests;
+mod update_check;
 mod worker;
 
 use std::{
@@ -52,6 +53,7 @@ impl AppCoordinator {
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let paused = Arc::clone(&init.paused);
         let worker_shutdown_flag = Arc::clone(&shutdown_flag);
+        let worker_cmd_tx = cmd_tx.clone();
 
         let worker = thread::Builder::new()
             .name("snapmob-worker".into())
@@ -59,6 +61,7 @@ impl AppCoordinator {
                 worker::run_worker_thread(
                     init,
                     &cmd_rx,
+                    &worker_cmd_tx,
                     &events_tx,
                     &shutdown_rx,
                     &worker_shutdown_flag,

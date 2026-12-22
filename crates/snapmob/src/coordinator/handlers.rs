@@ -377,6 +377,12 @@ impl WorkerBackend for WorkerState<'_> {
             UiCommand::UpdateConfig(next_config) => {
                 self.handle_update_config(next_config);
             }
+            UiCommand::CheckForUpdates { manual } => {
+                self.handle_check_for_updates(manual);
+            }
+            UiCommand::UpdateCheckFinished { manual, outcome } => {
+                self.handle_update_check_finished(manual, outcome);
+            }
             #[cfg(test)]
             UiCommand::Shutdown => {
                 self.on_shutdown();
@@ -454,6 +460,7 @@ impl WorkerBackend for WorkerState<'_> {
     }
 
     fn on_shutdown(&mut self) {
+        self.update_fetcher.cancel_inflight();
         if self.retention.is_dirty() {
             // Never publish UI events during shutdown so worker.join() cannot deadlock on a
             // full UI channel.

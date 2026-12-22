@@ -190,6 +190,9 @@ impl MainPopupView {
                 self.is_paused = is_paused;
                 cx.notify();
             }
+            UiEvent::UpdateCheckCompleted { .. } => {
+                // Wired to Settings state in the UI task.
+            }
             UiEvent::Notification(notice) => {
                 self.set_notification(notice, cx);
             }
