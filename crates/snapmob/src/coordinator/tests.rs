@@ -1271,3 +1271,52 @@ fn failed_fetch_still_records_attempt_timestamp() {
     drop(worker);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn settings_save_after_update_check_preserves_last_check_timestamp() {
+    use snapmob_core::config::{Config, ConfigStore};
+
+    let unique = format!("snapmob-upd7-{}-{}", std::process::id(), now_unix_ms());
+    let root = std::env::temp_dir().join(unique);
+    let data_dir = root.join("data");
+    let config_path = root.join("config.toml");
+    std::fs::create_dir_all(&data_dir).expect("create temp data dir");
+    let config = Config::default();
+    ConfigStore::save_atomic(&config_path, &config).expect("save initial config");
+    // Snapshot the config the way the UI layer holds it: timestamp still 0.
+    let stale_ui_config = config.clone();
+
+    let (events_tx, events_rx) = bounded(64);
+    let (_shutdown_tx, shutdown_rx) = bounded(1);
+    let shutdown_flag = AtomicBool::new(false);
+    let (mut worker, cmd_rx) = build_temp_worker_state_inner(
+        data_dir,
+        config_path.clone(),
+        config,
+        &events_tx,
+        &shutdown_rx,
+        &shutdown_flag,
+        Arc::new(FakeUpdateFetcher::none()),
+    );
+
+    worker.on_command(UiCommand::CheckForUpdates { manual: true });
+    feed_next_finished(&mut worker, &cmd_rx);
+    assert!(drain_update_completed(&events_rx).is_some());
+    assert!(worker.config.system.last_update_check_unix_ms > 0);
+
+    // Any later Settings save carries the UI's stale full-config clone.
+    worker.on_command(UiCommand::UpdateConfig(stale_ui_config));
+
+    assert!(
+        worker.config.system.last_update_check_unix_ms > 0,
+        "worker memory must keep the recorded attempt timestamp"
+    );
+    let reloaded = ConfigStore::load_or_recover(&config_path).unwrap().config;
+    assert!(
+        reloaded.system.last_update_check_unix_ms > 0,
+        "config on disk must keep the recorded attempt timestamp"
+    );
+
+    drop(worker);
+    let _ = std::fs::remove_dir_all(&root);
+}

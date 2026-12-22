@@ -13,6 +13,10 @@ impl WorkerState<'_> {
     pub(super) fn handle_update_config(&mut self, next_config: Config) {
         let prev = self.config.clone();
         let mut candidate = next_config;
+        // The worker is the only writer of the update-check timestamp; a
+        // stale UI config clone must never revert it (would defeat the
+        // 24-hour automatic-check throttle).
+        candidate.system.last_update_check_unix_ms = prev.system.last_update_check_unix_ms;
         let mut errors: Vec<String> = Vec::new();
         let mut warning: Option<String> = None;
         let mut rebind_succeeded = false;
