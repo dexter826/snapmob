@@ -13,13 +13,14 @@ use snapmob_core::{
     config::Config,
     domain::{BlobId, TypeFilter},
     ports::{
-        ClipboardEvent, ClipboardWatcher, HistoryRepository, HotkeyBackendKind, StartupManager as _,
+        ClipboardEvent, ClipboardWatcher, HistoryRepository, HotkeyBackendKind,
+        StartupManager as _, UpdateReleaseFetcher,
     },
     services::{ClipboardService, RetentionPolicy},
 };
 use snapmob_platform::{
-    WinAppInfoProvider, WinClipboardWatcher, WinDpapiSecretStore, WinHotkeyManager,
-    WinLinkPreviewFetcher, WinPasteEngine, WinShellLauncher, WinStartupManager,
+    HttpUpdateReleaseFetcher, WinAppInfoProvider, WinClipboardWatcher, WinDpapiSecretStore,
+    WinHotkeyManager, WinLinkPreviewFetcher, WinPasteEngine, WinShellLauncher, WinStartupManager,
 };
 use snapmob_storage::{
     CryptoBox, DiskIconCache, EncryptedBlobStore, SqliteHistoryRepository, StorageError,
@@ -33,6 +34,7 @@ use super::{
     link_worker::LinkPreviewWorker,
     now_unix_ms,
     protocol::{AppStateSnapshot, CoordinatorInit, UiCommand, UiEvent, UiNotification, emit_event},
+    update_check::UpdateCheckJob,
 };
 
 pub(super) trait WorkerBackend {
@@ -59,6 +61,9 @@ pub(super) struct WorkerState<'a> {
     pub(super) hotkey: Option<WinHotkeyManager>,
     pub(super) watcher: Option<WinClipboardWatcher>,
     pub(super) link_worker: Option<LinkPreviewWorker>,
+    pub(super) update_fetcher: Arc<dyn UpdateReleaseFetcher>,
+    pub(super) update_check: Option<UpdateCheckJob>,
+    pub(super) cmd_tx: Sender<UiCommand>,
     pub(super) paused: Arc<AtomicBool>,
     pub(super) query: String,
     pub(super) filter: TypeFilter,
@@ -202,6 +207,7 @@ impl WorkerState<'_> {
 pub(super) fn run_worker_thread(
     init: CoordinatorInit,
     cmd_rx: &Receiver<UiCommand>,
+    cmd_tx: &Sender<UiCommand>,
     events_tx: &Sender<UiEvent>,
     shutdown_rx: &Receiver<()>,
     shutdown_flag: &Arc<AtomicBool>,
@@ -245,6 +251,9 @@ pub(super) fn run_worker_thread(
         hotkey: init.hotkey,
         watcher: None,
         link_worker,
+        update_fetcher: Arc::new(HttpUpdateReleaseFetcher),
+        update_check: None,
+        cmd_tx: cmd_tx.clone(),
         paused: Arc::clone(&init.paused),
         query: String::new(),
         filter: TypeFilter::All,
@@ -299,6 +308,8 @@ pub(super) fn run_worker_thread(
 
     let clip_rx = watcher.as_ref().map_or_else(never, |w| w.events().clone());
     state.watcher = watcher;
+
+    state.handle_check_for_updates(false);
 
     run_worker_loop(&mut state, cmd_rx, &clip_rx, shutdown_rx);
 

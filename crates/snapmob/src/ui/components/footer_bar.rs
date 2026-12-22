@@ -97,6 +97,54 @@ fn render_close_hint(palette: &ThemePalette) -> impl IntoElement {
         )
 }
 
+pub fn render_update_notice(
+    notice: &UiNotification,
+    palette: &ThemePalette,
+    on_view_update: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let hover = palette.hover_bg;
+    div()
+        .min_h(px(30.0))
+        .px_3()
+        .bg(palette.surface_elevated)
+        .border_t_1()
+        .border_color(palette.border)
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(render_notification_pill(notice, palette))
+        .child(
+            div()
+                .id("view-update-notice")
+                .flex_shrink_0()
+                .px_2()
+                .py_1()
+                .rounded(px(4.0))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.accent)
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .on_click(on_view_update)
+                .child("View update"),
+        )
+        .child(
+            div()
+                .id("dismiss-update-notice")
+                .flex_shrink_0()
+                .px_2()
+                .py_1()
+                .rounded(px(4.0))
+                .text_xs()
+                .text_color(palette.text_secondary)
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .on_click(on_dismiss)
+                .child("Dismiss"),
+        )
+}
+
 fn render_notification_pill(notice: &UiNotification, palette: &ThemePalette) -> impl IntoElement {
     let color = match notice.kind {
         NotificationKind::Info => palette.accent,

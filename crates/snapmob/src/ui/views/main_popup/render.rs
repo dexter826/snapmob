@@ -22,7 +22,7 @@ use crate::ui::{
             ConfirmAction, ConfirmActionCallback, ConfirmDialogKind, ConfirmDialogState,
             render_confirm_dialog,
         },
-        footer_bar::{FooterActionsMode, FooterBarProps, render_footer_bar},
+        footer_bar::{FooterActionsMode, FooterBarProps, render_footer_bar, render_update_notice},
         metadata_pane::render_metadata_pane,
         preview_pane::{CopyTextCallback, render_preview_pane},
         search_bar::render_search_bar,
@@ -380,6 +380,9 @@ impl Render for MainPopupView {
         };
 
         let overlay = self.render_active_overlay(cx);
+        let update_notice = (!show_settings)
+            .then_some(self.settings_state.updates.release_notice.as_ref())
+            .flatten();
 
         let footer_props = FooterBarProps {
             active_target_name: self.active_target_name.as_deref(),
@@ -411,6 +414,19 @@ impl Render for MainPopupView {
             .border_color(palette.border)
             .capture_key_down(cx.listener(Self::handle_key_down))
             .child(body)
+            .when_some(update_notice, |el, notice| {
+                el.child(render_update_notice(
+                    notice,
+                    &palette,
+                    cx.listener(|this, _, window, cx| {
+                        this.handle_settings_action(SettingsAction::OpenReleasePage, window, cx);
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.settings_state.updates.release_notice = None;
+                        cx.notify();
+                    }),
+                ))
+            })
             .child(div().h(px(1.0)).w_full().bg(palette.border))
             .child(render_footer_bar(
                 &footer_props,

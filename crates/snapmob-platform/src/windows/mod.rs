@@ -8,6 +8,7 @@ mod raii;
 mod shell;
 mod single_instance;
 mod startup;
+mod update_check;
 mod window_ctrl;
 
 use std::num::NonZeroIsize;
@@ -24,6 +25,7 @@ pub use paste::WinPasteEngine;
 pub use shell::WinShellLauncher;
 pub use single_instance::SingleInstanceGuard;
 pub use startup::WinStartupManager;
+pub use update_check::HttpUpdateReleaseFetcher;
 pub use window_ctrl::{
     DEFAULT_POPUP_LOGICAL_SIZE, Rect, WinWindowController, compute_centered_rect, initialize_app,
     show_error,

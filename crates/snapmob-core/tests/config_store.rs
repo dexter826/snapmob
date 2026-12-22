@@ -240,3 +240,33 @@ fn legacy_config_without_fetch_link_previews_loads_default_true() {
     assert_eq!(reloaded.source, ConfigSource::Loaded);
     assert!(!reloaded.config.privacy.fetch_link_previews);
 }
+
+#[test]
+fn legacy_config_without_update_fields_loads_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    assert!(!SPEC_V1.contains("check_for_updates"));
+    assert!(!SPEC_V1.contains("last_update_check_unix_ms"));
+    fs::write(&path, SPEC_V1).unwrap();
+
+    let loaded = ConfigStore::load_or_recover(&path).unwrap();
+    assert_eq!(loaded.source, ConfigSource::Loaded);
+    assert!(loaded.config.system.check_for_updates);
+    assert_eq!(loaded.config.system.last_update_check_unix_ms, 0);
+    assert_eq!(loaded.config.system.available_update_version, None);
+
+    let mut updated = loaded.config;
+    updated.system.check_for_updates = false;
+    updated.system.last_update_check_unix_ms = 123;
+    updated.system.available_update_version = Some("2.0.0".to_owned());
+    ConfigStore::save_atomic(&path, &updated).unwrap();
+
+    let reloaded = ConfigStore::load_or_recover(&path).unwrap();
+    assert_eq!(reloaded.source, ConfigSource::Loaded);
+    assert!(!reloaded.config.system.check_for_updates);
+    assert_eq!(reloaded.config.system.last_update_check_unix_ms, 123);
+    assert_eq!(
+        reloaded.config.system.available_update_version.as_deref(),
+        Some("2.0.0")
+    );
+}

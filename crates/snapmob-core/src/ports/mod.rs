@@ -322,3 +322,30 @@ pub trait LinkPreviewFetcher: Send + Sync {
 
     fn cancel_inflight(&self) {}
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum UpdateFetchError {
+    #[error("update check cancelled")]
+    Cancelled,
+    #[error("update check timed out")]
+    TimedOut,
+    #[error("could not reach the release endpoint")]
+    Transport,
+    #[error("release endpoint returned HTTP {0}")]
+    HttpStatus(u16),
+    #[error("release endpoint rate limit reached")]
+    RateLimited,
+    #[error("invalid release response")]
+    InvalidResponse,
+}
+
+pub trait UpdateReleaseFetcher: Send + Sync {
+    /// Closing the cancellation channel cancels the network request.
+    ///
+    /// # Errors
+    /// Returns an error on cancellation, timeout, or an unsuccessful response.
+    fn fetch_latest_release_json(
+        &self,
+        cancel: &async_channel::Receiver<()>,
+    ) -> Result<String, UpdateFetchError>;
+}

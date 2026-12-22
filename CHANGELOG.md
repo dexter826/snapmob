@@ -4,6 +4,11 @@ All notable changes to SnapMOB are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Settings can check GitHub Releases for a newer SnapMOB version, automatically at most once a day or on demand; when an update exists SnapMOB links to the release page for a manual MSI upgrade.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added

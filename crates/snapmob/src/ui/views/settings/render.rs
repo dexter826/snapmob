@@ -52,7 +52,12 @@ pub fn render_settings_view(
                 .child(render_retention_section(config, state, palette, on_action))
                 .child(render_appearance_section(config, palette, on_action))
                 .child(render_privacy_section(config, state, palette, on_action))
-                .child(render_system_section(config, palette, Rc::clone(on_action)))
+                .child(render_system_section(
+                    config,
+                    state,
+                    palette,
+                    Rc::clone(on_action),
+                ))
                 .child(render_danger_section(palette, Rc::clone(on_action))),
         )
 }
@@ -120,7 +125,7 @@ fn render_settings_header(
 
 pub(super) fn settings_card(
     title: &'static str,
-    subtitle: &'static str,
+    subtitle: Option<&'static str>,
     palette: &ThemePalette,
     content: impl IntoElement,
 ) -> impl IntoElement {
@@ -145,12 +150,14 @@ pub(super) fn settings_card(
                         .text_color(palette.text_primary)
                         .child(title),
                 )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(palette.text_muted)
-                        .child(subtitle),
-                ),
+                .when_some(subtitle, |el, text| {
+                    el.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(palette.text_muted)
+                            .child(text),
+                    )
+                }),
         )
         .child(content)
 }
