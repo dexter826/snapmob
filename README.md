@@ -51,7 +51,7 @@ Tải bộ cài **`SnapMOB-<version>-x64.msi`** tại [GitHub Releases](https://
 
 Mọi tùy chọn (phím tắt, giao diện, lưu trữ, ứng dụng loại trừ, xem trước liên kết, khởi động cùng Windows) đều chỉnh trực tiếp trong **Cài đặt (`Ctrl+,`)** hoặc tệp cấu hình TOML:
 
-SnapMOB kiểm tra bản phát hành mới trên GitHub tối đa một lần mỗi ngày và có thể tắt trong **Cài đặt → System**.
+SnapMOB tự kiểm tra bản mới khi khởi động, tối đa một lần mỗi ngày. Bạn có thể tắt tự kiểm tra hoặc bấm **Check for updates** trong **Cài đặt → System**. Mỗi lần kiểm tra, GitHub nhận được địa chỉ IP, thời điểm yêu cầu và phiên bản SnapMOB. Ứng dụng không gửi nội dung clipboard.
 
 | Đường dẫn | Nội dung |
 | :--- | :--- |

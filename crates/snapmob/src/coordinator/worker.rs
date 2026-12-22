@@ -19,9 +19,8 @@ use snapmob_core::{
     services::{ClipboardService, RetentionPolicy},
 };
 use snapmob_platform::{
-    WinAppInfoProvider, WinClipboardWatcher, WinDpapiSecretStore, WinHotkeyManager,
-    WinLinkPreviewFetcher, WinPasteEngine, WinShellLauncher, WinStartupManager,
-    WinUpdateReleaseFetcher,
+    HttpUpdateReleaseFetcher, WinAppInfoProvider, WinClipboardWatcher, WinDpapiSecretStore,
+    WinHotkeyManager, WinLinkPreviewFetcher, WinPasteEngine, WinShellLauncher, WinStartupManager,
 };
 use snapmob_storage::{
     CryptoBox, DiskIconCache, EncryptedBlobStore, SqliteHistoryRepository, StorageError,
@@ -35,6 +34,7 @@ use super::{
     link_worker::LinkPreviewWorker,
     now_unix_ms,
     protocol::{AppStateSnapshot, CoordinatorInit, UiCommand, UiEvent, UiNotification, emit_event},
+    update_check::UpdateCheckJob,
 };
 
 pub(super) trait WorkerBackend {
@@ -62,7 +62,7 @@ pub(super) struct WorkerState<'a> {
     pub(super) watcher: Option<WinClipboardWatcher>,
     pub(super) link_worker: Option<LinkPreviewWorker>,
     pub(super) update_fetcher: Arc<dyn UpdateReleaseFetcher>,
-    pub(super) update_in_flight: bool,
+    pub(super) update_check: Option<UpdateCheckJob>,
     pub(super) cmd_tx: Sender<UiCommand>,
     pub(super) paused: Arc<AtomicBool>,
     pub(super) query: String,
@@ -251,8 +251,8 @@ pub(super) fn run_worker_thread(
         hotkey: init.hotkey,
         watcher: None,
         link_worker,
-        update_fetcher: Arc::new(WinUpdateReleaseFetcher::new()),
-        update_in_flight: false,
+        update_fetcher: Arc::new(HttpUpdateReleaseFetcher),
+        update_check: None,
         cmd_tx: cmd_tx.clone(),
         paused: Arc::clone(&init.paused),
         query: String::new(),
@@ -312,8 +312,6 @@ pub(super) fn run_worker_thread(
     state.handle_check_for_updates(false);
 
     run_worker_loop(&mut state, cmd_rx, &clip_rx, shutdown_rx);
-
-    state.update_fetcher.cancel_inflight();
 
     if let Some(mut link_worker) = state.link_worker.take() {
         link_worker.shutdown();

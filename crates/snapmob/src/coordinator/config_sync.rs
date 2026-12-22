@@ -10,13 +10,26 @@ use super::{
 };
 
 impl WorkerState<'_> {
+    pub(super) fn set_automatic_update_checks(&mut self, enabled: bool) {
+        let mut candidate = self.config.clone();
+        candidate.system.check_for_updates = enabled;
+        self.apply_config(candidate);
+    }
+
     pub(super) fn handle_update_config(&mut self, next_config: Config) {
-        let prev = self.config.clone();
         let mut candidate = next_config;
-        // The worker is the only writer of the update-check timestamp; a
-        // stale UI config clone must never revert it (would defeat the
-        // 24-hour automatic-check throttle).
-        candidate.system.last_update_check_unix_ms = prev.system.last_update_check_unix_ms;
+        // A queued Settings snapshot must not replace worker-owned update settings.
+        candidate.system.check_for_updates = self.config.system.check_for_updates;
+        candidate.system.last_update_check_unix_ms = self.config.system.last_update_check_unix_ms;
+        candidate
+            .system
+            .available_update_version
+            .clone_from(&self.config.system.available_update_version);
+        self.apply_config(candidate);
+    }
+
+    fn apply_config(&mut self, mut candidate: Config) {
+        let prev = self.config.clone();
         let mut errors: Vec<String> = Vec::new();
         let mut warning: Option<String> = None;
         let mut rebind_succeeded = false;
@@ -75,6 +88,9 @@ impl WorkerState<'_> {
         let retention_changed = candidate.history.retention_days != prev.history.retention_days
             || candidate.history.max_items != prev.history.max_items;
         self.config = candidate;
+        if prev.system.check_for_updates && !self.config.system.check_for_updates {
+            self.cancel_automatic_update_check();
+        }
 
         if retention_changed {
             // Task 3 ruling: retention changes in Settings must flush immediately.

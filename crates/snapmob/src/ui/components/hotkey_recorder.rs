@@ -6,7 +6,6 @@ use snapmob_core::{
     domain::{HotkeyChord, HotkeyKey, HotkeyModifier},
     ports::HotkeyBackendKind,
 };
-use snapmob_platform::select_backend;
 
 use crate::ui::theme::ThemePalette;
 
@@ -33,15 +32,6 @@ pub fn format_hotkey_chord(chord: &HotkeyChord) -> String {
     parts.join("+")
 }
 
-/// Returns the user-visible backend badge label for a [`HotkeyBackendKind`].
-#[must_use]
-pub const fn hotkey_backend_label(backend: HotkeyBackendKind) -> &'static str {
-    match backend {
-        HotkeyBackendKind::LowLevelHook => "WH_KEYBOARD_LL",
-        HotkeyBackendKind::RegisterHotKey => "RegisterHotKey",
-    }
-}
-
 /// Maps a GPUI key name (e.g., `"v"`, `"f1"`, `"pageup"`) into a validated [`HotkeyKey`].
 ///
 /// # Errors
@@ -49,7 +39,7 @@ pub const fn hotkey_backend_label(backend: HotkeyBackendKind) -> &'static str {
 pub fn map_gpui_key_to_hotkey_key(gpui_key: &str) -> Result<HotkeyKey, &'static str> {
     let canonical = match gpui_key.to_ascii_lowercase().as_str() {
         "control" | "ctrl" | "shift" | "alt" | "platform" | "super" | "win" | "meta" => {
-            return Err("Press a non-modifier key together with a modifier");
+            return Err("Press Win, Ctrl, Alt, or Shift with another key.");
         }
         "space" => "Space",
         "tab" => "Tab",
@@ -119,11 +109,6 @@ pub fn gpui_keystroke_to_chord(keystroke: &Keystroke) -> Result<HotkeyChord, &'s
     keystroke_to_hotkey_chord(keystroke.key.as_str(), keystroke.modifiers)
 }
 
-#[must_use]
-pub fn backend_for_chord(chord: &HotkeyChord) -> HotkeyBackendKind {
-    select_backend(chord)
-}
-
 pub fn render_hotkey_recorder(
     chord: &HotkeyChord,
     active_backend: Option<HotkeyBackendKind>,
@@ -133,7 +118,6 @@ pub fn render_hotkey_recorder(
     on_toggle_record: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_reset_default: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let backend = active_backend.unwrap_or_else(|| backend_for_chord(chord));
     let is_default = *chord == default_win_v_chord();
 
     div()
@@ -149,7 +133,7 @@ pub fn render_hotkey_recorder(
                 .gap_2()
                 .child(render_hotkey_badge_group(
                     chord,
-                    backend,
+                    active_backend.is_none(),
                     is_recording,
                     palette,
                 ))
@@ -173,14 +157,10 @@ pub fn render_hotkey_recorder(
 
 fn render_hotkey_badge_group(
     chord: &HotkeyChord,
-    backend: HotkeyBackendKind,
+    unavailable: bool,
     is_recording: bool,
     palette: &ThemePalette,
 ) -> impl IntoElement {
-    let backend_color = match backend {
-        HotkeyBackendKind::LowLevelHook => palette.warning,
-        HotkeyBackendKind::RegisterHotKey => palette.accent,
-    };
     div()
         .flex()
         .items_center()
@@ -202,17 +182,14 @@ fn render_hotkey_badge_group(
                 .text_color(palette.text_primary)
                 .child(format_hotkey_chord(chord)),
         )
-        .child(
-            div()
-                .px(px(7.0))
-                .py(px(3.0))
-                .rounded(px(4.0))
-                .bg(backend_color.opacity(0.16))
-                .text_size(px(10.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(backend_color)
-                .child(hotkey_backend_label(backend)),
-        )
+        .when(unavailable, |el| {
+            el.child(
+                div()
+                    .text_xs()
+                    .text_color(palette.warning)
+                    .child("Shortcut unavailable"),
+            )
+        })
 }
 
 fn render_hotkey_controls(
@@ -288,17 +265,12 @@ fn render_hotkey_controls(
 #[cfg(test)]
 mod tests {
     use gpui::Modifiers;
-    use snapmob_core::{
-        domain::{HotkeyKey, HotkeyModifier},
-        ports::HotkeyBackendKind,
-    };
+    use snapmob_core::domain::{HotkeyKey, HotkeyModifier};
 
-    use super::{
-        backend_for_chord, format_hotkey_chord, hotkey_backend_label, keystroke_to_hotkey_chord,
-    };
+    use super::{format_hotkey_chord, keystroke_to_hotkey_chord};
 
     #[test]
-    fn test_hotkey_recorder_maps_gpui_keystroke_to_chord_and_backend() {
+    fn test_hotkey_recorder_maps_gpui_keystroke_to_chord() {
         let win_mods = Modifiers {
             platform: true,
             ..Modifiers::default()
@@ -306,12 +278,7 @@ mod tests {
         let win_v = keystroke_to_hotkey_chord("v", win_mods).expect("Win+V must map cleanly");
         assert_eq!(win_v.modifiers(), &[HotkeyModifier::Win]);
         assert_eq!(win_v.key(), &HotkeyKey::parse("V").expect("valid key"));
-        assert_eq!(backend_for_chord(&win_v), HotkeyBackendKind::LowLevelHook);
         assert_eq!(format_hotkey_chord(&win_v), "Win+V");
-        assert_eq!(
-            hotkey_backend_label(backend_for_chord(&win_v)),
-            "WH_KEYBOARD_LL"
-        );
 
         let ctrl_shift_mods = Modifiers {
             control: true,
@@ -328,15 +295,7 @@ mod tests {
             ctrl_shift_v.key(),
             &HotkeyKey::parse("V").expect("valid key")
         );
-        assert_eq!(
-            backend_for_chord(&ctrl_shift_v),
-            HotkeyBackendKind::RegisterHotKey
-        );
         assert_eq!(format_hotkey_chord(&ctrl_shift_v), "Ctrl+Shift+V");
-        assert_eq!(
-            hotkey_backend_label(backend_for_chord(&ctrl_shift_v)),
-            "RegisterHotKey"
-        );
 
         let ctrl_alt_mods = Modifiers {
             control: true,

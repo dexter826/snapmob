@@ -337,8 +337,7 @@ use snapmob_core::{
     services::{LatestRelease, UpdateCheckOutcome},
 };
 
-use super::events::update_ui_for_check_outcome;
-use crate::ui::views::settings::UpdateCheckUiState;
+use crate::ui::views::settings::{UpdateCheckStatus, UpdateCheckUiState};
 
 fn available_outcome() -> UpdateCheckOutcome {
     UpdateCheckOutcome::Available(LatestRelease {
@@ -350,57 +349,77 @@ fn available_outcome() -> UpdateCheckOutcome {
 
 #[test]
 fn update_outcome_mapping_manual_up_to_date_notifies() {
-    let (state, notice) = update_ui_for_check_outcome(true, &UpdateCheckOutcome::UpToDate);
-    assert_eq!(state, UpdateCheckUiState::UpToDate);
+    let mut state = UpdateCheckUiState::default();
+    let notice = state.complete(true, UpdateCheckOutcome::UpToDate);
+    assert_eq!(state.status, UpdateCheckStatus::UpToDate);
     let notice = notice.expect("manual up-to-date must notify");
     assert_eq!(notice.kind, NotificationKind::Info);
-    assert_eq!(notice.message, "You're on the latest version.");
+    assert_eq!(notice.message, "You're up to date.");
 }
 
 #[test]
 fn update_outcome_mapping_automatic_up_to_date_is_silent() {
-    let (state, notice) = update_ui_for_check_outcome(false, &UpdateCheckOutcome::UpToDate);
-    assert_eq!(state, UpdateCheckUiState::UpToDate);
-    assert!(notice.is_none());
+    let mut state = UpdateCheckUiState::default();
+    state.complete(false, available_outcome());
+    assert!(
+        state
+            .complete(false, UpdateCheckOutcome::UpToDate)
+            .is_none()
+    );
+    assert!(state.release_notice.is_none());
+    assert!(state.available.is_none());
 }
 
 #[test]
-fn update_outcome_mapping_available_notifies_manual_and_automatic() {
+fn available_update_uses_a_separate_notice_for_both_check_modes() {
     let expected_url =
         HttpUrl::parse("https://github.com/dexter826/snapmob/releases/tag/v0.2.0").unwrap();
     for manual in [true, false] {
-        let (state, notice) = update_ui_for_check_outcome(manual, &available_outcome());
+        let mut state = UpdateCheckUiState::default();
+        assert!(state.complete(manual, available_outcome()).is_none());
         assert_eq!(
-            state,
-            UpdateCheckUiState::Available {
-                version: "0.2.0".to_owned(),
-                url: expected_url.clone(),
-            }
+            state.available.as_ref().map(|release| &release.html_url),
+            Some(&expected_url)
         );
-        let notice = notice.expect("available must always notify");
+        let notice = state.release_notice.expect("available must always notify");
         assert_eq!(notice.kind, NotificationKind::Info);
-        assert_eq!(
-            notice.message,
-            "SnapMOB 0.2.0 is available — open Settings to download"
-        );
+        assert_eq!(notice.message, "SnapMOB 0.2.0 is available");
     }
 }
 
 #[test]
 fn update_outcome_mapping_manual_failed_notifies_error() {
-    let (state, notice) = update_ui_for_check_outcome(true, &UpdateCheckOutcome::Failed);
-    assert_eq!(state, UpdateCheckUiState::Failed);
+    let mut state = UpdateCheckUiState::default();
+    let notice = state.complete(true, UpdateCheckOutcome::Failed);
     let notice = notice.expect("manual failure must notify");
     assert_eq!(notice.kind, NotificationKind::Error);
+    assert_eq!(notice.message, "Couldn't check for updates.");
     assert_eq!(
-        notice.message,
-        "Could not check for updates. Check your connection."
+        state.status,
+        UpdateCheckStatus::Failed("Couldn't check for updates.")
     );
 }
 
 #[test]
-fn update_outcome_mapping_automatic_failed_is_silent() {
-    let (state, notice) = update_ui_for_check_outcome(false, &UpdateCheckOutcome::Failed);
-    assert_eq!(state, UpdateCheckUiState::Failed);
-    assert!(notice.is_none());
+fn automatic_update_notice_survives_a_failed_retry() {
+    let mut state = UpdateCheckUiState::default();
+    assert!(state.complete(false, available_outcome()).is_none());
+    assert!(state.complete(false, UpdateCheckOutcome::Failed).is_none());
+    assert_eq!(state.status, UpdateCheckStatus::Idle);
+    assert_eq!(
+        state
+            .available
+            .as_ref()
+            .map(|release| release.version_text.as_str()),
+        Some("0.2.0")
+    );
+    let notice = state
+        .complete(true, UpdateCheckOutcome::RateLimited)
+        .unwrap();
+    assert_eq!(
+        notice.message,
+        "Couldn't check for updates. Try again later."
+    );
+    assert!(state.available.is_some());
+    assert_eq!(state.release_notice.unwrap().kind, NotificationKind::Info);
 }

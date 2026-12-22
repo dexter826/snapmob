@@ -7,7 +7,9 @@ use std::rc::Rc;
 use gpui::{App, Entity, Window, prelude::*};
 use gpui_component::input::InputState;
 use snapmob_core::config::{BackdropMode, Config, ThemeMode};
-use snapmob_core::domain::HttpUrl;
+use snapmob_core::services::{LatestRelease, UpdateCheckOutcome, cached_update_release};
+
+use crate::coordinator::UiNotification;
 
 pub use render::render_settings_view;
 pub use validation::{append_excluded_app, parse_positive_setting};
@@ -35,6 +37,8 @@ pub const MAX_IMAGE_MB_PRESETS: [(u32, &str); 5] = [
     (100, "100 MB"),
 ];
 
+const UP_TO_DATE_MESSAGE: &str = "You're up to date.";
+
 pub type SettingsActionCallback = Rc<dyn Fn(SettingsAction, &mut Window, &mut App)>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,17 +63,62 @@ pub enum SettingsAction {
     OpenClearHistoryConfirm,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum UpdateCheckUiState {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UpdateCheckStatus {
+    #[default]
     Idle,
-    Checking,
+    Checking {
+        manual: bool,
+    },
     UpToDate,
-    Failed,
-    Available { version: String, url: HttpUrl },
+    Failed(&'static str),
+}
+
+#[derive(Default)]
+pub struct UpdateCheckUiState {
+    pub status: UpdateCheckStatus,
+    pub available: Option<LatestRelease>,
+    pub release_notice: Option<UiNotification>,
+}
+
+impl UpdateCheckUiState {
+    pub fn complete(
+        &mut self,
+        manual: bool,
+        outcome: UpdateCheckOutcome,
+    ) -> Option<UiNotification> {
+        self.status = UpdateCheckStatus::Idle;
+        let error = match outcome {
+            UpdateCheckOutcome::UpToDate => {
+                self.available = None;
+                self.release_notice = None;
+                if manual {
+                    self.status = UpdateCheckStatus::UpToDate;
+                }
+                return manual.then(|| UiNotification::info(UP_TO_DATE_MESSAGE));
+            }
+            UpdateCheckOutcome::Available(release) => {
+                self.release_notice = Some(UiNotification::info(format!(
+                    "SnapMOB {} is available",
+                    release.version_text
+                )));
+                self.available = Some(release);
+                return None;
+            }
+            UpdateCheckOutcome::Failed => "Couldn't check for updates.",
+            UpdateCheckOutcome::RateLimited => "Couldn't check for updates. Try again later.",
+            UpdateCheckOutcome::ReleaseUnavailable => "Couldn't find update information.",
+        };
+        if manual {
+            self.status = UpdateCheckStatus::Failed(error);
+            return Some(UiNotification::error(error));
+        }
+        None
+    }
 }
 
 pub struct SettingsPanelState {
-    pub update_status: UpdateCheckUiState,
+    pub updates: UpdateCheckUiState,
     pub is_recording_hotkey: bool,
     pub hotkey_error: Option<String>,
     pub excluded_app_input: Entity<InputState>,
@@ -98,7 +147,14 @@ impl SettingsPanelState {
         });
 
         Self {
-            update_status: UpdateCheckUiState::Idle,
+            updates: UpdateCheckUiState {
+                available: config
+                    .system
+                    .available_update_version
+                    .as_deref()
+                    .and_then(|saved| cached_update_release(saved, env!("CARGO_PKG_VERSION"))),
+                ..UpdateCheckUiState::default()
+            },
             is_recording_hotkey: false,
             hotkey_error: None,
             excluded_app_input,

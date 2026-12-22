@@ -5550,6 +5550,7 @@ dependencies = [
 name = "snapmob-core"
 version = "0.1.0"
 dependencies = [
+ "async-channel 2.5.0",
  "atomicwrites",
  "chrono",
  "crossbeam-channel",
@@ -5570,14 +5571,19 @@ dependencies = [
 name = "snapmob-platform"
 version = "0.1.0"
 dependencies = [
+ "async-channel 2.5.0",
  "crossbeam-channel",
+ "futures-lite 2.7.0",
  "image",
  "parking_lot",
  "raw-window-handle",
+ "serde_json",
  "snapmob-core",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "windows 0.61.3",
+ "zed-reqwest",
  "zeroize",
 ]
 

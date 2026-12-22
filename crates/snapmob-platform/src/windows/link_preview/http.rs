@@ -37,17 +37,17 @@ const MAX_LOCATION_HEADER_BYTES: u32 = 16 * 1024;
 const READ_CHUNK_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReadLimitMode {
+pub(super) enum ReadLimitMode {
     Truncate,
     Reject,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct FetchSpec<'a> {
-    pub(crate) max_bytes: usize,
-    pub(crate) limit_mode: ReadLimitMode,
-    pub(crate) max_redirects: usize,
-    pub(crate) accept_header: &'a str,
+pub(super) struct FetchSpec<'a> {
+    pub(super) max_bytes: usize,
+    pub(super) limit_mode: ReadLimitMode,
+    pub(super) max_redirects: usize,
+    pub(super) accept_header: &'a str,
 }
 
 enum HopOutcome {
@@ -55,7 +55,7 @@ enum HopOutcome {
     Redirect(String),
 }
 
-pub(crate) fn fetch_https_bytes(
+pub(super) fn fetch_https_bytes(
     inflight: &Mutex<Option<Arc<CallbackContext>>>,
     session: &OwnedHinternet,
     url: &HttpUrl,

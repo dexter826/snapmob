@@ -47,6 +47,7 @@ impl Default for Config {
                 launch_at_startup: false,
                 check_for_updates: true,
                 last_update_check_unix_ms: 0,
+                available_update_version: None,
             },
         }
     }
@@ -132,7 +133,7 @@ const fn default_check_for_updates() -> bool {
     true
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SystemConfig {
     pub launch_at_startup: bool,
@@ -140,6 +141,8 @@ pub struct SystemConfig {
     pub check_for_updates: bool,
     #[serde(default)]
     pub last_update_check_unix_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_update_version: Option<String>,
 }
 
 fn serialize_apps<S: serde::Serializer>(

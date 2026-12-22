@@ -7,7 +7,7 @@ use crate::{
     ui::{
         components::{confirm_dialog::ConfirmDialogKind, hotkey_recorder::default_win_v_chord},
         views::settings::{
-            SettingsAction, UpdateCheckUiState, append_excluded_app, parse_positive_setting,
+            SettingsAction, UpdateCheckStatus, append_excluded_app, parse_positive_setting,
         },
     },
 };
@@ -58,21 +58,20 @@ impl MainPopupView {
                 });
             }
             SettingsAction::ToggleCheckForUpdates => {
-                self.update_config(cx, |cfg| {
-                    cfg.system.check_for_updates = !cfg.system.check_for_updates;
-                });
+                (self.send_command)(UiCommand::SetAutomaticUpdateChecks(
+                    !self.config.system.check_for_updates,
+                ));
             }
             SettingsAction::CheckForUpdates => {
-                self.settings_state.update_status = UpdateCheckUiState::Checking;
+                self.settings_state.updates.status = UpdateCheckStatus::Checking { manual: true };
                 (self.send_command)(UiCommand::CheckForUpdates { manual: true });
                 cx.notify();
             }
             SettingsAction::OpenReleasePage => {
-                if let UpdateCheckUiState::Available { url, .. } =
-                    &self.settings_state.update_status
-                {
-                    let url = url.clone();
-                    (self.send_command)(UiCommand::OpenUrl { url });
+                if let Some(release) = &self.settings_state.updates.available {
+                    (self.send_command)(UiCommand::OpenUrl {
+                        url: release.html_url.clone(),
+                    });
                 }
             }
             SettingsAction::ToggleRecordHotkey => {

@@ -35,7 +35,7 @@ pub(super) const SSRF_CALLBACK_FLAGS: u32 =
 pub(super) type HINTERNET = *mut c_void;
 
 /// RAII owner for a `WinHTTP` `HINTERNET` session or connection handle.
-pub(crate) struct OwnedHinternet(HINTERNET);
+pub(super) struct OwnedHinternet(HINTERNET);
 
 impl OwnedHinternet {
     /// # Safety
@@ -58,7 +58,7 @@ impl Drop for OwnedHinternet {
     }
 }
 
-pub(crate) fn open_session(user_agent: &str) -> Option<OwnedHinternet> {
+pub(super) fn open_session(user_agent: &str) -> Option<OwnedHinternet> {
     let agent = HSTRING::from(user_agent);
     // SAFETY: `agent` is a valid NUL-terminated UTF-16 string; `WINHTTP_ACCESS_TYPE_NO_PROXY`
     // prevents local/WPAD proxies from bypassing IP validation; synchronous mode (`dwflags = 0`).
@@ -88,7 +88,7 @@ pub(crate) fn open_session(user_agent: &str) -> Option<OwnedHinternet> {
 
 /// Thread-safe owner for a `WinHTTP` request handle that supports one-shot cancellation via
 /// `WinHttpCloseHandle` from either the status callback or another thread (`cancel_inflight`).
-pub(crate) struct ActiveRequest {
+pub(super) struct ActiveRequest {
     handle: Mutex<Option<HINTERNET>>,
 }
 
@@ -112,7 +112,7 @@ impl ActiveRequest {
         *self.handle.lock()
     }
 
-    pub(crate) fn close(&self) {
+    pub(super) fn close(&self) {
         let raw = self.handle.lock().take();
         if let Some(raw) = raw {
             // SAFETY: `raw` was uniquely owned and is closed at most once.
@@ -132,10 +132,10 @@ impl ActiveRequest {
     }
 }
 
-pub(crate) struct CallbackContext {
-    pub(crate) request: Arc<ActiveRequest>,
-    pub(crate) blocked: AtomicBool,
-    pub(crate) cancelled: AtomicBool,
+pub(super) struct CallbackContext {
+    pub(super) request: Arc<ActiveRequest>,
+    pub(super) blocked: AtomicBool,
+    pub(super) cancelled: AtomicBool,
 }
 
 impl CallbackContext {

@@ -17,7 +17,7 @@ use snapmob_core::{
     },
     ports::{
         BlobStore, BlobWrite, ClipboardEvent, DeletedClip, HistoryRepository, InsertError, NewClip,
-        PasteOutcome, RetentionEntry, UpdateReleaseFetcher,
+        PasteOutcome, RetentionEntry, UpdateFetchError, UpdateReleaseFetcher,
     },
     services::{ClipboardService, IngestOutcome, RetentionPolicy, UpdateCheckOutcome},
 };
@@ -625,9 +625,16 @@ impl FakeUpdateFetcher {
 }
 
 impl UpdateReleaseFetcher for FakeUpdateFetcher {
-    fn fetch_latest_release_json(&self, _cancel: &AtomicBool) -> Option<String> {
+    fn fetch_latest_release_json(
+        &self,
+        _cancel: &smol::channel::Receiver<()>,
+    ) -> Result<String, UpdateFetchError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.response.lock().unwrap().clone()
+        self.response
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(UpdateFetchError::Transport)
     }
 }
 
@@ -688,7 +695,7 @@ fn build_temp_worker_state_inner<'a>(
         filter: snapmob_core::domain::TypeFilter::All,
         retention: RetentionScheduler::new(Duration::from_secs(3600), DEFAULT_RETENTION_BURST_CAP),
         update_fetcher,
-        update_in_flight: false,
+        update_check: None,
         cmd_tx,
         events_tx,
         shutdown_rx,
@@ -1068,6 +1075,10 @@ fn manual_check_fetches_and_reports_available() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let reloaded = ConfigStore::load_or_recover(&config_path).unwrap().config;
     assert!(reloaded.system.last_update_check_unix_ms > 0);
+    assert_eq!(
+        reloaded.system.available_update_version.as_deref(),
+        Some("999.0.0")
+    );
 
     drop(worker);
     let _ = std::fs::remove_dir_all(&root);
@@ -1103,6 +1114,7 @@ fn automatic_check_skipped_within_interval() {
 
     worker.on_command(UiCommand::CheckForUpdates { manual: false });
 
+    assert!(worker.update_check.is_none());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(cmd_rx.try_recv().is_err());
     assert!(drain_update_completed(&events_rx).is_none());
@@ -1141,16 +1153,24 @@ fn automatic_check_skipped_when_toggle_off() {
 
     worker.on_command(UiCommand::CheckForUpdates { manual: false });
 
+    assert!(worker.update_check.is_none());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(cmd_rx.try_recv().is_err());
     assert!(drain_update_completed(&events_rx).is_none());
+
+    worker.on_command(UiCommand::CheckForUpdates { manual: true });
+    feed_next_finished(&mut worker, &cmd_rx);
+    assert!(matches!(
+        drain_update_completed(&events_rx),
+        Some((true, UpdateCheckOutcome::Available(_)))
+    ));
 
     drop(worker);
     let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
-fn automatic_check_runs_when_due() {
+fn automatic_check_recovers_after_clock_moves_back() {
     use snapmob_core::config::{Config, ConfigStore};
 
     let unique = format!("snapmob-upd4-{}-{}", std::process::id(), now_unix_ms());
@@ -1159,7 +1179,7 @@ fn automatic_check_runs_when_due() {
     let config_path = root.join("config.toml");
     std::fs::create_dir_all(&data_dir).expect("create temp data dir");
     let mut config = Config::default();
-    config.system.last_update_check_unix_ms = now_unix_ms() - 25_i64 * 60 * 60 * 1_000;
+    config.system.last_update_check_unix_ms = i64::MAX;
     ConfigStore::save_atomic(&config_path, &config).expect("save initial config");
 
     let (events_tx, events_rx) = bounded(64);
@@ -1190,7 +1210,7 @@ fn automatic_check_runs_when_due() {
 }
 
 #[test]
-fn second_manual_check_while_in_flight_does_not_refetch() {
+fn manual_check_joins_an_in_flight_automatic_check() {
     use snapmob_core::config::{Config, ConfigStore};
 
     let unique = format!("snapmob-upd5-{}-{}", std::process::id(), now_unix_ms());
@@ -1216,11 +1236,15 @@ fn second_manual_check_while_in_flight_does_not_refetch() {
         fetcher,
     );
 
+    worker.on_command(UiCommand::CheckForUpdates { manual: false });
     worker.on_command(UiCommand::CheckForUpdates { manual: true });
     worker.on_command(UiCommand::CheckForUpdates { manual: true });
     feed_next_finished(&mut worker, &cmd_rx);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert!(drain_update_completed(&events_rx).is_some());
+    assert!(matches!(
+        drain_update_completed(&events_rx),
+        Some((true, UpdateCheckOutcome::Available(_)))
+    ));
 
     worker.on_command(UiCommand::CheckForUpdates { manual: true });
     feed_next_finished(&mut worker, &cmd_rx);
@@ -1240,7 +1264,8 @@ fn failed_fetch_still_records_attempt_timestamp() {
     let data_dir = root.join("data");
     let config_path = root.join("config.toml");
     std::fs::create_dir_all(&data_dir).expect("create temp data dir");
-    let config = Config::default();
+    let mut config = Config::default();
+    config.system.available_update_version = Some("999.0.0".to_owned());
     ConfigStore::save_atomic(&config_path, &config).expect("save initial config");
 
     let (events_tx, events_rx) = bounded(64);
@@ -1267,6 +1292,10 @@ fn failed_fetch_still_records_attempt_timestamp() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let reloaded = ConfigStore::load_or_recover(&config_path).unwrap().config;
     assert!(reloaded.system.last_update_check_unix_ms > 0);
+    assert_eq!(
+        reloaded.system.available_update_version.as_deref(),
+        Some("999.0.0")
+    );
 
     drop(worker);
     let _ = std::fs::remove_dir_all(&root);
@@ -1284,7 +1313,8 @@ fn settings_save_after_update_check_preserves_last_check_timestamp() {
     let config = Config::default();
     ConfigStore::save_atomic(&config_path, &config).expect("save initial config");
     // Snapshot the config the way the UI layer holds it: timestamp still 0.
-    let stale_ui_config = config.clone();
+    let mut stale_ui_config = config.clone();
+    stale_ui_config.history.max_items = 1234;
 
     let (events_tx, events_rx) = bounded(64);
     let (_shutdown_tx, shutdown_rx) = bounded(1);
@@ -1302,20 +1332,69 @@ fn settings_save_after_update_check_preserves_last_check_timestamp() {
     worker.on_command(UiCommand::CheckForUpdates { manual: true });
     feed_next_finished(&mut worker, &cmd_rx);
     assert!(drain_update_completed(&events_rx).is_some());
-    assert!(worker.config.system.last_update_check_unix_ms > 0);
+    let checked_at = worker.config.system.last_update_check_unix_ms;
+    assert!(checked_at > 0);
+
+    worker.on_command(UiCommand::SetAutomaticUpdateChecks(false));
 
     // Any later Settings save carries the UI's stale full-config clone.
     worker.on_command(UiCommand::UpdateConfig(stale_ui_config));
 
-    assert!(
-        worker.config.system.last_update_check_unix_ms > 0,
-        "worker memory must keep the recorded attempt timestamp"
-    );
+    assert!(!worker.config.system.check_for_updates);
+    assert_eq!(worker.config.system.last_update_check_unix_ms, checked_at);
     let reloaded = ConfigStore::load_or_recover(&config_path).unwrap().config;
-    assert!(
-        reloaded.system.last_update_check_unix_ms > 0,
-        "config on disk must keep the recorded attempt timestamp"
+    assert!(!reloaded.system.check_for_updates);
+    assert_eq!(reloaded.history.max_items, 1234);
+    assert_eq!(reloaded.system.last_update_check_unix_ms, checked_at);
+
+    drop(worker);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn opting_out_cancels_an_automatic_check_without_publishing_its_release() {
+    use snapmob_core::config::Config;
+
+    struct CompletesAfterCancellation;
+    impl UpdateReleaseFetcher for CompletesAfterCancellation {
+        fn fetch_latest_release_json(
+            &self,
+            cancel: &smol::channel::Receiver<()>,
+        ) -> Result<String, UpdateFetchError> {
+            assert!(cancel.recv_blocking().is_err());
+            Ok(NEWER_RELEASE_JSON.to_owned())
+        }
+    }
+
+    let unique = format!(
+        "snapmob-update-opt-out-{}-{}",
+        std::process::id(),
+        now_unix_ms()
     );
+    let root = std::env::temp_dir().join(unique);
+    let data_dir = root.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let (events_tx, events_rx) = bounded(64);
+    let (_shutdown_tx, shutdown_rx) = bounded(1);
+    let shutdown_flag = AtomicBool::new(false);
+    let (mut worker, cmd_rx) = build_temp_worker_state_inner(
+        data_dir,
+        root.join("config.toml"),
+        Config::default(),
+        &events_tx,
+        &shutdown_rx,
+        &shutdown_flag,
+        Arc::new(CompletesAfterCancellation),
+    );
+
+    worker.on_command(UiCommand::CheckForUpdates { manual: false });
+    worker.on_command(UiCommand::SetAutomaticUpdateChecks(false));
+    feed_next_finished(&mut worker, &cmd_rx);
+    assert!(matches!(
+        drain_update_completed(&events_rx),
+        Some((false, UpdateCheckOutcome::Failed))
+    ));
+    assert!(worker.config.system.available_update_version.is_none());
 
     drop(worker);
     let _ = std::fs::remove_dir_all(&root);

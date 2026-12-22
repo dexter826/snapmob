@@ -1,9 +1,19 @@
 use snapmob_core::services::{
-    LatestRelease, UpdateCheckOutcome, parse_latest_release_json, parse_version_tag,
+    LatestRelease, UpdateCheckOutcome, cached_update_release, parse_latest_release_json,
+    parse_version_tag,
 };
 
 fn release_json(tag: &str, html_url: &str) -> String {
     format!(r#"{{"tag_name":"{tag}","html_url":"{html_url}"}}"#)
+}
+
+#[test]
+fn cached_release_is_only_restored_while_newer_than_the_installed_version() {
+    let release = cached_update_release("0.2.0", "0.1.0").unwrap();
+    assert_eq!(release.html_url.as_str(), RELEASE_URL);
+    assert!(cached_update_release("0.2.0", "0.2.0").is_none());
+    assert!(cached_update_release("0.2.0", "0.3.0").is_none());
+    assert!(cached_update_release("0.2.0/anything", "0.1.0").is_none());
 }
 
 const RELEASE_URL: &str = "https://github.com/dexter826/snapmob/releases/tag/v0.2.0";
@@ -98,6 +108,10 @@ fn non_github_html_url_reports_failed() {
         "https://evil.example.com/x",
         "https://github.com.evil.example.com/x",
         "https://www.github.com/x",
+        "https://github.com@evil.example.com/x",
+        "http://github.com/dexter826/snapmob/releases/tag/v0.2.0",
+        "https://github.com/another-owner/snapmob/releases/tag/v0.2.0",
+        "https://github.com/dexter826/snapmob/releases/tag/v0.3.0",
         "not a url",
     ] {
         assert_eq!(

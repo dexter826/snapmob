@@ -125,7 +125,7 @@ fn render_settings_header(
 
 pub(super) fn settings_card(
     title: &'static str,
-    subtitle: &'static str,
+    subtitle: Option<&'static str>,
     palette: &ThemePalette,
     content: impl IntoElement,
 ) -> impl IntoElement {
@@ -150,12 +150,14 @@ pub(super) fn settings_card(
                         .text_color(palette.text_primary)
                         .child(title),
                 )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(palette.text_muted)
-                        .child(subtitle),
-                ),
+                .when_some(subtitle, |el, text| {
+                    el.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(palette.text_muted)
+                            .child(text),
+                    )
+                }),
         )
         .child(content)
 }

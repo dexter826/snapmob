@@ -151,13 +151,13 @@ pub enum UiCommand {
     RequestImageThumbnails(Vec<BlobId>),
     RequestLinkFavicons(Vec<String>),
     UpdateConfig(Config),
+    SetAutomaticUpdateChecks(bool),
     CheckForUpdates {
         manual: bool,
     },
     /// Internal: delivered by the fetch thread through the same command
     /// channel so the coordinator clears its in-flight flag on its own loop.
     UpdateCheckFinished {
-        manual: bool,
         outcome: UpdateCheckOutcome,
     },
     #[cfg(test)]
@@ -216,6 +216,9 @@ pub enum UiEvent {
     },
     PauseChanged {
         is_paused: bool,
+    },
+    UpdateCheckStarted {
+        manual: bool,
     },
     UpdateCheckCompleted {
         manual: bool,

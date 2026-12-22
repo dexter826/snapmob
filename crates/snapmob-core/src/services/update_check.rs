@@ -1,4 +1,6 @@
-use crate::domain::{HttpUrl, extract_host_lowercase};
+use crate::domain::HttpUrl;
+
+const RELEASE_PAGE: &str = "https://github.com/dexter826/snapmob/releases/tag/";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LatestRelease {
@@ -11,6 +13,8 @@ pub enum UpdateCheckOutcome {
     UpToDate,
     Available(LatestRelease),
     Failed,
+    RateLimited,
+    ReleaseUnavailable,
 }
 
 /// Parses a `v<x>.<y>.<z>` release tag (leading `v` optional) into numeric
@@ -42,7 +46,7 @@ fn parse_segment(segment: &str) -> Option<u32> {
 
 /// Parses a GitHub latest-release JSON body and compares its `tag_name`
 /// against `current_version`. Any malformed input, missing field, or
-/// non-GitHub `html_url` host yields [`UpdateCheckOutcome::Failed`].
+/// mismatched release URL yields [`UpdateCheckOutcome::Failed`].
 #[must_use]
 pub fn parse_latest_release_json(body: &str, current_version: &str) -> UpdateCheckOutcome {
     parse_latest_release_json_inner(body, current_version).unwrap_or(UpdateCheckOutcome::Failed)
@@ -55,19 +59,33 @@ fn parse_latest_release_json_inner(
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
     let tag = value.get("tag_name")?.as_str()?;
     let url_text = value.get("html_url")?.as_str()?;
-    let tag_version = parse_version_tag(tag)?;
-    let current = parse_version_tag(current_version)?;
-    let html_url = HttpUrl::parse(url_text).ok()?;
-    if extract_host_lowercase(&html_url).as_deref() != Some("github.com") {
+    let tag_version = parse_version_tag(tag.strip_prefix('v')?)?;
+    let (major, minor, patch) = tag_version;
+    let version_text = format!("{major}.{minor}.{patch}");
+    if tag != format!("v{version_text}") || url_text != format!("{RELEASE_PAGE}{tag}") {
         return None;
     }
+    let current = parse_version_tag(current_version)?;
     if tag_version > current {
-        let (major, minor, patch) = tag_version;
         Some(UpdateCheckOutcome::Available(LatestRelease {
-            version_text: format!("{major}.{minor}.{patch}"),
-            html_url,
+            version_text,
+            html_url: HttpUrl::parse(url_text).ok()?,
         }))
     } else {
         Some(UpdateCheckOutcome::UpToDate)
     }
+}
+
+/// Restores a previously confirmed release only if it is still newer.
+#[must_use]
+pub fn cached_update_release(version: &str, current_version: &str) -> Option<LatestRelease> {
+    let (major, minor, patch) = parse_version_tag(version)?;
+    let version_text = format!("{major}.{minor}.{patch}");
+    if version != version_text || (major, minor, patch) <= parse_version_tag(current_version)? {
+        return None;
+    }
+    Some(LatestRelease {
+        html_url: HttpUrl::parse(&format!("{RELEASE_PAGE}v{version_text}")).ok()?,
+        version_text,
+    })
 }
