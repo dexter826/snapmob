@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <!-- Post-link application manifest embedded into snapmob.exe for PerMonitorV2 DPI and Common Controls v6. -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-    <assemblyIdentity type="win32" name="MOB.SnapMOB" version="0.1.0.0" processorArchitecture="amd64" />
+    <assemblyIdentity type="win32" name="MOB.SnapMOB" version="0.2.0.0" processorArchitecture="amd64" />
     <description>SnapMOB Clipboard History</description>
     <dependency>
         <dependentAssembly>
