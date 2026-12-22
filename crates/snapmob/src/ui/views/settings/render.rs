@@ -52,7 +52,12 @@ pub fn render_settings_view(
                 .child(render_retention_section(config, state, palette, on_action))
                 .child(render_appearance_section(config, palette, on_action))
                 .child(render_privacy_section(config, state, palette, on_action))
-                .child(render_system_section(config, state, palette, Rc::clone(on_action)))
+                .child(render_system_section(
+                    config,
+                    state,
+                    palette,
+                    Rc::clone(on_action),
+                ))
                 .child(render_danger_section(palette, Rc::clone(on_action))),
         )
 }

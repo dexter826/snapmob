@@ -1013,12 +1013,9 @@ fn test_catalog_populates_image_and_link_metadata_and_decodes_thumbnails() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-const NEWER_RELEASE_JSON: &str =
-    r#"{"tag_name":"v999.0.0","html_url":"https://github.com/dexter826/snapmob/releases/tag/v999.0.0"}"#;
+const NEWER_RELEASE_JSON: &str = r#"{"tag_name":"v999.0.0","html_url":"https://github.com/dexter826/snapmob/releases/tag/v999.0.0"}"#;
 
-fn drain_update_completed(
-    events_rx: &Receiver<UiEvent>,
-) -> Option<(bool, UpdateCheckOutcome)> {
+fn drain_update_completed(events_rx: &Receiver<UiEvent>) -> Option<(bool, UpdateCheckOutcome)> {
     let mut found = None;
     while let Ok(event) = events_rx.try_recv() {
         if let UiEvent::UpdateCheckCompleted { manual, outcome } = event {
@@ -1065,14 +1062,11 @@ fn manual_check_fetches_and_reports_available() {
     worker.on_command(UiCommand::CheckForUpdates { manual: true });
     feed_next_finished(&mut worker, &cmd_rx);
 
-    let (manual, outcome) =
-        drain_update_completed(&events_rx).expect("update completion event");
+    let (manual, outcome) = drain_update_completed(&events_rx).expect("update completion event");
     assert!(manual);
     assert!(matches!(outcome, UpdateCheckOutcome::Available(_)));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    let reloaded = ConfigStore::load_or_recover(&config_path)
-        .unwrap()
-        .config;
+    let reloaded = ConfigStore::load_or_recover(&config_path).unwrap().config;
     assert!(reloaded.system.last_update_check_unix_ms > 0);
 
     drop(worker);
@@ -1186,8 +1180,7 @@ fn automatic_check_runs_when_due() {
     worker.on_command(UiCommand::CheckForUpdates { manual: false });
     feed_next_finished(&mut worker, &cmd_rx);
 
-    let (manual, outcome) =
-        drain_update_completed(&events_rx).expect("update completion event");
+    let (manual, outcome) = drain_update_completed(&events_rx).expect("update completion event");
     assert!(!manual);
     assert!(matches!(outcome, UpdateCheckOutcome::Available(_)));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -1268,14 +1261,11 @@ fn failed_fetch_still_records_attempt_timestamp() {
     worker.on_command(UiCommand::CheckForUpdates { manual: true });
     feed_next_finished(&mut worker, &cmd_rx);
 
-    let (manual, outcome) =
-        drain_update_completed(&events_rx).expect("update completion event");
+    let (manual, outcome) = drain_update_completed(&events_rx).expect("update completion event");
     assert!(manual);
     assert_eq!(outcome, UpdateCheckOutcome::Failed);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    let reloaded = ConfigStore::load_or_recover(&config_path)
-        .unwrap()
-        .config;
+    let reloaded = ConfigStore::load_or_recover(&config_path).unwrap().config;
     assert!(reloaded.system.last_update_check_unix_ms > 0);
 
     drop(worker);

@@ -14,8 +14,7 @@ use crate::windows::link_preview::{
     CallbackContext, FetchSpec, ReadLimitMode, fetch_https_bytes, open_session,
 };
 
-const LATEST_RELEASE_URL: &str =
-    "https://api.github.com/repos/dexter826/snapmob/releases/latest";
+const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/dexter826/snapmob/releases/latest";
 const MAX_RELEASE_BYTES: usize = 256 * 1024;
 const FETCH_DEADLINE: Duration = Duration::from_secs(8);
 const ACCEPT_HEADER: &str = "application/vnd.github+json";

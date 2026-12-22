@@ -66,16 +66,16 @@ fn rate_limit_body_reports_failed() {
 
 #[test]
 fn malformed_bodies_report_failed() {
-    assert_eq!(parse_latest_release_json("", "0.1.0"), UpdateCheckOutcome::Failed);
+    assert_eq!(
+        parse_latest_release_json("", "0.1.0"),
+        UpdateCheckOutcome::Failed
+    );
     assert_eq!(
         parse_latest_release_json("[]", "0.1.0"),
         UpdateCheckOutcome::Failed
     );
     assert_eq!(
-        parse_latest_release_json(
-            &release_json("", RELEASE_URL),
-            "0.1.0"
-        ),
+        parse_latest_release_json(&release_json("", RELEASE_URL), "0.1.0"),
         UpdateCheckOutcome::Failed
     );
     assert_eq!(
@@ -83,10 +83,7 @@ fn malformed_bodies_report_failed() {
         UpdateCheckOutcome::Failed
     );
     assert_eq!(
-        parse_latest_release_json(
-            &release_json("v0.2.x", RELEASE_URL),
-            "0.1.0"
-        ),
+        parse_latest_release_json(&release_json("v0.2.x", RELEASE_URL), "0.1.0"),
         UpdateCheckOutcome::Failed
     );
     assert_eq!(

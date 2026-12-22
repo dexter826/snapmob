@@ -24,7 +24,10 @@ use snapmob_core::{
     ports::LinkPreviewFetcher,
 };
 
-use self::{decode::{decode_favicon_32, decode_og_image_bounded}, session::OwnedHinternet};
+use self::{
+    decode::{decode_favicon_32, decode_og_image_bounded},
+    session::OwnedHinternet,
+};
 
 pub(crate) use self::{
     http::{FetchSpec, ReadLimitMode, fetch_https_bytes},

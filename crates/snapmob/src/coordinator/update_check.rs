@@ -25,9 +25,7 @@ impl WorkerState<'_> {
         let now = now_unix_ms();
         if !manual {
             let last = self.config.system.last_update_check_unix_ms.max(0);
-            if !self.config.system.check_for_updates
-                || now - last < UPDATE_CHECK_INTERVAL_MS
-            {
+            if !self.config.system.check_for_updates || now - last < UPDATE_CHECK_INTERVAL_MS {
                 return;
             }
         }

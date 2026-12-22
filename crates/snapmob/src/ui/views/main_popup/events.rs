@@ -13,11 +13,11 @@ use crate::{
     coordinator::{
         AppStateSnapshot, LinkPreviewRender, NotificationKind, UiCommand, UiEvent, UiNotification,
     },
-    ui::views::settings::UpdateCheckUiState,
     ui::components::{
         clip_list::scroll_target_for_row,
         preview_pane::{ImagePreviewState, MAX_TEXT_PREVIEW_BYTES},
     },
+    ui::views::settings::UpdateCheckUiState,
 };
 
 fn truncate_utf8_preview(text: &str, max_bytes: usize) -> (&str, bool) {
@@ -224,7 +224,9 @@ impl MainPopupView {
                 self.is_paused = is_paused;
                 cx.notify();
             }
-            UiEvent::UpdateCheckCompleted { manual, outcome } => self.handle_update_check_completed(manual, &outcome, cx),
+            UiEvent::UpdateCheckCompleted { manual, outcome } => {
+                self.handle_update_check_completed(manual, &outcome, cx)
+            }
             UiEvent::Notification(notice) => {
                 self.set_notification(notice, cx);
             }

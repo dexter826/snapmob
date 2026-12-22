@@ -13,8 +13,8 @@ use snapmob_core::{
     config::Config,
     domain::{BlobId, TypeFilter},
     ports::{
-        ClipboardEvent, ClipboardWatcher, HistoryRepository, HotkeyBackendKind, StartupManager as _,
-        UpdateReleaseFetcher,
+        ClipboardEvent, ClipboardWatcher, HistoryRepository, HotkeyBackendKind,
+        StartupManager as _, UpdateReleaseFetcher,
     },
     services::{ClipboardService, RetentionPolicy},
 };
