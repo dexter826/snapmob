@@ -176,13 +176,7 @@ impl MainPopupView {
                 request_id,
                 blob_id,
             } => {
-                if !self.popup_visible || request_id != self.selection_request_id {
-                    return;
-                }
-                if self.selected_image_matches(&blob_id) {
-                    self.replace_image_preview(ImagePreviewState::Failed, Some(window), cx);
-                    cx.notify();
-                }
+                self.handle_preview_failed(request_id, &blob_id, window, cx);
             }
             UiEvent::ImageThumbnailLoaded { blob_id, image } => {
                 self.cache_image_thumbnail(blob_id, image, Some(window), cx);
@@ -225,11 +219,27 @@ impl MainPopupView {
                 cx.notify();
             }
             UiEvent::UpdateCheckCompleted { manual, outcome } => {
-                self.handle_update_check_completed(manual, &outcome, cx)
+                self.handle_update_check_completed(manual, &outcome, cx);
             }
             UiEvent::Notification(notice) => {
                 self.set_notification(notice, cx);
             }
+        }
+    }
+
+    fn handle_preview_failed(
+        &mut self,
+        request_id: u64,
+        blob_id: &BlobId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.popup_visible || request_id != self.selection_request_id {
+            return;
+        }
+        if self.selected_image_matches(blob_id) {
+            self.replace_image_preview(ImagePreviewState::Failed, Some(window), cx);
+            cx.notify();
         }
     }
 
