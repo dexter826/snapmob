@@ -55,7 +55,6 @@ pub struct MainPopupInit {
     pub config: Config,
     pub active_hotkey_backend: Option<HotkeyBackendKind>,
     pub system_is_dark: bool,
-    pub backdrop_active: bool,
     pub is_paused: bool,
     pub send_command: CommandSender,
     pub hide_and_send: HideCallback,
@@ -110,22 +109,15 @@ impl MediaCacheState {
 pub(super) struct AppearanceState {
     pub(super) config: AppearanceConfig,
     pub(super) system_is_dark: bool,
-    pub(super) backdrop_active: bool,
     pub(super) mono_font: &'static str,
     pub(super) palette: ThemePalette,
 }
 
 impl AppearanceState {
-    fn new(
-        config: AppearanceConfig,
-        system_is_dark: bool,
-        backdrop_active: bool,
-        mono_font: &'static str,
-    ) -> Self {
+    fn new(config: AppearanceConfig, system_is_dark: bool, mono_font: &'static str) -> Self {
         Self {
             config,
             system_is_dark,
-            backdrop_active,
             mono_font,
             palette: ThemePalette::resolve(config.theme, system_is_dark).with_mono_font(mono_font),
         }
@@ -137,15 +129,9 @@ impl AppearanceState {
             ThemePalette::resolve(config.theme, self.system_is_dark).with_mono_font(self.mono_font);
     }
 
-    pub(super) fn set_all(
-        &mut self,
-        config: AppearanceConfig,
-        system_is_dark: bool,
-        backdrop_active: bool,
-    ) {
+    pub(super) fn set_all(&mut self, config: AppearanceConfig, system_is_dark: bool) {
         self.config = config;
         self.system_is_dark = system_is_dark;
-        self.backdrop_active = backdrop_active;
         self.palette =
             ThemePalette::resolve(config.theme, system_is_dark).with_mono_font(self.mono_font);
     }
@@ -204,12 +190,8 @@ impl MainPopupView {
         );
 
         let mono_font = detect_mono_font(cx);
-        let appearance = AppearanceState::new(
-            init.config.appearance,
-            init.system_is_dark,
-            init.backdrop_active,
-            mono_font,
-        );
+        let appearance =
+            AppearanceState::new(init.config.appearance, init.system_is_dark, mono_font);
 
         Self {
             focus_handle,
@@ -339,11 +321,9 @@ impl MainPopupView {
         &mut self,
         appearance: AppearanceConfig,
         system_is_dark: bool,
-        backdrop_active: bool,
         cx: &mut Context<Self>,
     ) {
-        self.appearance
-            .set_all(appearance, system_is_dark, backdrop_active);
+        self.appearance.set_all(appearance, system_is_dark);
         cx.notify();
     }
 

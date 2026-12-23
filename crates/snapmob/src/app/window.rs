@@ -91,7 +91,6 @@ pub(super) fn open_popup_window(
                         config: initial_config,
                         active_hotkey_backend: initial_hotkey_backend,
                         system_is_dark: true,
-                        backdrop_active: false,
                         is_paused,
                         send_command,
                         hide_and_send,
@@ -223,7 +222,7 @@ fn apply_appearance_to_window(
             palette.apply_to_gpui_theme(backdrop_active, cx);
             let _ = popup_window.update(cx, |_, window, cx| {
                 popup_view.update(cx, |view, cx| {
-                    view.set_appearance(appearance, is_dark, backdrop_active, cx);
+                    view.set_appearance(appearance, is_dark, cx);
                 });
                 window.refresh();
             });

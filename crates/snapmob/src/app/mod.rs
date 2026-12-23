@@ -213,7 +213,7 @@ fn setup(boot: BootContext, cx: &mut AsyncApp) -> Result<()> {
         let _ = opened.window.update(cx, |_, window, cx| {
             opened.view.update(cx, |view, cx| {
                 view.attach_window_controller(Rc::clone(&opened.controller));
-                view.set_appearance(appearance, opened.system_is_dark, backdrop_active, cx);
+                view.set_appearance(appearance, opened.system_is_dark, cx);
             });
             window.refresh();
         });
