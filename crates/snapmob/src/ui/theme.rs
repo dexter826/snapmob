@@ -1,6 +1,6 @@
 use gpui::{App, Hsla, hsla};
 use gpui_component::{Theme, ThemeMode as GpuiThemeMode};
-use snapmob_core::config::ThemeMode;
+use snapmob_core::config::{BackdropMode, ThemeMode};
 
 pub const MONO_FONT_PRIMARY: &str = "Cascadia Mono";
 pub const MONO_FONT_FALLBACK: &str = "Consolas";
@@ -111,16 +111,18 @@ impl ThemePalette {
     }
 
     #[must_use]
-    pub fn window_surface(&self, backdrop_active: bool) -> Hsla {
-        if backdrop_active {
-            let alpha = if self.is_dark { 0.84 } else { 0.86 };
-            self.surface.opacity(alpha)
-        } else {
-            self.surface
-        }
+    pub fn window_surface(&self, backdrop: BackdropMode) -> Hsla {
+        let alpha = match (backdrop, self.is_dark) {
+            (BackdropMode::Solid, _) => return self.surface,
+            (BackdropMode::Mica, true) => 0.72,
+            (BackdropMode::Mica, false) => 0.80,
+            (BackdropMode::Acrylic, true) => 0.55,
+            (BackdropMode::Acrylic, false) => 0.68,
+        };
+        self.surface.opacity(alpha)
     }
 
-    pub fn apply_to_gpui_theme(&self, backdrop_active: bool, cx: &mut App) {
+    pub fn apply_to_gpui_theme(&self, backdrop: BackdropMode, cx: &mut App) {
         let gpui_mode = if self.is_dark {
             GpuiThemeMode::Dark
         } else {
@@ -128,7 +130,7 @@ impl ThemePalette {
         };
         Theme::change(gpui_mode, None, cx);
         let theme = Theme::global_mut(cx);
-        theme.background = self.window_surface(backdrop_active);
+        theme.background = self.window_surface(backdrop);
         theme.foreground = self.text_primary;
         theme.muted_foreground = self.text_muted;
         theme.border = self.border;
@@ -140,9 +142,28 @@ impl ThemePalette {
 
 #[cfg(test)]
 mod tests {
-    use snapmob_core::config::ThemeMode;
+    use snapmob_core::config::{BackdropMode, ThemeMode};
 
     use super::{MONO_FONT_FALLBACK, MONO_FONT_PRIMARY, ThemePalette, resolve_mono_font};
+
+    #[test]
+    fn test_window_surface_opacity_follows_backdrop_material() {
+        let dark = ThemePalette::dark();
+        assert!((dark.window_surface(BackdropMode::Solid).a - 1.0).abs() < 1e-6);
+        let dark_mica = dark.window_surface(BackdropMode::Mica);
+        let dark_acrylic = dark.window_surface(BackdropMode::Acrylic);
+        assert!((dark_mica.a - 0.72).abs() < 1e-6);
+        assert!((dark_acrylic.a - 0.55).abs() < 1e-6);
+        assert!(dark_acrylic.a < dark_mica.a);
+
+        let light = ThemePalette::light();
+        let light_mica = light.window_surface(BackdropMode::Mica);
+        let light_acrylic = light.window_surface(BackdropMode::Acrylic);
+        assert!((light_mica.a - 0.80).abs() < 1e-6);
+        assert!((light_acrylic.a - 0.68).abs() < 1e-6);
+        assert!(dark_mica.a < light_mica.a);
+        assert!(dark_acrylic.a < light_acrylic.a);
+    }
 
     #[test]
     fn test_theme_resolution_dark_light_system() {

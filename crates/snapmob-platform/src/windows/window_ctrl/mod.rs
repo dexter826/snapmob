@@ -8,11 +8,14 @@ mod theme_watcher;
 #[cfg(test)]
 mod tests;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crossbeam_channel::Receiver;
 use raw_window_handle::{RawWindowHandle, WindowHandle};
-use snapmob_core::{config::AppearanceConfig, ports::WindowController as WindowControllerPort};
+use snapmob_core::{
+    config::{AppearanceConfig, BackdropMode},
+    ports::WindowController as WindowControllerPort,
+};
 use windows::{
     Win32::{
         Foundation::{ERROR_SUCCESS, GetLastError, HWND, SetLastError},
@@ -114,12 +117,28 @@ impl OverlayGuard {
     }
 }
 
+const fn encode_backdrop(mode: BackdropMode) -> u8 {
+    match mode {
+        BackdropMode::Solid => 0,
+        BackdropMode::Mica => 1,
+        BackdropMode::Acrylic => 2,
+    }
+}
+
+const fn decode_backdrop(code: u8) -> BackdropMode {
+    match code {
+        1 => BackdropMode::Mica,
+        2 => BackdropMode::Acrylic,
+        _ => BackdropMode::Solid,
+    }
+}
+
 /// Full Task 6 multi-monitor, DPI-aware, DWM backdrop and system-theme [`WindowControllerPort`]
 /// implementation for the `SnapMOB` popup window.
 pub struct WinWindowController {
     hwnd: HWND,
     logical_size: (i32, i32),
-    backdrop_active: AtomicBool,
+    effective_backdrop: AtomicU8,
     overlay_guard: OverlayGuard,
     theme_watcher: ThemeWatcher,
 }
@@ -156,7 +175,7 @@ impl WinWindowController {
         Ok(Self {
             hwnd,
             logical_size,
-            backdrop_active: AtomicBool::new(false),
+            effective_backdrop: AtomicU8::new(encode_backdrop(BackdropMode::Solid)),
             overlay_guard: OverlayGuard::default(),
             theme_watcher,
         })
@@ -179,11 +198,11 @@ impl WinWindowController {
         })
     }
 
-    /// Returns whether DWM Mica/Acrylic backdrop is currently active (used by GPUI to choose
-    /// transparent vs solid window background alpha).
+    /// Returns the effective DWM backdrop currently applied (used by GPUI to choose the window
+    /// surface opacity for the active material).
     #[must_use]
-    pub fn backdrop_active(&self) -> bool {
-        self.backdrop_active.load(Ordering::Acquire)
+    pub fn effective_backdrop(&self) -> BackdropMode {
+        decode_backdrop(self.effective_backdrop.load(Ordering::Acquire))
     }
 
     /// Marks an in-app overlay (Settings / confirmation modal) as open or closed to guard
@@ -200,18 +219,19 @@ impl WinWindowController {
 
     /// Applies DWM dark/light frame, rounded corners, and system backdrop according to
     /// `appearance`, falling back gracefully to solid if DWM backdrop or Windows transparency
-    /// is unavailable. Returns whether a translucent DWM backdrop is active.
+    /// is unavailable. Returns the effective backdrop that was applied.
     ///
     /// # Errors
     /// Returns [`PlatformError::InvalidWindowHandle`] if the window is no longer valid on this thread.
     pub fn apply_theme_and_backdrop(
         &self,
         appearance: AppearanceConfig,
-    ) -> Result<bool, PlatformError> {
+    ) -> Result<BackdropMode, PlatformError> {
         let hwnd = self.live_hwnd()?;
-        let active = apply_dwm_theme_and_backdrop(hwnd, appearance);
-        self.backdrop_active.store(active, Ordering::Release);
-        Ok(active)
+        let effective = apply_dwm_theme_and_backdrop(hwnd, appearance);
+        self.effective_backdrop
+            .store(encode_backdrop(effective), Ordering::Release);
+        Ok(effective)
     }
 }
 

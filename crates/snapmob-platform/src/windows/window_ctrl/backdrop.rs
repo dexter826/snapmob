@@ -86,7 +86,10 @@ fn read_system_transparency_enabled() -> Result<bool, PlatformError> {
     }
 }
 
-pub(super) fn apply_dwm_theme_and_backdrop(hwnd: HWND, appearance: AppearanceConfig) -> bool {
+pub(super) fn apply_dwm_theme_and_backdrop(
+    hwnd: HWND,
+    appearance: AppearanceConfig,
+) -> BackdropMode {
     let is_dark = match appearance.theme {
         ThemeMode::Dark => true,
         ThemeMode::Light => false,
@@ -138,13 +141,15 @@ pub(super) fn apply_dwm_theme_and_backdrop(hwnd: HWND, appearance: AppearanceCon
                 )
                 .is_ok()
         };
-        if !ok {
+        if ok {
+            appearance.backdrop
+        } else {
             reset_solid_backdrop(hwnd);
+            BackdropMode::Solid
         }
-        ok
     } else {
         reset_solid_backdrop(hwnd);
-        false
+        BackdropMode::Solid
     }
 }
 

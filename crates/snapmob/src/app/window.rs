@@ -213,13 +213,13 @@ fn apply_appearance_to_window(
     cx: &mut App,
 ) {
     cx.spawn(async move |cx| {
-        let backdrop_active = controller
+        let effective_backdrop = controller
             .apply_theme_and_backdrop(appearance)
-            .unwrap_or_else(|_| controller.backdrop_active());
+            .unwrap_or_else(|_| controller.effective_backdrop());
         let _ = cx.update(|cx| {
             let palette =
                 ThemePalette::resolve(appearance.theme, is_dark).with_mono_font(mono_font);
-            palette.apply_to_gpui_theme(backdrop_active, cx);
+            palette.apply_to_gpui_theme(effective_backdrop, cx);
             let _ = popup_window.update(cx, |_, window, cx| {
                 popup_view.update(cx, |view, cx| {
                     view.set_appearance(appearance, is_dark, cx);
