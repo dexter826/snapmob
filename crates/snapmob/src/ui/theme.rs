@@ -45,6 +45,8 @@ pub struct ThemePalette {
     pub backdrop: BackdropMode,
     pub surface: Hsla,
     pub surface_elevated: Hsla,
+    /// Opaque surface for floating overlays above app content (menus, popovers, dialogs).
+    pub surface_overlay: Hsla,
     pub surface_subtle: Hsla,
     pub border: Hsla,
     pub text_primary: Hsla,
@@ -110,6 +112,7 @@ impl ThemePalette {
             backdrop: BackdropMode::Solid,
             surface: hsla(225.0 / 360.0, 0.14, 0.11, 1.0),
             surface_elevated: elevated_base(true),
+            surface_overlay: elevated_base(true),
             surface_subtle: hsla(225.0 / 360.0, 0.12, 0.18, 0.65),
             border: hsla(225.0 / 360.0, 0.12, 1.0, 0.09),
             text_primary: hsla(220.0 / 360.0, 0.16, 0.94, 1.0),
@@ -134,6 +137,7 @@ impl ThemePalette {
             backdrop: BackdropMode::Solid,
             surface: hsla(220.0 / 360.0, 0.20, 0.97, 1.0),
             surface_elevated: elevated_base(false),
+            surface_overlay: elevated_base(false),
             surface_subtle: hsla(220.0 / 360.0, 0.14, 0.89, 0.70),
             border: hsla(225.0 / 360.0, 0.16, 0.14, 0.11),
             text_primary: hsla(224.0 / 360.0, 0.24, 0.13, 1.0),
@@ -235,6 +239,41 @@ mod tests {
         let acrylic_bleed =
             1.0 - (dark_acrylic.window_surface().a + dark_acrylic.surface_elevated.a);
         assert!(acrylic_bleed > mica_bleed);
+    }
+
+    #[test]
+    fn test_overlay_surface_stays_opaque_for_all_materials() {
+        for use_dark in [true, false] {
+            let solid = ThemePalette::resolve(
+                if use_dark {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                },
+                !use_dark,
+                BackdropMode::Solid,
+            );
+            for backdrop in [
+                BackdropMode::Solid,
+                BackdropMode::Mica,
+                BackdropMode::Acrylic,
+            ] {
+                let palette = ThemePalette::resolve(
+                    if use_dark {
+                        ThemeMode::Dark
+                    } else {
+                        ThemeMode::Light
+                    },
+                    !use_dark,
+                    backdrop,
+                );
+                assert!(
+                    (palette.surface_overlay.a - 1.0).abs() < 1e-6,
+                    "floating overlays must stay opaque so content beneath cannot bleed through"
+                );
+                assert_eq!(palette.surface_overlay, solid.surface_overlay);
+            }
+        }
     }
 
     #[test]

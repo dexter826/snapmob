@@ -173,7 +173,7 @@ pub fn render_confirm_dialog(
                 .w(px(460.0))
                 .p(px(20.0))
                 .rounded(px(10.0))
-                .bg(palette.surface_elevated)
+                .bg(palette.surface_overlay)
                 .border_1()
                 .border_color(palette.border)
                 .shadow_lg()

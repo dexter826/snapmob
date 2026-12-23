@@ -362,7 +362,7 @@ pub fn render_action_panel(
                 .right(px(12.0))
                 .w(px(300.0))
                 .rounded(px(9.0))
-                .bg(palette.surface_elevated)
+                .bg(palette.surface_overlay)
                 .border_1()
                 .border_color(palette.border)
                 .shadow_lg()
