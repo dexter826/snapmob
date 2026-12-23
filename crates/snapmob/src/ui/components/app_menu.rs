@@ -121,7 +121,7 @@ pub fn render_app_menu(
                 .w(px(236.0))
                 .p(px(6.0))
                 .rounded(px(9.0))
-                .bg(palette.surface_elevated)
+                .bg(palette.surface_overlay)
                 .border_1()
                 .border_color(palette.border)
                 .shadow_lg()

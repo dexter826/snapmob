@@ -12,7 +12,7 @@ use crossbeam_channel::Receiver;
 use gpui::{App, Application, AsyncApp, Entity, Global, WindowHandle};
 use gpui_component::Root;
 use snapmob_core::{
-    config::{AppearanceConfig, Config, ConfigSource, ConfigStore},
+    config::{AppearanceConfig, BackdropMode, Config, ConfigSource, ConfigStore},
     ports::{HotkeyBackendKind, HotkeyEvent, HotkeyManager as _, WindowController as _},
 };
 use snapmob_platform::{
@@ -198,22 +198,23 @@ fn setup(boot: BootContext, cx: &mut AsyncApp) -> Result<()> {
     })??;
 
     // Native DWM/style calls run outside cx.update to avoid re-entrant GPUI callbacks.
-    let backdrop_active = opened
+    let effective_backdrop = opened
         .controller
         .apply_theme_and_backdrop(appearance)
-        .unwrap_or(false);
+        .unwrap_or(BackdropMode::Solid);
 
     let theme_changes = opened.controller.system_theme_changes().clone();
     cx.update(|cx| -> Result<()> {
         let mono_font = detect_mono_font(cx);
-        let palette = ThemePalette::resolve(appearance.theme, opened.system_is_dark)
-            .with_mono_font(mono_font);
-        palette.apply_to_gpui_theme(backdrop_active, cx);
+        let palette =
+            ThemePalette::resolve(appearance.theme, opened.system_is_dark, effective_backdrop)
+                .with_mono_font(mono_font);
+        palette.apply_to_gpui_theme(cx);
 
         let _ = opened.window.update(cx, |_, window, cx| {
             opened.view.update(cx, |view, cx| {
                 view.attach_window_controller(Rc::clone(&opened.controller));
-                view.set_appearance(appearance, opened.system_is_dark, backdrop_active, cx);
+                view.set_appearance(appearance, opened.system_is_dark, effective_backdrop, cx);
             });
             window.refresh();
         });

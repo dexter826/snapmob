@@ -1,7 +1,21 @@
+use snapmob_core::config::BackdropMode;
+
 use super::{
-    OverlayGuard, PlatformError, Rect, compute_centered_rect, confirm_foreground,
-    read_system_is_dark, theme_watcher::ThemeWatcher,
+    OverlayGuard, PlatformError, Rect, compute_centered_rect, confirm_foreground, decode_backdrop,
+    encode_backdrop, read_system_is_dark, theme_watcher::ThemeWatcher,
 };
+
+#[test]
+fn test_backdrop_codec_round_trips_all_modes() {
+    for mode in [
+        BackdropMode::Solid,
+        BackdropMode::Mica,
+        BackdropMode::Acrylic,
+    ] {
+        assert_eq!(decode_backdrop(encode_backdrop(mode)), mode);
+    }
+    assert_eq!(decode_backdrop(255), BackdropMode::Solid);
+}
 
 #[test]
 fn denied_foreground_hides_the_popup_and_returns_an_error() {

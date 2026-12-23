@@ -369,7 +369,6 @@ impl Render for MainPopupView {
         );
 
         let palette = self.appearance.palette;
-        let surface_bg = palette.window_surface(self.appearance.backdrop_active);
         let has_selection = self.list_state.selected_id().is_some();
         let show_actions =
             footer_shows_actions(self.overlay.active, self.overlay.confirm_return_to_settings);
@@ -408,7 +407,7 @@ impl Render for MainPopupView {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(surface_bg)
+            // Window surface is painted once by gpui-component Root through Theme.background.
             .text_color(palette.text_primary)
             .border_1()
             .border_color(palette.border)

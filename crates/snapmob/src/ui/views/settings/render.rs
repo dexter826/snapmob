@@ -197,7 +197,7 @@ pub(super) fn render_numeric_setting_row(
                                 .h(px(28.0))
                                 .px(px(6.0))
                                 .rounded(px(6.0))
-                                .bg(palette.surface)
+                                .bg(palette.surface_control)
                                 .border_1()
                                 .border_color(palette.border)
                                 .flex()
@@ -259,7 +259,7 @@ pub(super) fn option_chip(
         .bg(if is_active {
             palette.selection_bg
         } else {
-            palette.surface
+            palette.surface_control
         })
         .border_1()
         .border_color(if is_active {
@@ -301,7 +301,7 @@ pub(super) fn toggle_row(
         .px(px(10.0))
         .py(px(8.0))
         .rounded(px(6.0))
-        .bg(palette.surface)
+        .bg(palette.surface_control)
         .border_1()
         .border_color(palette.border)
         .cursor_pointer()

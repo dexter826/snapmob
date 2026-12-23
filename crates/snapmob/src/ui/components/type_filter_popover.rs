@@ -94,7 +94,7 @@ pub fn render_type_filter_popover(
                 .w(px(196.0))
                 .p(px(6.0))
                 .rounded(px(8.0))
-                .bg(palette.surface_elevated)
+                .bg(palette.surface_overlay)
                 .border_1()
                 .border_color(palette.border)
                 .shadow_lg()
