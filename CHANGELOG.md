@@ -4,6 +4,12 @@ All notable changes to SnapMOB are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- Mica, Acrylic and Solid backdrop modes now render as distinct materials instead of all appearing opaque: the window surface is painted once by `Root` and the effective DWM backdrop is modelled end-to-end, with fallback to opaque Solid when transparency is unavailable.
+- Settings cards, footer, preview/metadata panes and controls now follow the active backdrop as frosted glass instead of flat dark blocks; floating menus, popovers and dialogs stay opaque so content beneath cannot bleed through.
+
 ## [0.2.0] - 2026-12-22
 
 ### Added
