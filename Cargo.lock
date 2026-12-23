@@ -5528,7 +5528,7 @@ checksum = "dd538fb6910ac1099850255cf94a94df6551fbdd602454387d0adb2d1ca6dead"
 
 [[package]]
 name = "snapmob"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5548,7 +5548,7 @@ dependencies = [
 
 [[package]]
 name = "snapmob-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-channel 2.5.0",
  "atomicwrites",
@@ -5569,7 +5569,7 @@ dependencies = [
 
 [[package]]
 name = "snapmob-platform"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-channel 2.5.0",
  "crossbeam-channel",
@@ -5589,7 +5589,7 @@ dependencies = [
 
 [[package]]
 name = "snapmob-storage"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "atomicwrites",
  "chacha20poly1305",
@@ -7734,7 +7734,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "toml 0.9.12+spec-1.1.0",
