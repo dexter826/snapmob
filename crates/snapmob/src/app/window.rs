@@ -8,7 +8,7 @@ use gpui::{
 use gpui_component::Root;
 use raw_window_handle::HasWindowHandle;
 use snapmob_core::{
-    config::{AppearanceConfig, Config, ThemeMode},
+    config::{AppearanceConfig, BackdropMode, Config, ThemeMode},
     ports::{HotkeyBackendKind, WindowController as _},
 };
 use snapmob_platform::{
@@ -91,6 +91,7 @@ pub(super) fn open_popup_window(
                         config: initial_config,
                         active_hotkey_backend: initial_hotkey_backend,
                         system_is_dark: true,
+                        effective_backdrop: BackdropMode::Solid,
                         is_paused,
                         send_command,
                         hide_and_send,
@@ -217,12 +218,12 @@ fn apply_appearance_to_window(
             .apply_theme_and_backdrop(appearance)
             .unwrap_or_else(|_| controller.effective_backdrop());
         let _ = cx.update(|cx| {
-            let palette =
-                ThemePalette::resolve(appearance.theme, is_dark).with_mono_font(mono_font);
-            palette.apply_to_gpui_theme(effective_backdrop, cx);
+            let palette = ThemePalette::resolve(appearance.theme, is_dark, effective_backdrop)
+                .with_mono_font(mono_font);
+            palette.apply_to_gpui_theme(cx);
             let _ = popup_window.update(cx, |_, window, cx| {
                 popup_view.update(cx, |view, cx| {
-                    view.set_appearance(appearance, is_dark, cx);
+                    view.set_appearance(appearance, is_dark, effective_backdrop, cx);
                 });
                 window.refresh();
             });

@@ -206,14 +206,15 @@ fn setup(boot: BootContext, cx: &mut AsyncApp) -> Result<()> {
     let theme_changes = opened.controller.system_theme_changes().clone();
     cx.update(|cx| -> Result<()> {
         let mono_font = detect_mono_font(cx);
-        let palette = ThemePalette::resolve(appearance.theme, opened.system_is_dark)
-            .with_mono_font(mono_font);
-        palette.apply_to_gpui_theme(effective_backdrop, cx);
+        let palette =
+            ThemePalette::resolve(appearance.theme, opened.system_is_dark, effective_backdrop)
+                .with_mono_font(mono_font);
+        palette.apply_to_gpui_theme(cx);
 
         let _ = opened.window.update(cx, |_, window, cx| {
             opened.view.update(cx, |view, cx| {
                 view.attach_window_controller(Rc::clone(&opened.controller));
-                view.set_appearance(appearance, opened.system_is_dark, cx);
+                view.set_appearance(appearance, opened.system_is_dark, effective_backdrop, cx);
             });
             window.refresh();
         });

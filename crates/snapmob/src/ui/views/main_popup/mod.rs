@@ -15,7 +15,7 @@ use gpui::{
 };
 use gpui_component::input::{InputEvent, InputState};
 use snapmob_core::{
-    config::{AppearanceConfig, Config},
+    config::{AppearanceConfig, BackdropMode, Config},
     domain::{BlobId, ClipItem, TypeFilter},
     ports::HotkeyBackendKind,
 };
@@ -55,6 +55,7 @@ pub struct MainPopupInit {
     pub config: Config,
     pub active_hotkey_backend: Option<HotkeyBackendKind>,
     pub system_is_dark: bool,
+    pub effective_backdrop: BackdropMode,
     pub is_paused: bool,
     pub send_command: CommandSender,
     pub hide_and_send: HideCallback,
@@ -109,31 +110,46 @@ impl MediaCacheState {
 pub(super) struct AppearanceState {
     pub(super) config: AppearanceConfig,
     pub(super) system_is_dark: bool,
+    pub(super) effective_backdrop: BackdropMode,
     pub(super) mono_font: &'static str,
     pub(super) palette: ThemePalette,
 }
 
 impl AppearanceState {
-    fn new(config: AppearanceConfig, system_is_dark: bool, mono_font: &'static str) -> Self {
+    fn new(
+        config: AppearanceConfig,
+        system_is_dark: bool,
+        effective_backdrop: BackdropMode,
+        mono_font: &'static str,
+    ) -> Self {
         Self {
             config,
             system_is_dark,
+            effective_backdrop,
             mono_font,
-            palette: ThemePalette::resolve(config.theme, system_is_dark).with_mono_font(mono_font),
+            palette: ThemePalette::resolve(config.theme, system_is_dark, effective_backdrop)
+                .with_mono_font(mono_font),
         }
     }
 
     pub(super) fn update_config(&mut self, config: AppearanceConfig) {
         self.config = config;
         self.palette =
-            ThemePalette::resolve(config.theme, self.system_is_dark).with_mono_font(self.mono_font);
+            ThemePalette::resolve(config.theme, self.system_is_dark, self.effective_backdrop)
+                .with_mono_font(self.mono_font);
     }
 
-    pub(super) fn set_all(&mut self, config: AppearanceConfig, system_is_dark: bool) {
+    pub(super) fn set_all(
+        &mut self,
+        config: AppearanceConfig,
+        system_is_dark: bool,
+        effective_backdrop: BackdropMode,
+    ) {
         self.config = config;
         self.system_is_dark = system_is_dark;
-        self.palette =
-            ThemePalette::resolve(config.theme, system_is_dark).with_mono_font(self.mono_font);
+        self.effective_backdrop = effective_backdrop;
+        self.palette = ThemePalette::resolve(config.theme, system_is_dark, effective_backdrop)
+            .with_mono_font(self.mono_font);
     }
 }
 
@@ -190,8 +206,12 @@ impl MainPopupView {
         );
 
         let mono_font = detect_mono_font(cx);
-        let appearance =
-            AppearanceState::new(init.config.appearance, init.system_is_dark, mono_font);
+        let appearance = AppearanceState::new(
+            init.config.appearance,
+            init.system_is_dark,
+            init.effective_backdrop,
+            mono_font,
+        );
 
         Self {
             focus_handle,
@@ -321,9 +341,11 @@ impl MainPopupView {
         &mut self,
         appearance: AppearanceConfig,
         system_is_dark: bool,
+        effective_backdrop: BackdropMode,
         cx: &mut Context<Self>,
     ) {
-        self.appearance.set_all(appearance, system_is_dark);
+        self.appearance
+            .set_all(appearance, system_is_dark, effective_backdrop);
         cx.notify();
     }
 

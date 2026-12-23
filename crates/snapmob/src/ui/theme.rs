@@ -22,10 +22,27 @@ pub fn detect_mono_font(cx: &App) -> &'static str {
     resolve_mono_font(&cx.text_system().all_font_names())
 }
 
+fn elevated_base(is_dark: bool) -> Hsla {
+    if is_dark {
+        hsla(225.0 / 360.0, 0.14, 0.145, 1.0)
+    } else {
+        hsla(220.0 / 360.0, 0.18, 0.935, 1.0)
+    }
+}
+
+fn frosted_tint(is_dark: bool) -> Hsla {
+    if is_dark {
+        hsla(220.0 / 360.0, 0.16, 0.96, 1.0)
+    } else {
+        hsla(220.0 / 360.0, 0.20, 1.0, 1.0)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ThemePalette {
     pub is_dark: bool,
     pub mono_font: &'static str,
+    pub backdrop: BackdropMode,
     pub surface: Hsla,
     pub surface_elevated: Hsla,
     pub surface_subtle: Hsla,
@@ -45,16 +62,16 @@ pub struct ThemePalette {
 
 impl ThemePalette {
     #[must_use]
-    pub fn resolve(mode: ThemeMode, system_is_dark: bool) -> Self {
+    pub fn resolve(mode: ThemeMode, system_is_dark: bool, backdrop: BackdropMode) -> Self {
         let use_dark = match mode {
             ThemeMode::Dark => true,
             ThemeMode::Light => false,
             ThemeMode::System => system_is_dark,
         };
         if use_dark {
-            Self::dark()
+            Self::dark().with_backdrop(backdrop)
         } else {
-            Self::light()
+            Self::light().with_backdrop(backdrop)
         }
     }
 
@@ -64,13 +81,35 @@ impl ThemePalette {
         self
     }
 
+    /// Applies the active backdrop material. GPUI accumulates destination alpha additively, so an
+    /// elevated surface only lets the backdrop through when `window_surface + surface_elevated`
+    /// stays below 1.0; the elevated layer is a low-alpha frosted light tint that reads lighter
+    /// than the window surface without blocking the backdrop.
+    #[must_use]
+    pub fn with_backdrop(mut self, backdrop: BackdropMode) -> Self {
+        self.backdrop = backdrop;
+        let alpha = match backdrop {
+            BackdropMode::Solid => {
+                self.surface_elevated = elevated_base(self.is_dark);
+                return self;
+            }
+            BackdropMode::Mica if self.is_dark => 0.12,
+            BackdropMode::Mica => 0.07,
+            BackdropMode::Acrylic if self.is_dark => 0.16,
+            BackdropMode::Acrylic => 0.10,
+        };
+        self.surface_elevated = frosted_tint(self.is_dark).opacity(alpha);
+        self
+    }
+
     #[must_use]
     pub fn dark() -> Self {
         Self {
             is_dark: true,
             mono_font: MONO_FONT_FALLBACK,
+            backdrop: BackdropMode::Solid,
             surface: hsla(225.0 / 360.0, 0.14, 0.11, 1.0),
-            surface_elevated: hsla(225.0 / 360.0, 0.14, 0.145, 1.0),
+            surface_elevated: elevated_base(true),
             surface_subtle: hsla(225.0 / 360.0, 0.12, 0.18, 0.65),
             border: hsla(225.0 / 360.0, 0.12, 1.0, 0.09),
             text_primary: hsla(220.0 / 360.0, 0.16, 0.94, 1.0),
@@ -92,8 +131,9 @@ impl ThemePalette {
         Self {
             is_dark: false,
             mono_font: MONO_FONT_FALLBACK,
+            backdrop: BackdropMode::Solid,
             surface: hsla(220.0 / 360.0, 0.20, 0.97, 1.0),
-            surface_elevated: hsla(220.0 / 360.0, 0.18, 0.935, 1.0),
+            surface_elevated: elevated_base(false),
             surface_subtle: hsla(220.0 / 360.0, 0.14, 0.89, 0.70),
             border: hsla(225.0 / 360.0, 0.16, 0.14, 0.11),
             text_primary: hsla(224.0 / 360.0, 0.24, 0.13, 1.0),
@@ -111,8 +151,8 @@ impl ThemePalette {
     }
 
     #[must_use]
-    pub fn window_surface(&self, backdrop: BackdropMode) -> Hsla {
-        let alpha = match (backdrop, self.is_dark) {
+    pub fn window_surface(&self) -> Hsla {
+        let alpha = match (self.backdrop, self.is_dark) {
             (BackdropMode::Solid, _) => return self.surface,
             (BackdropMode::Mica, true) => 0.72,
             (BackdropMode::Mica, false) => 0.80,
@@ -122,7 +162,7 @@ impl ThemePalette {
         self.surface.opacity(alpha)
     }
 
-    pub fn apply_to_gpui_theme(&self, backdrop: BackdropMode, cx: &mut App) {
+    pub fn apply_to_gpui_theme(&self, cx: &mut App) {
         let gpui_mode = if self.is_dark {
             GpuiThemeMode::Dark
         } else {
@@ -130,7 +170,7 @@ impl ThemePalette {
         };
         Theme::change(gpui_mode, None, cx);
         let theme = Theme::global_mut(cx);
-        theme.background = self.window_surface(backdrop);
+        theme.background = self.window_surface();
         theme.foreground = self.text_primary;
         theme.muted_foreground = self.text_muted;
         theme.border = self.border;
@@ -148,40 +188,72 @@ mod tests {
 
     #[test]
     fn test_window_surface_opacity_follows_backdrop_material() {
-        let dark = ThemePalette::dark();
-        assert!((dark.window_surface(BackdropMode::Solid).a - 1.0).abs() < 1e-6);
-        let dark_mica = dark.window_surface(BackdropMode::Mica);
-        let dark_acrylic = dark.window_surface(BackdropMode::Acrylic);
-        assert!((dark_mica.a - 0.72).abs() < 1e-6);
-        assert!((dark_acrylic.a - 0.55).abs() < 1e-6);
-        assert!(dark_acrylic.a < dark_mica.a);
+        let dark_solid = ThemePalette::resolve(ThemeMode::Dark, false, BackdropMode::Solid);
+        assert!((dark_solid.window_surface().a - 1.0).abs() < 1e-6);
+        let light_solid = ThemePalette::resolve(ThemeMode::Light, true, BackdropMode::Solid);
+        assert!((light_solid.window_surface().a - 1.0).abs() < 1e-6);
 
-        let light = ThemePalette::light();
-        let light_mica = light.window_surface(BackdropMode::Mica);
-        let light_acrylic = light.window_surface(BackdropMode::Acrylic);
-        assert!((light_mica.a - 0.80).abs() < 1e-6);
-        assert!((light_acrylic.a - 0.68).abs() < 1e-6);
-        assert!(dark_mica.a < light_mica.a);
-        assert!(dark_acrylic.a < light_acrylic.a);
+        let dark_mica = ThemePalette::resolve(ThemeMode::Dark, false, BackdropMode::Mica);
+        let dark_acrylic = ThemePalette::resolve(ThemeMode::Dark, false, BackdropMode::Acrylic);
+        assert!((dark_mica.window_surface().a - 0.72).abs() < 1e-6);
+        assert!((dark_acrylic.window_surface().a - 0.55).abs() < 1e-6);
+        assert!(dark_acrylic.window_surface().a < dark_mica.window_surface().a);
+
+        let light_mica = ThemePalette::resolve(ThemeMode::Light, true, BackdropMode::Mica);
+        let light_acrylic = ThemePalette::resolve(ThemeMode::Light, true, BackdropMode::Acrylic);
+        assert!((light_mica.window_surface().a - 0.80).abs() < 1e-6);
+        assert!((light_acrylic.window_surface().a - 0.68).abs() < 1e-6);
+        assert!(light_acrylic.window_surface().a < light_mica.window_surface().a);
+        assert!(dark_mica.window_surface().a < light_mica.window_surface().a);
+        assert!(dark_acrylic.window_surface().a < light_acrylic.window_surface().a);
+    }
+
+    #[test]
+    fn test_elevated_surface_follows_backdrop_material() {
+        let solid = ThemePalette::resolve(ThemeMode::Dark, false, BackdropMode::Solid);
+        assert!((solid.surface_elevated.a - 1.0).abs() < 1e-6);
+
+        let dark_mica = ThemePalette::resolve(ThemeMode::Dark, false, BackdropMode::Mica);
+        let dark_acrylic = ThemePalette::resolve(ThemeMode::Dark, false, BackdropMode::Acrylic);
+        let light_mica = ThemePalette::resolve(ThemeMode::Light, true, BackdropMode::Mica);
+        let light_acrylic = ThemePalette::resolve(ThemeMode::Light, true, BackdropMode::Acrylic);
+        assert!((dark_mica.surface_elevated.a - 0.12).abs() < 1e-6);
+        assert!((dark_acrylic.surface_elevated.a - 0.16).abs() < 1e-6);
+        assert!((light_mica.surface_elevated.a - 0.07).abs() < 1e-6);
+        assert!((light_acrylic.surface_elevated.a - 0.10).abs() < 1e-6);
+
+        for palette in [dark_mica, dark_acrylic, light_mica, light_acrylic] {
+            let stacked = palette.window_surface().a + palette.surface_elevated.a;
+            assert!(stacked < 1.0, "stacked alphas must leave backdrop visible");
+            assert!(stacked >= 0.70, "elevated surface must stay readable");
+            assert!(
+                palette.surface_elevated.l > palette.surface.l,
+                "elevated layer must read lighter than the window surface"
+            );
+        }
+        let mica_bleed = 1.0 - (dark_mica.window_surface().a + dark_mica.surface_elevated.a);
+        let acrylic_bleed =
+            1.0 - (dark_acrylic.window_surface().a + dark_acrylic.surface_elevated.a);
+        assert!(acrylic_bleed > mica_bleed);
     }
 
     #[test]
     fn test_theme_resolution_dark_light_system() {
-        let dark = ThemePalette::resolve(ThemeMode::Dark, false);
+        let dark = ThemePalette::resolve(ThemeMode::Dark, false, BackdropMode::Solid);
         assert!(dark.is_dark);
         assert!(dark.surface.l < 0.25);
         assert!(dark.text_primary.l > 0.75);
 
-        let light = ThemePalette::resolve(ThemeMode::Light, true);
+        let light = ThemePalette::resolve(ThemeMode::Light, true, BackdropMode::Solid);
         assert!(!light.is_dark);
         assert!(light.surface.l > 0.85);
         assert!(light.text_primary.l < 0.25);
 
-        let sys_dark = ThemePalette::resolve(ThemeMode::System, true);
+        let sys_dark = ThemePalette::resolve(ThemeMode::System, true, BackdropMode::Solid);
         assert!(sys_dark.is_dark);
         assert_eq!(sys_dark.surface, dark.surface);
 
-        let sys_light = ThemePalette::resolve(ThemeMode::System, false);
+        let sys_light = ThemePalette::resolve(ThemeMode::System, false, BackdropMode::Solid);
         assert!(!sys_light.is_dark);
         assert_eq!(sys_light.surface, light.surface);
     }
