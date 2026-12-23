@@ -45,6 +45,9 @@ pub struct ThemePalette {
     pub backdrop: BackdropMode,
     pub surface: Hsla,
     pub surface_elevated: Hsla,
+    /// Control fill (chips, toggle rows, input wrappers): frosted tint + border over translucent
+    /// glass, opaque base `surface` for Solid.
+    pub surface_control: Hsla,
     /// Opaque surface for floating overlays above app content (menus, popovers, dialogs).
     pub surface_overlay: Hsla,
     pub surface_subtle: Hsla,
@@ -83,16 +86,19 @@ impl ThemePalette {
         self
     }
 
-    /// Applies the active backdrop material. GPUI accumulates destination alpha additively, so an
-    /// elevated surface only lets the backdrop through when `window_surface + surface_elevated`
-    /// stays below 1.0; the elevated layer is a low-alpha frosted light tint that reads lighter
-    /// than the window surface without blocking the backdrop.
+    /// Applies the active backdrop material. GPUI accumulates destination alpha additively, so
+    /// stacked layers only let the backdrop through while their total alpha stays below 1.0:
+    /// `window_surface + surface_elevated + surface_control < 1.0`. The elevated and control
+    /// layers are low-alpha frosted light tints rather than opaque dark blocks; in translucent
+    /// dark modes the window surface is darkened to keep light text readable and `hover_bg` is
+    /// strengthened so hover feedback stays distinct from the frosted control fill.
     #[must_use]
     pub fn with_backdrop(mut self, backdrop: BackdropMode) -> Self {
         self.backdrop = backdrop;
         let alpha = match backdrop {
             BackdropMode::Solid => {
                 self.surface_elevated = elevated_base(self.is_dark);
+                self.surface_control = self.surface;
                 return self;
             }
             BackdropMode::Mica if self.is_dark => 0.12,
@@ -101,6 +107,11 @@ impl ThemePalette {
             BackdropMode::Acrylic => 0.10,
         };
         self.surface_elevated = frosted_tint(self.is_dark).opacity(alpha);
+        self.surface_control =
+            frosted_tint(self.is_dark).opacity(if self.is_dark { 0.06 } else { 0.05 });
+        if self.is_dark {
+            self.hover_bg = hsla(220.0 / 360.0, 0.15, 1.0, 0.14);
+        }
         self
     }
 
@@ -112,6 +123,7 @@ impl ThemePalette {
             backdrop: BackdropMode::Solid,
             surface: hsla(225.0 / 360.0, 0.14, 0.11, 1.0),
             surface_elevated: elevated_base(true),
+            surface_control: hsla(225.0 / 360.0, 0.14, 0.11, 1.0),
             surface_overlay: elevated_base(true),
             surface_subtle: hsla(225.0 / 360.0, 0.12, 0.18, 0.65),
             border: hsla(225.0 / 360.0, 0.12, 1.0, 0.09),
@@ -137,6 +149,7 @@ impl ThemePalette {
             backdrop: BackdropMode::Solid,
             surface: hsla(220.0 / 360.0, 0.20, 0.97, 1.0),
             surface_elevated: elevated_base(false),
+            surface_control: hsla(220.0 / 360.0, 0.20, 0.97, 1.0),
             surface_overlay: elevated_base(false),
             surface_subtle: hsla(220.0 / 360.0, 0.14, 0.89, 0.70),
             border: hsla(225.0 / 360.0, 0.16, 0.14, 0.11),
@@ -158,9 +171,9 @@ impl ThemePalette {
     pub fn window_surface(&self) -> Hsla {
         let alpha = match (self.backdrop, self.is_dark) {
             (BackdropMode::Solid, _) => return self.surface,
-            (BackdropMode::Mica, true) => 0.72,
+            (BackdropMode::Mica, true) => 0.78,
             (BackdropMode::Mica, false) => 0.80,
-            (BackdropMode::Acrylic, true) => 0.55,
+            (BackdropMode::Acrylic, true) => 0.62,
             (BackdropMode::Acrylic, false) => 0.68,
         };
         self.surface.opacity(alpha)
@@ -199,8 +212,8 @@ mod tests {
 
         let dark_mica = ThemePalette::resolve(ThemeMode::Dark, false, BackdropMode::Mica);
         let dark_acrylic = ThemePalette::resolve(ThemeMode::Dark, false, BackdropMode::Acrylic);
-        assert!((dark_mica.window_surface().a - 0.72).abs() < 1e-6);
-        assert!((dark_acrylic.window_surface().a - 0.55).abs() < 1e-6);
+        assert!((dark_mica.window_surface().a - 0.78).abs() < 1e-6);
+        assert!((dark_acrylic.window_surface().a - 0.62).abs() < 1e-6);
         assert!(dark_acrylic.window_surface().a < dark_mica.window_surface().a);
 
         let light_mica = ThemePalette::resolve(ThemeMode::Light, true, BackdropMode::Mica);
@@ -272,6 +285,42 @@ mod tests {
                     "floating overlays must stay opaque so content beneath cannot bleed through"
                 );
                 assert_eq!(palette.surface_overlay, solid.surface_overlay);
+            }
+        }
+    }
+
+    #[test]
+    fn test_control_surface_follows_material_within_alpha_budget() {
+        let dark_solid = ThemePalette::resolve(ThemeMode::Dark, false, BackdropMode::Solid);
+        let light_solid = ThemePalette::resolve(ThemeMode::Light, true, BackdropMode::Solid);
+        assert_eq!(dark_solid.surface_control, dark_solid.surface);
+        assert_eq!(light_solid.surface_control, light_solid.surface);
+        assert!((dark_solid.hover_bg.a - 0.06).abs() < 1e-6);
+        assert!((light_solid.hover_bg.a - 0.05).abs() < 1e-6);
+
+        for use_dark in [true, false] {
+            let mode = if use_dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            };
+            for backdrop in [BackdropMode::Mica, BackdropMode::Acrylic] {
+                let p = ThemePalette::resolve(mode, !use_dark, backdrop);
+                let stacked = p.window_surface().a + p.surface_elevated.a + p.surface_control.a;
+                assert!(
+                    stacked < 1.0,
+                    "window + card + control alpha must stay below 1.0"
+                );
+                assert!(
+                    p.surface_control.l > p.surface.l,
+                    "control must be frosted, not a dark block"
+                );
+                if use_dark {
+                    assert!(
+                        p.hover_bg.a > p.surface_control.a,
+                        "hover must stay visible on frosted control"
+                    );
+                }
             }
         }
     }
