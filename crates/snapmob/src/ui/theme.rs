@@ -95,6 +95,21 @@ impl ThemePalette {
     #[must_use]
     pub fn with_backdrop(mut self, backdrop: BackdropMode) -> Self {
         self.backdrop = backdrop;
+        // Derive hover_bg from (is_dark, backdrop) so repeated calls stay idempotent.
+        self.hover_bg = if self.is_dark {
+            hsla(
+                220.0 / 360.0,
+                0.15,
+                1.0,
+                if backdrop == BackdropMode::Solid {
+                    0.06
+                } else {
+                    0.14
+                },
+            )
+        } else {
+            hsla(225.0 / 360.0, 0.20, 0.14, 0.05)
+        };
         let alpha = match backdrop {
             BackdropMode::Solid => {
                 self.surface_elevated = elevated_base(self.is_dark);
@@ -109,9 +124,6 @@ impl ThemePalette {
         self.surface_elevated = frosted_tint(self.is_dark).opacity(alpha);
         self.surface_control =
             frosted_tint(self.is_dark).opacity(if self.is_dark { 0.06 } else { 0.05 });
-        if self.is_dark {
-            self.hover_bg = hsla(220.0 / 360.0, 0.15, 1.0, 0.14);
-        }
         self
     }
 
@@ -317,12 +329,26 @@ mod tests {
                 );
                 if use_dark {
                     assert!(
+                        (p.hover_bg.a - 0.14).abs() < 1e-6,
+                        "dark translucent hover must be strengthened to 0.14"
+                    );
+                    assert!(
                         p.hover_bg.a > p.surface_control.a,
                         "hover must stay visible on frosted control"
                     );
+                } else {
+                    assert_eq!(p.hover_bg, light_solid.hover_bg);
                 }
             }
         }
+        assert_eq!(
+            ThemePalette::dark()
+                .with_backdrop(BackdropMode::Mica)
+                .with_backdrop(BackdropMode::Solid)
+                .hover_bg,
+            dark_solid.hover_bg,
+            "with_backdrop must be reversible back to Solid"
+        );
     }
 
     #[test]
