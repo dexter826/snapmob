@@ -4,7 +4,7 @@ All notable changes to SnapMOB are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.2] - 2026-12-26
 
 ### Security
 - **Encrypted local caches at rest:** Link preview caches (`link_previews/`) and app icon caches (`icons/`) now store ChaCha20-Poly1305 AEAD ciphertexts under keyed HMAC filenames with bounded disk eviction, automatically purging legacy plaintext cache files on startup.
