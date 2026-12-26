@@ -1,5 +1,5 @@
 use gpui::{Context, Focusable, Window};
-use snapmob_core::domain::{ClipId, ClipPayload, TypeFilter};
+use snapmob_core::domain::{ClipId, TypeFilter};
 
 use super::MainPopupView;
 use crate::{
@@ -289,21 +289,14 @@ impl MainPopupView {
                 self.paste_selected(PasteMode::FilePaths, window, cx);
             }
             ActionKind::OpenInBrowser => {
-                if let Some(item) = self.selected_item.as_ref()
-                    && let ClipPayload::Link { url } = &item.payload
-                {
-                    (self.send_command)(UiCommand::OpenUrl { url: url.clone() });
+                if let Some(id) = self.list_state.selected_id() {
+                    (self.send_command)(UiCommand::OpenItemUrl { id });
                 }
                 self.close_overlay(window, cx);
             }
             ActionKind::RevealInExplorer => {
-                if let Some(item) = self.selected_item.as_ref()
-                    && let ClipPayload::File { paths, .. } = &item.payload
-                    && let Some(first) = paths.first()
-                {
-                    (self.send_command)(UiCommand::RevealInExplorer {
-                        path: first.clone(),
-                    });
+                if let Some(id) = self.list_state.selected_id() {
+                    (self.send_command)(UiCommand::RevealItemInExplorer { id });
                 }
                 self.close_overlay(window, cx);
             }

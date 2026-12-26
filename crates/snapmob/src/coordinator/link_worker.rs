@@ -18,17 +18,17 @@ use snapmob_core::{
 use snapmob_storage::DiskLinkPreviewCache;
 
 use super::protocol::{LinkPreviewRender, UiEvent, emit_event};
-use crate::ui::rgba_to_render_image;
+use crate::render_image::rgba_to_render_image;
 
 const MAX_ATTEMPTED_ENTRIES: usize = 512;
 const FAVICON_QUEUE_CAPACITY: usize = 64;
 
-enum ControlMsg {
+enum ControlMsg<C = DiskLinkPreviewCache> {
     ResetAttempts,
     ClearCache,
     PauseForReopen {
         ack_tx: Sender<()>,
-        resume_rx: Receiver<Option<Arc<DiskLinkPreviewCache>>>,
+        resume_rx: Receiver<Option<Arc<C>>>,
     },
     Shutdown,
 }
@@ -76,6 +76,11 @@ impl<T: Eq + Hash + Clone> BoundedSet<T> {
     fn clear(&mut self) {
         self.set.clear();
         self.order.clear();
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.set.is_empty()
     }
 }
 
@@ -170,6 +175,7 @@ impl LinkPreviewWorker {
                     page_slot: &worker_slot,
                     page_notify_rx: &page_notify_rx,
                     favicon_rx: &favicon_rx,
+                    pending_favicons: VecDeque::new(),
                     events_tx: &events_tx,
                     shutdown_rx: &worker_shutdown_rx,
                     shutdown_flag: &shutdown_flag,
@@ -286,7 +292,7 @@ impl LinkPreviewWorker {
         }
     }
 
-    pub(super) fn shutdown(&mut self) {
+    pub(super) fn begin_shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
         self.enabled.store(false, Ordering::Release);
         self.epoch_cancel
@@ -294,7 +300,12 @@ impl LinkPreviewWorker {
             .unwrap_or_else(PoisonError::into_inner)
             .tx
             .close();
+        self.set_page_slot(None);
         let _ = self.control_tx.send(ControlMsg::Shutdown);
+    }
+
+    pub(super) fn shutdown(&mut self) {
+        self.begin_shutdown();
         if let Some(handle) = self.thread.take()
             && let Err(panic_payload) = handle.join()
         {
@@ -311,17 +322,18 @@ impl Drop for LinkPreviewWorker {
     }
 }
 
-struct LinkWorkerState<'a> {
-    cache: Arc<DiskLinkPreviewCache>,
+struct LinkWorkerState<'a, C: LinkPreviewCache = DiskLinkPreviewCache> {
+    cache: Arc<C>,
     fetcher: &'a dyn LinkPreviewFetcher,
     enabled: &'a AtomicBool,
     shutting_down: &'a AtomicBool,
     media_epoch: &'a AtomicU64,
     epoch_cancel: &'a Mutex<EpochCancel>,
-    control_rx: &'a Receiver<ControlMsg>,
+    control_rx: &'a Receiver<ControlMsg<C>>,
     page_slot: &'a Mutex<Option<PageJob>>,
     page_notify_rx: &'a Receiver<()>,
     favicon_rx: &'a Receiver<FaviconJob>,
+    pending_favicons: VecDeque<FaviconJob>,
     events_tx: &'a Sender<UiEvent>,
     shutdown_rx: &'a Receiver<()>,
     shutdown_flag: &'a AtomicBool,
@@ -329,7 +341,7 @@ struct LinkWorkerState<'a> {
     attempted_urls: BoundedSet<String>,
 }
 
-impl LinkWorkerState<'_> {
+impl<C: LinkPreviewCache> LinkWorkerState<'_, C> {
     fn is_cancelled(&self) -> bool {
         self.shutting_down.load(Ordering::Acquire) || self.shutdown_flag.load(Ordering::Acquire)
     }
@@ -369,19 +381,32 @@ impl LinkWorkerState<'_> {
             .take()
     }
 
-    fn handle_control(&mut self, msg: ControlMsg) -> bool {
+    fn drain_stale_favicons(&mut self) {
+        let current_epoch = self.media_epoch.load(Ordering::Acquire);
+        self.pending_favicons
+            .retain(|job| job.epoch >= current_epoch);
+        while let Ok(job) = self.favicon_rx.try_recv() {
+            if job.epoch >= current_epoch {
+                self.pending_favicons.push_back(job);
+            }
+        }
+    }
+
+    fn handle_control(&mut self, msg: ControlMsg<C>) -> bool {
         match msg {
             ControlMsg::ResetAttempts => {
                 self.attempted_hosts.clear();
                 self.attempted_urls.clear();
+                self.drain_stale_favicons();
                 true
             }
             ControlMsg::ClearCache => {
                 if let Err(err) = self.cache.clear() {
-                    tracing::debug!("failed to clear link preview cache: {err}");
+                    tracing::debug!(error = %err, "failed to clear link preview cache");
                 }
                 self.attempted_hosts.clear();
                 self.attempted_urls.clear();
+                self.drain_stale_favicons();
                 true
             }
             ControlMsg::PauseForReopen { ack_tx, resume_rx } => {
@@ -393,6 +418,7 @@ impl LinkWorkerState<'_> {
                             self.attempted_hosts.clear();
                             self.attempted_urls.clear();
                         }
+                        self.drain_stale_favicons();
                         true
                     }
                     recv(self.shutdown_rx) -> _ => false,
@@ -411,8 +437,11 @@ impl LinkWorkerState<'_> {
     }
 
     fn cache_and_emit_favicon(&self, host: String, favicon: &RgbaImage, epoch: u64) {
+        if !self.still_valid(epoch) {
+            return;
+        }
         if let Err(err) = self.cache.write_favicon(&host, favicon) {
-            tracing::debug!("favicon cache write failed for {host}: {err}");
+            tracing::debug!(error = %err, "favicon cache write failed");
         }
         self.emit_favicon(host, favicon, epoch);
     }
@@ -429,7 +458,7 @@ impl LinkWorkerState<'_> {
                 return;
             }
             Ok(None) => {}
-            Err(err) => tracing::debug!("favicon cache read failed for {}: {err}", job.host),
+            Err(err) => tracing::debug!(error = %err, "favicon cache read failed"),
         }
 
         if !self.attempted_hosts.insert(job.host.clone()) {
@@ -452,7 +481,7 @@ impl LinkWorkerState<'_> {
             Ok(data) => data,
             Err(LinkPreviewFetchError::Cancelled) => return,
             Err(err) => {
-                tracing::debug!("favicon fetch skipped/failed for {}: {err}", job.host);
+                tracing::debug!(error = %err, "favicon fetch skipped/failed");
                 return;
             }
         };
@@ -467,6 +496,17 @@ impl LinkWorkerState<'_> {
     fn handle_fetch_page(&mut self, job: PageJob) {
         if !self.still_valid(job.epoch) {
             return;
+        }
+        match classify_link_preview_scope(&job.url) {
+            LinkPreviewScope::Blocked => return,
+            LinkPreviewScope::HostFaviconOnly => {
+                self.handle_fetch_favicon(FaviconJob {
+                    host: job.host,
+                    epoch: job.epoch,
+                });
+                return;
+            }
+            LinkPreviewScope::FullPage => {}
         }
         let url_key = job.url.as_str().to_owned();
         if self.try_serve_cached_page(&url_key, &job.host, job.epoch) {
@@ -483,7 +523,7 @@ impl LinkWorkerState<'_> {
             Ok(Some(cached)) => cached,
             Ok(None) => return false,
             Err(err) => {
-                tracing::debug!("link page cache read failed for {url_key}: {err}");
+                tracing::debug!(error = %err, "link page cache read failed");
                 return false;
             }
         };
@@ -506,18 +546,17 @@ impl LinkWorkerState<'_> {
     }
 
     fn fetch_and_cache_page(&mut self, url: &HttpUrl, url_key: String, host: String, epoch: u64) {
-        let scope = classify_link_preview_scope(url);
-        if scope == LinkPreviewScope::Blocked {
-            return;
-        }
         let Some(cancel_rx) = self.cancel_receiver_for_epoch(epoch) else {
             return;
         };
-        let data = match self.fetcher.fetch(url, scope, &cancel_rx) {
+        let data = match self
+            .fetcher
+            .fetch(url, LinkPreviewScope::FullPage, &cancel_rx)
+        {
             Ok(data) => data,
             Err(LinkPreviewFetchError::Cancelled) => return,
             Err(err) => {
-                tracing::debug!("link preview fetch skipped/failed for {url_key}: {err}");
+                tracing::debug!(error = %err, "link preview fetch skipped/failed");
                 return;
             }
         };
@@ -528,9 +567,7 @@ impl LinkWorkerState<'_> {
             self.attempted_hosts.insert(host.clone());
             self.cache_and_emit_favicon(host, &favicon, epoch);
         }
-        if scope != LinkPreviewScope::FullPage
-            || (data.title.is_none() && data.description.is_none() && data.og_image.is_none())
-        {
+        if data.title.is_none() && data.description.is_none() && data.og_image.is_none() {
             return;
         }
         let og_image = data.og_image.as_ref().and_then(rgba_to_render_image);
@@ -539,8 +576,11 @@ impl LinkWorkerState<'_> {
             description: data.description,
             og_image: data.og_image,
         };
+        if !self.still_valid(epoch) {
+            return;
+        }
         if let Err(err) = self.cache.write_page(&url_key, &cached) {
-            tracing::debug!("link page cache write failed for {url_key}: {err}");
+            tracing::debug!(error = %err, "link page cache write failed");
         }
         if self.still_valid(epoch) {
             let preview = LinkPreviewRender {
@@ -565,6 +605,10 @@ impl LinkWorkerState<'_> {
             }
             if let Some(job) = self.take_pending_page() {
                 self.handle_fetch_page(job);
+                continue;
+            }
+            if let Some(job) = self.pending_favicons.pop_front() {
+                self.handle_fetch_favicon(job);
                 continue;
             }
             if let Ok(job) = self.favicon_rx.try_recv() {
@@ -601,26 +645,32 @@ fn favicon_url_for_host(host: &str) -> Option<HttpUrl> {
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::{HashMap, VecDeque},
+        fmt,
         path::Path,
         sync::{
             Arc, Condvar, Mutex,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         },
         time::{Duration, Instant},
     };
 
-    use crossbeam_channel::bounded;
+    use crossbeam_channel::{bounded, unbounded};
     use snapmob_core::{
         domain::{HttpUrl, LinkPreviewData, LinkPreviewScope, RgbaImage},
         ports::{
-            LinkPreviewCache, LinkPreviewFetchError, LinkPreviewFetcher, SecretStore,
-            SecretStoreError, Zeroizing,
+            CachedLinkPage, LinkPreviewCache, LinkPreviewFetchError, LinkPreviewFetcher,
+            SecretStore, SecretStoreError, Zeroizing,
         },
     };
     use snapmob_storage::{CryptoBox, DiskLinkPreviewCache};
+    use tempfile::TempDir;
 
-    use super::{BoundedSet, LinkPreviewWorker};
-    use crate::coordinator::{UiEvent, now_unix_ms};
+    use super::{
+        BoundedSet, ControlMsg, EpochCancel, FAVICON_QUEUE_CAPACITY, FaviconJob, LinkPreviewWorker,
+        LinkWorkerState, PageJob,
+    };
+    use crate::coordinator::UiEvent;
 
     struct TestSecretStore;
 
@@ -798,9 +848,8 @@ mod tests {
 
     #[test]
     fn test_link_worker_disk_cache_first_dedup_toggle_and_clear() {
-        let unique = format!("snapmob-lw-{}-{}", std::process::id(), now_unix_ms());
-        let cache_dir = std::env::temp_dir().join(unique);
-        let (_crypto, cache) = make_test_cache(&cache_dir);
+        let temp_dir = TempDir::new().expect("temp dir");
+        let (_crypto, cache) = make_test_cache(temp_dir.path());
         let mut mock = MockFetcher::new();
         mock.fail_hosts.push("missing.example".to_owned());
         let fetcher = Arc::new(mock);
@@ -874,14 +923,12 @@ mod tests {
         assert_eq!(fetcher.calls.load(Ordering::Acquire), 3);
 
         worker.shutdown();
-        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 
     #[test]
     fn test_link_worker_prioritizes_latest_page_over_queued_favicons() {
-        let unique = format!("snapmob-lw-prio-{}-{}", std::process::id(), now_unix_ms());
-        let cache_dir = std::env::temp_dir().join(unique);
-        let (_crypto, cache) = make_test_cache(&cache_dir);
+        let temp_dir = TempDir::new().expect("temp dir");
+        let (_crypto, cache) = make_test_cache(temp_dir.path());
         let fetcher = Arc::new(BlockingFetcher::new());
         let fetcher_dyn: Arc<dyn LinkPreviewFetcher> = fetcher.clone();
         let (events_tx, events_rx) = bounded(32);
@@ -931,14 +978,12 @@ mod tests {
         );
 
         worker.shutdown();
-        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 
     #[test]
     fn test_link_worker_epoch_prevents_stale_disk_write_and_instant_shutdown() {
-        let unique = format!("snapmob-lw-cancel-{}-{}", std::process::id(), now_unix_ms());
-        let cache_dir = std::env::temp_dir().join(unique);
-        let (crypto, cache) = make_test_cache(&cache_dir);
+        let temp_dir = TempDir::new().expect("temp dir");
+        let (crypto, cache) = make_test_cache(temp_dir.path());
         let fetcher = Arc::new(BlockingFetcher::new());
         let fetcher_dyn: Arc<dyn LinkPreviewFetcher> = fetcher.clone();
         let (events_tx, events_rx) = bounded(16);
@@ -969,7 +1014,7 @@ mod tests {
         }
         assert!(fetcher.cancelled_calls.load(Ordering::Acquire) >= 1);
         assert!(events_rx.recv_timeout(Duration::from_millis(100)).is_err());
-        let disk = DiskLinkPreviewCache::new(cache_dir.join("link_previews"), crypto);
+        let disk = DiskLinkPreviewCache::new(temp_dir.path().join("link_previews"), crypto);
         assert!(
             disk.read_favicon("inflight.example")
                 .expect("read cache")
@@ -984,13 +1029,12 @@ mod tests {
             started.elapsed() < Duration::from_secs(1),
             "shutdown must complete immediately"
         );
-        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 
     #[test]
     fn test_link_worker_pause_for_reopen_quiesces_resumes_and_swaps_cache() {
-        let unique = format!("snapmob-lw-reopen-{}-{}", std::process::id(), now_unix_ms());
-        let root = std::env::temp_dir().join(unique);
+        let temp_dir = TempDir::new().expect("temp dir");
+        let root = temp_dir.path();
         let (_crypto1, cache1) = make_test_cache(&root.join("store1"));
         let (_crypto2, cache2) = make_test_cache(&root.join("store2"));
 
@@ -1068,6 +1112,391 @@ mod tests {
         );
 
         worker.shutdown();
-        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[derive(Debug)]
+    struct SpyCacheError;
+
+    impl fmt::Display for SpyCacheError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("spy cache error")
+        }
+    }
+
+    impl std::error::Error for SpyCacheError {}
+
+    #[derive(Default)]
+    struct SpyLinkPreviewCache {
+        favicons: Mutex<HashMap<String, RgbaImage>>,
+        read_page_calls: AtomicUsize,
+        write_page_calls: AtomicUsize,
+    }
+
+    impl LinkPreviewCache for SpyLinkPreviewCache {
+        type Error = SpyCacheError;
+
+        fn read_favicon(&self, host: &str) -> Result<Option<RgbaImage>, Self::Error> {
+            Ok(self.favicons.lock().expect("lock").get(host).cloned())
+        }
+
+        fn write_favicon(&self, host: &str, icon: &RgbaImage) -> Result<(), Self::Error> {
+            self.favicons
+                .lock()
+                .expect("lock")
+                .insert(host.to_owned(), icon.clone());
+            Ok(())
+        }
+
+        fn read_page(&self, _url: &str) -> Result<Option<Arc<CachedLinkPage>>, Self::Error> {
+            self.read_page_calls.fetch_add(1, Ordering::AcqRel);
+            Ok(None)
+        }
+
+        fn write_page(&self, _url: &str, _page: &CachedLinkPage) -> Result<(), Self::Error> {
+            self.write_page_calls.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+
+        fn clear(&self) -> Result<(), Self::Error> {
+            self.favicons.lock().expect("lock").clear();
+            Ok(())
+        }
+    }
+
+    struct ScopeRecordingFetcher {
+        recorded: Mutex<Vec<(String, LinkPreviewScope)>>,
+        favicon: RgbaImage,
+    }
+
+    impl ScopeRecordingFetcher {
+        fn new() -> Self {
+            Self {
+                recorded: Mutex::new(Vec::new()),
+                favicon: RgbaImage::new(32, 32, vec![120; 32 * 32 * 4]).expect("32x32"),
+            }
+        }
+    }
+
+    impl LinkPreviewFetcher for ScopeRecordingFetcher {
+        fn fetch(
+            &self,
+            url: &HttpUrl,
+            scope: LinkPreviewScope,
+            _cancel: &smol::channel::Receiver<()>,
+        ) -> Result<LinkPreviewData, LinkPreviewFetchError> {
+            self.recorded
+                .lock()
+                .expect("lock")
+                .push((url.as_str().to_owned(), scope));
+            Ok(LinkPreviewData {
+                host: snapmob_core::domain::extract_host_lowercase(url).unwrap_or_default(),
+                title: None,
+                description: None,
+                og_image: None,
+                favicon: Some(self.favicon.clone()),
+            })
+        }
+    }
+
+    #[test]
+    fn test_host_favicon_only_never_reads_page_cache_or_records_sensitive_url() {
+        let cache = Arc::new(SpyLinkPreviewCache::default());
+        let fetcher = ScopeRecordingFetcher::new();
+        let enabled = AtomicBool::new(true);
+        let shutting_down = AtomicBool::new(false);
+        let media_epoch = AtomicU64::new(0);
+        let epoch_cancel = Mutex::new(EpochCancel::new(0));
+        let (_control_tx, control_rx) = unbounded::<ControlMsg<SpyLinkPreviewCache>>();
+        let page_slot = Mutex::new(None);
+        let (_page_notify_tx, page_notify_rx) = bounded(1);
+        let (_favicon_tx, favicon_rx) = bounded(FAVICON_QUEUE_CAPACITY);
+        let (events_tx, events_rx) = bounded(16);
+        let (_shutdown_tx, shutdown_rx) = bounded(1);
+        let shutdown_flag = AtomicBool::new(false);
+
+        let mut state = LinkWorkerState {
+            cache: Arc::clone(&cache),
+            fetcher: &fetcher,
+            enabled: &enabled,
+            shutting_down: &shutting_down,
+            media_epoch: &media_epoch,
+            epoch_cancel: &epoch_cancel,
+            control_rx: &control_rx,
+            page_slot: &page_slot,
+            page_notify_rx: &page_notify_rx,
+            favicon_rx: &favicon_rx,
+            pending_favicons: VecDeque::new(),
+            events_tx: &events_tx,
+            shutdown_rx: &shutdown_rx,
+            shutdown_flag: &shutdown_flag,
+            attempted_hosts: BoundedSet::new(16),
+            attempted_urls: BoundedSet::new(16),
+        };
+
+        let sensitive_url =
+            HttpUrl::parse("https://example.com/reset?token=secret").expect("sensitive url");
+        state.handle_fetch_page(PageJob {
+            url: sensitive_url.clone(),
+            host: "example.com".to_owned(),
+            epoch: 0,
+        });
+
+        assert_eq!(cache.read_page_calls.load(Ordering::Acquire), 0);
+        assert_eq!(cache.write_page_calls.load(Ordering::Acquire), 0);
+        assert!(
+            state.attempted_urls.is_empty(),
+            "HostFaviconOnly URL must never be retained in attempted_urls"
+        );
+        let recorded = fetcher.recorded.lock().expect("lock").clone();
+        assert_eq!(
+            recorded,
+            vec![(
+                "https://example.com/favicon.ico".to_owned(),
+                LinkPreviewScope::HostFaviconOnly
+            )]
+        );
+        let first_event = events_rx.try_recv().expect("favicon event");
+        assert!(
+            matches!(first_event, UiEvent::FaviconLoaded { ref host, epoch: 0, .. } if host == "example.com")
+        );
+        assert!(events_rx.try_recv().is_err());
+
+        // Second request with another sensitive URL on the same host reuses cached disk favicon
+        // without calling the fetcher or touching read_page / attempted_urls.
+        let second_sensitive =
+            HttpUrl::parse("https://example.com/auth?code=another-secret").expect("url");
+        state.handle_fetch_page(PageJob {
+            url: second_sensitive,
+            host: "example.com".to_owned(),
+            epoch: 0,
+        });
+        assert_eq!(fetcher.recorded.lock().expect("lock").len(), 1);
+        assert_eq!(cache.read_page_calls.load(Ordering::Acquire), 0);
+        assert!(state.attempted_urls.is_empty());
+        let second_event = events_rx.try_recv().expect("cached favicon event");
+        assert!(
+            matches!(second_event, UiEvent::FaviconLoaded { ref host, epoch: 0, .. } if host == "example.com")
+        );
+    }
+
+    #[test]
+    fn test_set_enabled_false_and_shutdown_cancel_inflight_page_with_zero_stale_writes() {
+        let temp_dir = TempDir::new().expect("temp dir");
+
+        // Part A: set_enabled(false) cancels active mid-flight FullPage fetch with zero disk writes.
+        {
+            let (crypto, cache) = make_test_cache(&temp_dir.path().join("disable"));
+            let fetcher = Arc::new(BlockingFetcher::new());
+            let fetcher_dyn: Arc<dyn LinkPreviewFetcher> = fetcher.clone();
+            let (events_tx, events_rx) = bounded(16);
+            let (_shutdown_tx, shutdown_rx) = bounded(1);
+            let shutdown_flag = Arc::new(AtomicBool::new(false));
+            let mut worker = LinkPreviewWorker::start(
+                cache,
+                fetcher_dyn,
+                true,
+                events_tx,
+                shutdown_rx,
+                shutdown_flag,
+            )
+            .expect("start worker");
+
+            let url = HttpUrl::parse("https://disable.example/post").expect("url");
+            worker.request_page(url, "disable.example".to_owned());
+            fetcher.wait_until_started();
+
+            worker.set_enabled(false);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while fetcher.cancelled_calls.load(Ordering::Acquire) == 0 && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(fetcher.cancelled_calls.load(Ordering::Acquire), 1);
+            assert!(events_rx.recv_timeout(Duration::from_millis(80)).is_err());
+
+            worker.shutdown();
+            let disk = DiskLinkPreviewCache::new(
+                temp_dir.path().join("disable").join("link_previews"),
+                crypto,
+            );
+            assert!(
+                disk.read_page("https://disable.example/post")
+                    .expect("read page")
+                    .is_none()
+            );
+            assert!(
+                disk.read_favicon("disable.example")
+                    .expect("read favicon")
+                    .is_none()
+            );
+        }
+
+        // Part B: shutdown() cancels active mid-flight FullPage fetch immediately with zero disk writes.
+        {
+            let (crypto, cache) = make_test_cache(&temp_dir.path().join("shutdown"));
+            let fetcher = Arc::new(BlockingFetcher::new());
+            let fetcher_dyn: Arc<dyn LinkPreviewFetcher> = fetcher.clone();
+            let (events_tx, events_rx) = bounded(16);
+            let (_shutdown_tx, shutdown_rx) = bounded(1);
+            let shutdown_flag = Arc::new(AtomicBool::new(false));
+            let mut worker = LinkPreviewWorker::start(
+                cache,
+                fetcher_dyn,
+                true,
+                events_tx,
+                shutdown_rx,
+                shutdown_flag,
+            )
+            .expect("start worker");
+
+            let url = HttpUrl::parse("https://shutdown.example/post").expect("url");
+            worker.request_page(url, "shutdown.example".to_owned());
+            fetcher.wait_until_started();
+
+            let started = Instant::now();
+            worker.shutdown();
+            assert!(started.elapsed() < Duration::from_secs(1));
+            assert_eq!(fetcher.cancelled_calls.load(Ordering::Acquire), 1);
+            assert!(events_rx.try_recv().is_err());
+
+            let disk = DiskLinkPreviewCache::new(
+                temp_dir.path().join("shutdown").join("link_previews"),
+                crypto,
+            );
+            assert!(
+                disk.read_page("https://shutdown.example/post")
+                    .expect("read page")
+                    .is_none()
+            );
+            assert!(
+                disk.read_favicon("shutdown.example")
+                    .expect("read favicon")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn test_clear_cache_drains_stale_favicons_so_fresh_requests_succeed() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let (_crypto, cache) = make_test_cache(temp_dir.path());
+        let fetcher = Arc::new(BlockingFetcher::new());
+        let fetcher_dyn: Arc<dyn LinkPreviewFetcher> = fetcher.clone();
+        let (events_tx, events_rx) = bounded(32);
+        let (_shutdown_tx, shutdown_rx) = bounded(1);
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+
+        let mut worker = LinkPreviewWorker::start(
+            cache,
+            fetcher_dyn,
+            true,
+            events_tx,
+            shutdown_rx,
+            shutdown_flag,
+        )
+        .expect("start worker");
+
+        // Block worker on initial fetch and fill the bounded favicon queue with stale epoch-0 jobs.
+        worker.request_favicon("blocking.example".to_owned());
+        fetcher.wait_until_started();
+        for idx in 0..FAVICON_QUEUE_CAPACITY {
+            worker.request_favicon(format!("stale-{idx}.example"));
+        }
+
+        // Clearing cache cancels the in-flight fetch, bumps epoch to 1, and drains stale jobs.
+        worker.clear_cache();
+        assert_eq!(worker.media_epoch(), 1);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fetcher.cancelled_calls.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Wait until worker processes ControlMsg::ClearCache and drains stale epoch-0 entries,
+        // then request a fresh epoch-1 favicon and confirm it loads without stale hosts running.
+        let mut loaded = false;
+        let retry_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < retry_deadline {
+            worker.request_favicon("fresh.example".to_owned());
+            if let Ok(UiEvent::FaviconLoaded { host, epoch, .. }) =
+                events_rx.recv_timeout(Duration::from_millis(50))
+            {
+                assert_eq!(host, "fresh.example");
+                assert_eq!(epoch, 1);
+                loaded = true;
+                break;
+            }
+        }
+        assert!(loaded, "fresh epoch-1 favicon must load after clear_cache");
+        let log = fetcher.order_log.lock().expect("log").clone();
+        assert!(
+            log.iter().all(|entry| !entry.contains("stale-")),
+            "stale epoch-0 favicon jobs must never be fetched after clear_cache: {log:?}"
+        );
+
+        worker.shutdown();
+    }
+
+    #[test]
+    fn test_handle_control_clear_cache_drops_stale_and_preserves_current_epoch_favicons() {
+        let cache = Arc::new(SpyLinkPreviewCache::default());
+        let fetcher = ScopeRecordingFetcher::new();
+        let enabled = AtomicBool::new(true);
+        let shutting_down = AtomicBool::new(false);
+        let media_epoch = AtomicU64::new(1);
+        let epoch_cancel = Mutex::new(EpochCancel::new(1));
+        let (_control_tx, control_rx) = unbounded::<ControlMsg<SpyLinkPreviewCache>>();
+        let page_slot = Mutex::new(None);
+        let (_page_notify_tx, page_notify_rx) = bounded(1);
+        let (favicon_tx, favicon_rx) = bounded(FAVICON_QUEUE_CAPACITY);
+        let (events_tx, _events_rx) = bounded(16);
+        let (_shutdown_tx, shutdown_rx) = bounded(1);
+        let shutdown_flag = AtomicBool::new(false);
+
+        favicon_tx
+            .send(FaviconJob {
+                host: "stale-0.example".to_owned(),
+                epoch: 0,
+            })
+            .expect("send stale");
+        favicon_tx
+            .send(FaviconJob {
+                host: "fresh-1.example".to_owned(),
+                epoch: 1,
+            })
+            .expect("send fresh");
+        favicon_tx
+            .send(FaviconJob {
+                host: "stale-0b.example".to_owned(),
+                epoch: 0,
+            })
+            .expect("send second stale");
+
+        let mut state = LinkWorkerState {
+            cache,
+            fetcher: &fetcher,
+            enabled: &enabled,
+            shutting_down: &shutting_down,
+            media_epoch: &media_epoch,
+            epoch_cancel: &epoch_cancel,
+            control_rx: &control_rx,
+            page_slot: &page_slot,
+            page_notify_rx: &page_notify_rx,
+            favicon_rx: &favicon_rx,
+            pending_favicons: VecDeque::from([FaviconJob {
+                host: "pending-stale.example".to_owned(),
+                epoch: 0,
+            }]),
+            events_tx: &events_tx,
+            shutdown_rx: &shutdown_rx,
+            shutdown_flag: &shutdown_flag,
+            attempted_hosts: BoundedSet::new(16),
+            attempted_urls: BoundedSet::new(16),
+        };
+
+        assert!(state.handle_control(ControlMsg::ClearCache));
+        assert!(favicon_rx.try_recv().is_err());
+        assert_eq!(state.pending_favicons.len(), 1);
+        assert_eq!(state.pending_favicons[0].host, "fresh-1.example");
+        assert_eq!(state.pending_favicons[0].epoch, 1);
     }
 }

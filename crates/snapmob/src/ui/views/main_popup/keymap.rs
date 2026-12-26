@@ -3,7 +3,7 @@ use snapmob_core::domain::ContentType;
 
 use super::{ActiveOverlay, EscapeOutcome, MainPopupView, resolve_escape_action};
 use crate::{
-    coordinator::{PasteMode, UiCommand},
+    coordinator::{ConfigPatch, PasteMode, UiCommand},
     ui::components::{
         clip_list::scroll_target_for_row, confirm_dialog::ConfirmDialogKind,
         hotkey_recorder::gpui_keystroke_to_chord,
@@ -167,7 +167,7 @@ impl MainPopupView {
                 Ok(hotkey) => {
                     self.settings_state.is_recording_hotkey = false;
                     self.settings_state.hotkey_error = None;
-                    self.update_config(cx, |cfg| cfg.hotkey = hotkey);
+                    self.patch_config(ConfigPatch::SetHotkey(hotkey), cx);
                 }
                 Err(message) => {
                     self.settings_state.hotkey_error = Some(message.to_owned());

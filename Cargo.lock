@@ -5542,6 +5542,7 @@ dependencies = [
  "snapmob-core",
  "snapmob-platform",
  "snapmob-storage",
+ "tempfile",
  "tracing",
  "winresource",
 ]

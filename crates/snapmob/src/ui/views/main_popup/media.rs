@@ -12,10 +12,8 @@ use snapmob_core::domain::{BlobId, HttpUrl, RgbaImage, extract_host_lowercase};
 use super::MainPopupView;
 use crate::{
     coordinator::{LinkPreviewRender, UiCommand},
-    ui::{
-        components::clip_list::{LIST_ROW_HEIGHT_PX, ListRow},
-        rgba_to_render_image,
-    },
+    render_image::rgba_to_render_image,
+    ui::components::clip_list::{LIST_ROW_HEIGHT_PX, ListRow},
 };
 
 pub(super) const MAX_CACHED_ICONS: usize = 64;

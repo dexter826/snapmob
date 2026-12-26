@@ -9,6 +9,7 @@ use snapmob_core::{
     services::SearchSectionKind,
 };
 
+pub use crate::coordinator::{ClipListEntry, ListRow};
 use crate::ui::{
     assets::{UiIcon, content_type_icon, render_icon},
     theme::ThemePalette,
@@ -20,34 +21,6 @@ pub const LIST_ROW_HEIGHT_PX: f32 = 34.0;
 pub struct ListMediaMaps<'a> {
     pub image_thumbnails: &'a HashMap<BlobId, Arc<RenderImage>>,
     pub favicons: &'a HashMap<String, Arc<RenderImage>>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ClipListEntry {
-    pub id: ClipId,
-    pub content_type: ContentType,
-    pub snippet: String,
-    pub is_pinned: bool,
-    pub color_rgba: Option<[u8; 4]>,
-    pub image_blob_id: Option<BlobId>,
-    pub link_host: Option<String>,
-    pub can_fetch_favicon: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ListRow {
-    SectionHeader(SearchSectionKind),
-    Entry(ClipListEntry),
-}
-
-impl ListRow {
-    #[must_use]
-    pub const fn entry_id(&self) -> Option<ClipId> {
-        match self {
-            Self::SectionHeader(_) => None,
-            Self::Entry(entry) => Some(entry.id),
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default)]

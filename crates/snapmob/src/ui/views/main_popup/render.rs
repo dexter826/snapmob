@@ -168,7 +168,7 @@ impl MainPopupView {
         let on_copy_text: CopyTextCallback =
             Rc::new(move |value: String, _window: &mut Window, cx: &mut App| {
                 if let Some(view) = entity.upgrade() {
-                    view.update(cx, |this, cx| this.copy_preview_text(value, cx));
+                    view.update(cx, |this, _| this.copy_preview_text(value));
                 }
             });
 

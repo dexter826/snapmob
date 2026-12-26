@@ -12,7 +12,7 @@ use snapmob_core::{
     services::SearchIndex,
 };
 
-use crate::ui::components::clip_list::{ClipListEntry, ListRow};
+use super::protocol::{ClipListEntry, ListRow};
 
 pub(super) const DEFAULT_RETENTION_DELAY: Duration = Duration::from_secs(2);
 pub(super) const DEFAULT_RETENTION_BURST_CAP: usize = 32;
@@ -57,6 +57,11 @@ impl RetentionScheduler {
         self.deadline = None;
     }
 
+    pub(super) fn reschedule_after(&mut self, now: Instant, delay: Duration) {
+        self.dirty = true;
+        self.deadline = Some(now + delay);
+    }
+
     pub(super) const fn is_dirty(&self) -> bool {
         self.dirty
     }
@@ -71,7 +76,6 @@ impl RetentionScheduler {
 #[derive(Default)]
 pub(super) struct IndexedCatalog {
     index: SearchIndex,
-    indexed_ids: HashSet<ClipId>,
     color_swatches: HashMap<ClipId, [u8; 4]>,
     image_blobs: HashMap<ClipId, BlobId>,
     link_meta: HashMap<ClipId, (Option<String>, bool)>,
@@ -80,7 +84,6 @@ pub(super) struct IndexedCatalog {
 impl IndexedCatalog {
     pub(super) fn upsert(&mut self, item: &ClipItem) {
         self.index.upsert(item);
-        self.indexed_ids.insert(item.id);
         match &item.payload {
             ClipPayload::Color(color) => {
                 self.color_swatches.insert(item.id, color.rgba());
@@ -110,55 +113,32 @@ impl IndexedCatalog {
 
     pub(super) fn remove(&mut self, id: ClipId) {
         self.index.remove(id);
-        self.indexed_ids.remove(&id);
         self.color_swatches.remove(&id);
         self.image_blobs.remove(&id);
         self.link_meta.remove(&id);
     }
 
     pub(super) fn total_items(&self) -> usize {
-        self.indexed_ids.len()
+        self.index.len()
     }
 
-    /// Runs ONE authenticated visit pass to rebuild the index, ID set, row metadata, and
+    /// Runs ONE authenticated visit pass to rebuild the index, row metadata, and
     /// collect all referenced `BlobId`s atomically.
     pub(super) fn rebuild_from_visit<E>(
         &mut self,
         visit: impl FnOnce(&mut dyn FnMut(&ClipItem)) -> Result<(), E>,
     ) -> Result<HashSet<BlobId>, E> {
-        let mut next_index = SearchIndex::default();
-        let mut next_ids = HashSet::new();
-        let mut next_colors = HashMap::new();
-        let mut next_image_blobs = HashMap::new();
-        let mut next_link_meta = HashMap::new();
+        let mut next = Self::default();
         let mut referenced_blobs = HashSet::new();
 
         visit(&mut |item| {
-            next_index.upsert(item);
-            next_ids.insert(item.id);
-            match &item.payload {
-                ClipPayload::Color(color) => {
-                    next_colors.insert(item.id, color.rgba());
-                }
-                ClipPayload::Image { blob_id, .. } => {
-                    next_image_blobs.insert(item.id, blob_id.clone());
-                    referenced_blobs.insert(blob_id.clone());
-                }
-                ClipPayload::Link { url } => {
-                    let host = extract_host_lowercase(url);
-                    let can_fetch_favicon = host.is_some()
-                        && classify_link_preview_scope(url) != LinkPreviewScope::Blocked;
-                    next_link_meta.insert(item.id, (host, can_fetch_favicon));
-                }
-                _ => {}
+            next.upsert(item);
+            if let ClipPayload::Image { blob_id, .. } = &item.payload {
+                referenced_blobs.insert(blob_id.clone());
             }
         })?;
 
-        self.index = next_index;
-        self.indexed_ids = next_ids;
-        self.color_swatches = next_colors;
-        self.image_blobs = next_image_blobs;
-        self.link_meta = next_link_meta;
+        *self = next;
         Ok(referenced_blobs)
     }
 

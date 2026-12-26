@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use gpui::{ClipboardItem, Context, ScrollStrategy, Window};
+use gpui::{Context, ScrollStrategy, Window};
 use snapmob_core::{
     config::Config,
     domain::{BlobId, ClipId, ClipItem, ClipPayload},
@@ -408,10 +408,8 @@ impl MainPopupView {
             .update(cx, |state, cx| state.set_value(next_text, window, cx));
     }
 
-    pub(super) fn copy_preview_text(&mut self, value: String, cx: &mut Context<Self>) {
-        let notice = UiNotification::info(format!("Copied {value}"));
-        cx.write_to_clipboard(ClipboardItem::new_string(value));
-        self.set_notification(notice, cx);
+    pub(super) fn copy_preview_text(&self, value: String) {
+        (self.send_command)(UiCommand::CopyText { text: value });
     }
 
     pub(super) fn clear_preview_on_hide(

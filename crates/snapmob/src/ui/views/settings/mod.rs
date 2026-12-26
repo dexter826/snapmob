@@ -6,13 +6,16 @@ use std::rc::Rc;
 
 use gpui::{App, Entity, Window, prelude::*};
 use gpui_component::input::InputState;
-use snapmob_core::config::{BackdropMode, Config, ThemeMode};
-use snapmob_core::services::{LatestRelease, UpdateCheckOutcome, cached_update_release};
+use snapmob_core::{
+    config::{BackdropMode, Config, ThemeMode},
+    domain::ExeName,
+    services::{LatestRelease, UpdateCheckOutcome, cached_update_release},
+};
 
 use crate::coordinator::UiNotification;
 
 pub use render::render_settings_view;
-pub use validation::{append_excluded_app, parse_positive_setting};
+pub use validation::{parse_positive_setting, validate_new_excluded_app};
 
 pub const RETENTION_DAY_PRESETS: [(u32, &str); 5] = [
     (7, "7 days"),
@@ -41,7 +44,7 @@ const UP_TO_DATE_MESSAGE: &str = "You're up to date.";
 
 pub type SettingsActionCallback = Rc<dyn Fn(SettingsAction, &mut Window, &mut App)>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SettingsAction {
     Back,
     SetRetentionDays(u32),
@@ -57,7 +60,7 @@ pub enum SettingsAction {
     ToggleRecordHotkey,
     ResetHotkey,
     AddExcludedApp,
-    RemoveExcludedApp(usize),
+    RemoveExcludedApp(ExeName),
     ApplyMaxItems,
     ApplyMaxImageMb,
     OpenClearHistoryConfirm,

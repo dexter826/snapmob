@@ -9,15 +9,15 @@ use std::{
 use crossbeam_channel::{Receiver, Sender, select};
 use gpui::RenderImage;
 use snapmob_core::{
-    config::{AppearanceConfig, Config},
-    domain::{BlobId, ClipId, ClipItem, HttpUrl, RgbaImage, TypeFilter},
+    config::{AppearanceConfig, BackdropMode, Config, ThemeMode},
+    domain::{
+        BlobId, ClipId, ClipItem, ContentType, ExeName, HotkeyChord, HttpUrl, RgbaImage, TypeFilter,
+    },
     ports::{DeleteAllScope, HotkeyBackendKind, PasteOutcome},
-    services::UpdateCheckOutcome,
+    services::{SearchSectionKind, UpdateCheckOutcome},
 };
 use snapmob_platform::{SelfWriteSuppressor, WinHotkeyManager, WindowTarget};
 use snapmob_storage::OpenedStorage;
-
-use crate::ui::components::clip_list::ListRow;
 
 /// Verbatim notice shown when auto-paste cannot send input to an elevated target window.
 pub const ADMIN_PASTE_NOTICE: &str =
@@ -99,6 +99,49 @@ pub fn notification_for_paste_outcome(outcome: PasteOutcome) -> Option<UiNotific
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipListEntry {
+    pub id: ClipId,
+    pub content_type: ContentType,
+    pub snippet: String,
+    pub is_pinned: bool,
+    pub color_rgba: Option<[u8; 4]>,
+    pub image_blob_id: Option<BlobId>,
+    pub link_host: Option<String>,
+    pub can_fetch_favicon: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListRow {
+    SectionHeader(SearchSectionKind),
+    Entry(ClipListEntry),
+}
+
+impl ListRow {
+    #[must_use]
+    pub const fn entry_id(&self) -> Option<ClipId> {
+        match self {
+            Self::SectionHeader(_) => None,
+            Self::Entry(entry) => Some(entry.id),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfigPatch {
+    SetRetentionDays(Option<u32>),
+    SetMaxItems(u32),
+    SetMaxImageMb(u32),
+    SetThemeMode(ThemeMode),
+    SetBackdropMode(BackdropMode),
+    SetLaunchAtStartup(bool),
+    SetFetchLinkPreviews(bool),
+    SetCheckForUpdates(bool),
+    SetHotkey(HotkeyChord),
+    AddExcludedApp(ExeName),
+    RemoveExcludedApp(ExeName),
+}
+
 #[derive(Clone, Debug)]
 pub struct LinkPreviewRender {
     pub title: Option<String>,
@@ -138,6 +181,9 @@ pub enum UiCommand {
     CopyOnly {
         id: ClipId,
     },
+    CopyText {
+        text: String,
+    },
     TogglePin {
         id: ClipId,
     },
@@ -151,20 +197,17 @@ pub enum UiCommand {
     OpenUrl {
         url: HttpUrl,
     },
-    RevealInExplorer {
-        path: PathBuf,
+    OpenItemUrl {
+        id: ClipId,
+    },
+    RevealItemInExplorer {
+        id: ClipId,
     },
     RequestImageThumbnails(Vec<BlobId>),
     RequestLinkFavicons(Vec<String>),
-    UpdateConfig(Config),
-    SetAutomaticUpdateChecks(bool),
+    PatchConfig(ConfigPatch),
     CheckForUpdates {
         manual: bool,
-    },
-    /// Internal: delivered by the fetch thread through the same command
-    /// channel so the coordinator clears its in-flight flag on its own loop.
-    UpdateCheckFinished {
-        outcome: UpdateCheckOutcome,
     },
     #[cfg(test)]
     Shutdown,

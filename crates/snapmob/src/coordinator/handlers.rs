@@ -1,15 +1,19 @@
-use std::{sync::atomic::Ordering, time::Instant};
+use std::{
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
 
 use snapmob_core::{
     domain::{
-        ClipId, ClipPayload, LinkPreviewScope, TypeFilter, classify_link_preview_scope,
+        ClipId, ClipItem, ClipPayload, LinkPreviewScope, TypeFilter, classify_link_preview_scope,
         extract_host_lowercase,
     },
     ports::{
-        AppInfoProvider, BlobStore, ClipboardEvent, DeleteAllScope, HistoryRepository, IconCache,
-        InsertError, PasteContent, PasteEngine, PasteOutcome, ShellLauncher,
+        AppInfoProvider as _, BlobStore as _, ClipboardEvent, DeleteAllScope,
+        HistoryRepository as _, IconCache as _, InsertError, PasteContent, PasteEngine as _,
+        PasteOutcome, ShellLauncher as _,
     },
-    services::{IngestError, IngestOutcome},
+    services::{IngestError, IngestOutcome, UpdateCheckOutcome},
 };
 use snapmob_platform::WindowTarget;
 
@@ -18,20 +22,43 @@ use super::{
     notification_for_paste_outcome, now_unix_ms,
     protocol::{PasteMode, UiCommand, UiEvent, UiNotification},
     should_surface_paste_notice,
-    worker::{WorkerBackend, WorkerState},
+    worker::{RetentionMode, WorkerBackend, WorkerBlobStore as _, WorkerPorts, WorkerState},
 };
 
-impl WorkerState<'_> {
+const STORAGE_UNAVAILABLE_NOTICE: &str = "Clipboard storage is temporarily unavailable";
+const ITEM_UNAVAILABLE_NOTICE: &str = "Clipboard item is no longer available";
+
+impl<P: WorkerPorts> WorkerState<'_, P> {
     fn handle_select_item(&mut self, id: ClipId, request_id: u64, refresh_metadata_only: bool) {
-        let Some(service) = self.service.as_ref() else {
+        if !self.ensure_storage_open() {
+            self.emit(UiEvent::SelectedItemLoaded {
+                request_id,
+                item: None,
+                preserve_preview: refresh_metadata_only,
+            });
             return;
-        };
-        let item = match service.repository().get(id) {
-            Ok(item) => item,
-            Err(err) => {
-                tracing::warn!("failed to load clip {}: {err}", id.value());
-                let _ = self.handle_storage_error(&err);
+        }
+        let item = {
+            let Some(service) = self.storage.as_ref() else {
+                self.emit(UiEvent::SelectedItemLoaded {
+                    request_id,
+                    item: None,
+                    preserve_preview: refresh_metadata_only,
+                });
                 return;
+            };
+            match service.repository().get(id) {
+                Ok(item) => item,
+                Err(err) => {
+                    tracing::warn!("failed to load clip {}: {err}", id.value());
+                    self.emit(UiEvent::SelectedItemLoaded {
+                        request_id,
+                        item: None,
+                        preserve_preview: refresh_metadata_only,
+                    });
+                    let _ = self.handle_storage_error(&err);
+                    return;
+                }
             }
         };
 
@@ -90,9 +117,12 @@ impl WorkerState<'_> {
     }
 
     fn write_item_to_clipboard(&mut self, id: ClipId, mode: PasteMode) -> Result<bool, String> {
+        if !self.ensure_storage_open() {
+            return Err(STORAGE_UNAVAILABLE_NOTICE.to_owned());
+        }
         let item = {
-            let Some(service) = self.service.as_ref() else {
-                return Err("Clipboard storage is unavailable".to_owned());
+            let Some(service) = self.storage.as_ref() else {
+                return Err(STORAGE_UNAVAILABLE_NOTICE.to_owned());
             };
             match service.repository().get(id) {
                 Ok(Some(item)) => item,
@@ -125,8 +155,8 @@ impl WorkerState<'_> {
                 .paste_engine
                 .write_clipboard(PasteContent::FilePaths(paths)),
             (ClipPayload::Image { blob_id, .. }, PasteMode::Default) => {
-                let Some(service) = self.service.as_ref() else {
-                    return Err("Clipboard storage is unavailable".to_owned());
+                let Some(service) = self.storage.as_ref() else {
+                    return Err(STORAGE_UNAVAILABLE_NOTICE.to_owned());
                 };
                 let image = service
                     .blobs()
@@ -142,7 +172,7 @@ impl WorkerState<'_> {
 
         write_result.map_err(|err| format!("Could not write to clipboard: {err}"))?;
 
-        if let Some(service) = self.service.as_mut() {
+        if let Some(service) = self.storage.as_mut() {
             match service.promote_on_recall(id, now_unix_ms()) {
                 Ok(Some(promoted)) => self.catalog.upsert(&promoted),
                 Ok(None) => {}
@@ -156,7 +186,7 @@ impl WorkerState<'_> {
     }
 
     fn handle_paste_command(&mut self, id: ClipId, mode: PasteMode, target: Option<WindowTarget>) {
-        if let Some(service) = self.service.as_ref() {
+        if let Some(service) = self.storage.as_ref() {
             service.blobs().shrink_cache_on_hide();
         }
         match self.write_item_to_clipboard(id, mode) {
@@ -188,7 +218,12 @@ impl WorkerState<'_> {
                     }
                 }
             }
-            Ok(false) => {}
+            Ok(false) => {
+                self.emit(UiEvent::PasteCompleted {
+                    notification: Some(UiNotification::info(ITEM_UNAVAILABLE_NOTICE)),
+                    surface_popup: true,
+                });
+            }
             Err(message) => {
                 self.emit(UiEvent::PasteCompleted {
                     notification: Some(UiNotification::error(message)),
@@ -199,7 +234,7 @@ impl WorkerState<'_> {
     }
 
     fn handle_copy_only_command(&mut self, id: ClipId) {
-        if let Some(service) = self.service.as_ref() {
+        if let Some(service) = self.storage.as_ref() {
             service.blobs().shrink_cache_on_hide();
         }
         match self.write_item_to_clipboard(id, PasteMode::Default) {
@@ -209,15 +244,127 @@ impl WorkerState<'_> {
                     "Copied to clipboard",
                 )));
             }
-            Ok(false) => {}
+            Ok(false) => {
+                self.emit(UiEvent::Notification(UiNotification::info(
+                    ITEM_UNAVAILABLE_NOTICE,
+                )));
+            }
             Err(message) => {
                 self.emit(UiEvent::Notification(UiNotification::error(message)));
             }
         }
     }
 
+    fn handle_copy_text(&self, text: &str) {
+        match self.paste_engine.write_clipboard(PasteContent::Text(text)) {
+            Ok(()) => {
+                self.emit(UiEvent::Notification(UiNotification::info(format!(
+                    "Copied {text}"
+                ))));
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "could not write text to clipboard");
+                self.emit(UiEvent::Notification(UiNotification::error(format!(
+                    "Could not write to clipboard: {err}"
+                ))));
+            }
+        }
+    }
+
+    fn load_item_for_action(&mut self, id: ClipId, action_name: &str) -> Option<ClipItem> {
+        if !self.ensure_storage_open() {
+            self.emit(UiEvent::Notification(UiNotification::error(
+                STORAGE_UNAVAILABLE_NOTICE,
+            )));
+            return None;
+        }
+        let item = {
+            let service = self.storage.as_ref()?;
+            match service.repository().get(id) {
+                Ok(item) => item,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        clip_id = id.value(),
+                        action = action_name,
+                        "failed to load clipboard item"
+                    );
+                    if !self.handle_storage_error(&err) {
+                        self.emit(UiEvent::Notification(UiNotification::error(
+                            "Could not load clipboard item",
+                        )));
+                    }
+                    return None;
+                }
+            }
+        };
+        if item.is_none() {
+            self.emit(UiEvent::Notification(UiNotification::info(
+                ITEM_UNAVAILABLE_NOTICE,
+            )));
+        }
+        item
+    }
+
+    fn handle_open_item_url(&mut self, id: ClipId) {
+        let Some(item) = self.load_item_for_action(id, "OpenItemUrl") else {
+            return;
+        };
+        match item.payload {
+            ClipPayload::Link { url } => {
+                if let Err(err) = self.shell_launcher.open_url(&url) {
+                    tracing::warn!(error = %err, "could not open link");
+                    self.emit(UiEvent::Notification(UiNotification::error(
+                        "Couldn't open the link.",
+                    )));
+                }
+            }
+            _ => {
+                self.emit(UiEvent::Notification(UiNotification::warning(
+                    "Selected clipboard item is not a link",
+                )));
+            }
+        }
+    }
+
+    fn handle_reveal_item_in_explorer(&mut self, id: ClipId) {
+        let Some(item) = self.load_item_for_action(id, "RevealItemInExplorer") else {
+            return;
+        };
+        match item.payload {
+            ClipPayload::File { paths, .. } => {
+                if let Some(first) = paths.first() {
+                    if let Err(err) = self.shell_launcher.reveal_in_explorer(first) {
+                        tracing::warn!(error = %err, "could not reveal file in Explorer");
+                        self.emit(UiEvent::Notification(UiNotification::error(format!(
+                            "Could not reveal file in Explorer: {err}"
+                        ))));
+                    }
+                } else {
+                    self.emit(UiEvent::Notification(UiNotification::info(
+                        "Clipboard item has no file path to reveal",
+                    )));
+                }
+            }
+            _ => {
+                self.emit(UiEvent::Notification(UiNotification::warning(
+                    "Selected clipboard item is not a file entry",
+                )));
+            }
+        }
+    }
+
     fn handle_delete_item(&mut self, id: ClipId) {
-        let Some(service) = self.service.as_mut() else {
+        if !self.ensure_storage_open() {
+            self.emit(UiEvent::Notification(UiNotification::error(
+                STORAGE_UNAVAILABLE_NOTICE,
+            )));
+            return;
+        }
+        let Some(service) = self.storage.as_mut() else {
+            self.emit(UiEvent::Notification(UiNotification::error(
+                STORAGE_UNAVAILABLE_NOTICE,
+            )));
             return;
         };
         match service.delete_item(id) {
@@ -246,7 +393,16 @@ impl WorkerState<'_> {
     }
 
     fn handle_delete_all(&mut self, scope: DeleteAllScope) {
-        let Some(service) = self.service.as_mut() else {
+        if !self.ensure_storage_open() {
+            self.emit(UiEvent::Notification(UiNotification::error(
+                STORAGE_UNAVAILABLE_NOTICE,
+            )));
+            return;
+        }
+        let Some(service) = self.storage.as_mut() else {
+            self.emit(UiEvent::Notification(UiNotification::error(
+                STORAGE_UNAVAILABLE_NOTICE,
+            )));
             return;
         };
         match service.delete_all(scope) {
@@ -281,7 +437,16 @@ impl WorkerState<'_> {
     }
 
     fn handle_toggle_pin(&mut self, id: ClipId) {
-        let Some(service) = self.service.as_mut() else {
+        if !self.ensure_storage_open() {
+            self.emit(UiEvent::Notification(UiNotification::error(
+                STORAGE_UNAVAILABLE_NOTICE,
+            )));
+            return;
+        }
+        let Some(service) = self.storage.as_mut() else {
+            self.emit(UiEvent::Notification(UiNotification::error(
+                STORAGE_UNAVAILABLE_NOTICE,
+            )));
             return;
         };
         match service.toggle_pin(id) {
@@ -302,14 +467,23 @@ impl WorkerState<'_> {
     }
 }
 
-impl WorkerBackend for WorkerState<'_> {
+impl<P: WorkerPorts> WorkerBackend for WorkerState<'_, P> {
     fn retention_scheduler(&self) -> &RetentionScheduler {
         &self.retention
+    }
+
+    fn storage_retry_after(&self, now: Instant) -> Option<Duration> {
+        self.storage.time_until_retry(now)
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
     }
 
     fn on_command(&mut self, command: UiCommand) -> bool {
         match command {
             UiCommand::PopupOpened { target } => {
+                let _ = self.ensure_storage_open();
                 let display_name = target.as_ref().and_then(|win| {
                     self.app_info
                         .source_app(Some(win))
@@ -326,7 +500,7 @@ impl WorkerBackend for WorkerState<'_> {
                 self.publish_state();
             }
             UiCommand::PopupHidden => {
-                if let Some(service) = self.service.as_ref() {
+                if let Some(service) = self.storage.as_ref() {
                     service.blobs().shrink_cache_on_hide();
                 }
             }
@@ -348,6 +522,9 @@ impl WorkerBackend for WorkerState<'_> {
             UiCommand::CopyOnly { id } => {
                 self.handle_copy_only_command(id);
             }
+            UiCommand::CopyText { text } => {
+                self.handle_copy_text(&text);
+            }
             UiCommand::TogglePin { id } => {
                 self.handle_toggle_pin(id);
             }
@@ -365,18 +542,17 @@ impl WorkerBackend for WorkerState<'_> {
             }
             UiCommand::OpenUrl { url } => {
                 if let Err(err) = self.shell_launcher.open_url(&url) {
-                    tracing::warn!(%err, "could not open link");
+                    tracing::warn!(error = %err, "could not open link");
                     self.emit(UiEvent::Notification(UiNotification::error(
                         "Couldn't open the link.",
                     )));
                 }
             }
-            UiCommand::RevealInExplorer { path } => {
-                if let Err(err) = self.shell_launcher.reveal_in_explorer(&path) {
-                    self.emit(UiEvent::Notification(UiNotification::error(format!(
-                        "Could not reveal file in Explorer: {err}"
-                    ))));
-                }
+            UiCommand::OpenItemUrl { id } => {
+                self.handle_open_item_url(id);
+            }
+            UiCommand::RevealItemInExplorer { id } => {
+                self.handle_reveal_item_in_explorer(id);
             }
             UiCommand::RequestImageThumbnails(blob_ids) => {
                 self.handle_request_image_thumbnails(blob_ids);
@@ -384,17 +560,11 @@ impl WorkerBackend for WorkerState<'_> {
             UiCommand::RequestLinkFavicons(hosts) => {
                 self.handle_request_link_favicons(hosts);
             }
-            UiCommand::UpdateConfig(next_config) => {
-                self.handle_update_config(next_config);
-            }
-            UiCommand::SetAutomaticUpdateChecks(enabled) => {
-                self.set_automatic_update_checks(enabled);
+            UiCommand::PatchConfig(patch) => {
+                self.handle_patch_config(patch);
             }
             UiCommand::CheckForUpdates { manual } => {
                 self.handle_check_for_updates(manual);
-            }
-            UiCommand::UpdateCheckFinished { outcome } => {
-                self.handle_update_check_finished(outcome);
             }
             #[cfg(test)]
             UiCommand::Shutdown => {
@@ -405,10 +575,27 @@ impl WorkerBackend for WorkerState<'_> {
         true
     }
 
+    fn on_update_check_finished(&mut self, outcome: UpdateCheckOutcome) {
+        self.handle_update_check_finished(outcome);
+    }
+
     fn on_clipboard_event(&mut self, event: ClipboardEvent) {
+        if self.paused.load(Ordering::Acquire)
+            || self
+                .config
+                .privacy
+                .excluded_apps
+                .iter()
+                .any(|ex| ex.matches(&event.source_app.exe_name))
+        {
+            return;
+        }
+        if !self.ensure_storage_open() {
+            return;
+        }
         let max_image_mb = self.config.history.max_image_mb;
-        let hmac_key = *self.crypto.hmac_key();
-        let Some(service) = self.service.as_mut() else {
+        let hmac_key = *self.hmac_key;
+        let Some(service) = self.storage.as_mut() else {
             return;
         };
         match service.ingest(event, &hmac_key, max_image_mb) {
@@ -422,14 +609,21 @@ impl WorkerBackend for WorkerState<'_> {
                 self.catalog.upsert(&item);
                 self.publish_state();
                 if self.retention.record_write(Instant::now()) {
-                    self.flush_retention(true);
+                    let _ = self.flush_retention(RetentionMode::Background);
                 }
             }
             Err(IngestError::Insert {
                 error: InsertError::Unknown(ref storage_err),
-                ..
+                ref cleanup_failure,
             }) => {
                 tracing::warn!("clip insert commit state unknown: {storage_err}; refreshing state");
+                if let Some(failure) = cleanup_failure {
+                    tracing::warn!(
+                        blob_id = failure.blob_id.as_str(),
+                        error = %failure.error,
+                        "blob cleanup failed after unknown insert outcome"
+                    );
+                }
                 if !self.handle_storage_error(storage_err) {
                     match self.rebuild_index_and_collect_blobs() {
                         Ok(_) => self.publish_state(),
@@ -446,9 +640,16 @@ impl WorkerBackend for WorkerState<'_> {
             }
             Err(IngestError::Insert {
                 error: InsertError::Uncommitted(ref storage_err),
-                ..
+                ref cleanup_failure,
             }) => {
                 tracing::warn!("clip insert uncommitted: {storage_err}");
+                if let Some(failure) = cleanup_failure {
+                    tracing::warn!(
+                        blob_id = failure.blob_id.as_str(),
+                        error = %failure.error,
+                        "blob cleanup failed after uncommitted insert"
+                    );
+                }
                 let _ = self.handle_storage_error(storage_err);
             }
             Err(IngestError::History(ref storage_err)) => {
@@ -468,16 +669,33 @@ impl WorkerBackend for WorkerState<'_> {
         )));
     }
 
+    fn on_storage_retry_due(&mut self) {
+        let _ = self.ensure_storage_open();
+    }
+
     fn on_retention_due(&mut self) {
-        self.flush_retention(true);
+        let _ = self.flush_retention(RetentionMode::Background);
     }
 
     fn on_shutdown(&mut self) {
-        self.shutdown_update_check();
+        // Cancel background children and stop watchers/hotkeys first so network I/O unwinds
+        // concurrently while dirty retention flushes.
+        if let Some(link_worker) = self.link_worker.as_ref() {
+            link_worker.begin_shutdown();
+        }
+        self.begin_shutdown_update_check();
+        drop(self.watcher.take());
+        drop(self.hotkey.take());
+
         if self.retention.is_dirty() {
             // Never publish UI events during shutdown so worker.join() cannot deadlock on a
             // full UI channel.
-            self.flush_retention(false);
+            let _ = self.flush_retention(RetentionMode::Shutdown);
+        }
+
+        self.finish_shutdown_update_check();
+        if let Some(mut link_worker) = self.link_worker.take() {
+            link_worker.shutdown();
         }
     }
 }

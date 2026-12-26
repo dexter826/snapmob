@@ -4,6 +4,7 @@ use gpui::{Entity, FontWeight, IntoElement, ParentElement, Styled, div, prelude:
 use gpui_component::input::{Input, InputState};
 use snapmob_core::{
     config::{BackdropMode, Config, ThemeMode},
+    domain::ExeName,
     ports::HotkeyBackendKind,
 };
 
@@ -216,9 +217,7 @@ pub(super) fn render_privacy_section(
         .excluded_apps
         .iter()
         .enumerate()
-        .map(|(idx, exe)| {
-            render_excluded_app_row(idx, exe.as_str(), palette, Rc::clone(on_action))
-        });
+        .map(|(idx, exe)| render_excluded_app_row(idx, exe, palette, Rc::clone(on_action)));
 
     let list_el = if config.privacy.excluded_apps.is_empty() {
         div()
@@ -331,11 +330,12 @@ fn render_excluded_app_input_bar(
 
 fn render_excluded_app_row(
     idx: usize,
-    exe_name: &str,
+    exe: &ExeName,
     palette: &ThemePalette,
     on_action: SettingsActionCallback,
 ) -> impl IntoElement {
     let hover = palette.hover_bg;
+    let exe_to_remove = exe.clone();
     div()
         .id(("excluded-app-row", idx))
         .h(px(30.0))
@@ -351,7 +351,7 @@ fn render_excluded_app_row(
             div()
                 .text_xs()
                 .text_color(palette.text_primary)
-                .child(exe_name.to_owned()),
+                .child(exe.as_str().to_owned()),
         )
         .child(
             div()
@@ -362,7 +362,11 @@ fn render_excluded_app_row(
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
                 .on_click(move |_, window, cx| {
-                    on_action(SettingsAction::RemoveExcludedApp(idx), window, cx);
+                    on_action(
+                        SettingsAction::RemoveExcludedApp(exe_to_remove.clone()),
+                        window,
+                        cx,
+                    );
                 })
                 .text_size(px(11.0))
                 .text_color(palette.danger)

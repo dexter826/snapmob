@@ -15,7 +15,8 @@ use super::{
 };
 use crate::{
     coordinator::{LinkPreviewRender, NotificationKind},
-    ui::{components::preview_pane::ImagePreviewState, rgba_to_render_image},
+    render_image::rgba_to_render_image,
+    ui::components::preview_pane::ImagePreviewState,
 };
 
 fn sample_image_item(id: i64) -> ClipItem {

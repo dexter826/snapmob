@@ -73,6 +73,22 @@ pub enum StorageError {
     Allocation(#[from] TryReserveError),
 }
 
+impl StorageError {
+    /// Returns `true` when the failure is likely transient (I/O, unresolved transaction, or
+    /// SQLite busy/locked contention) and retrying storage reopen/rebuild can recover cleanly.
+    #[must_use]
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::Io(_) | Self::UncommittedTransaction => true,
+            Self::Sqlite(err) => matches!(
+                err.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+            ),
+            _ => false,
+        }
+    }
+}
+
 impl From<rusqlite::Error> for StorageError {
     fn from(error: rusqlite::Error) -> Self {
         if error.sqlite_error_code() == Some(rusqlite::ErrorCode::TooBig) {
@@ -80,5 +96,35 @@ impl From<rusqlite::Error> for StorageError {
         } else {
             Self::Sqlite(error)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::StorageError;
+
+    #[test]
+    fn is_transient_classifies_retryable_vs_permanent_errors() {
+        assert!(StorageError::Io(io::Error::other("busy")).is_transient());
+        assert!(StorageError::UncommittedTransaction.is_transient());
+        assert!(
+            StorageError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                None,
+            ))
+            .is_transient()
+        );
+        assert!(
+            StorageError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_LOCKED),
+                None,
+            ))
+            .is_transient()
+        );
+        assert!(!StorageError::InvalidRow.is_transient());
+        assert!(!StorageError::CiphertextTampered.is_transient());
+        assert!(!StorageError::UnsupportedSchema(99).is_transient());
     }
 }

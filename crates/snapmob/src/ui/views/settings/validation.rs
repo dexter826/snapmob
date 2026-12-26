@@ -21,34 +21,29 @@ pub fn parse_positive_setting(raw: &str, field_name: &str, max_value: u32) -> Re
     Ok(parsed)
 }
 
-/// Validates and appends a new excluded executable basename to `apps` (case-insensitive dedupe).
+/// Validates a new excluded executable basename against `apps` (case-insensitive dedupe).
 ///
 /// # Errors
 /// Returns a concise English error if the executable name is invalid or already excluded.
-pub fn append_excluded_app(apps: &[ExeName], raw_input: &str) -> Result<Vec<ExeName>, String> {
+pub fn validate_new_excluded_app(apps: &[ExeName], raw_input: &str) -> Result<ExeName, String> {
     let trimmed = raw_input.trim();
     let parsed = ExeName::parse(trimmed).map_err(|_| {
         "Enter a valid executable filename ending in .exe (e.g. 1Password.exe)".to_owned()
     })?;
-    if apps
-        .iter()
-        .any(|existing| existing.as_str().eq_ignore_ascii_case(parsed.as_str()))
-    {
+    if apps.iter().any(|existing| existing.matches(&parsed)) {
         return Err(format!(
             "{} is already in the excluded list",
             parsed.as_str()
         ));
     }
-    let mut next = apps.to_vec();
-    next.push(parsed);
-    Ok(next)
+    Ok(parsed)
 }
 
 #[cfg(test)]
 mod tests {
     use snapmob_core::domain::ExeName;
 
-    use super::{append_excluded_app, parse_positive_setting};
+    use super::{parse_positive_setting, validate_new_excluded_app};
 
     #[test]
     fn test_settings_input_validation_for_numbers_and_exe_names() {
@@ -62,10 +57,10 @@ mod tests {
         assert!(parse_positive_setting("200000", "Max items", 100_000).is_err());
 
         let initial = vec![ExeName::parse("1Password.exe").expect("valid exe")];
-        let added = append_excluded_app(&initial, "KeePassXC.exe").expect("valid add");
-        assert_eq!(added.len(), 2);
-        assert!(append_excluded_app(&initial, "1password.exe").is_err());
-        assert!(append_excluded_app(&initial, "not_an_exe").is_err());
-        assert!(append_excluded_app(&initial, r"C:\Apps\secret.exe").is_err());
+        let added = validate_new_excluded_app(&initial, "KeePassXC.exe").expect("valid add");
+        assert_eq!(added.as_str(), "KeePassXC.exe");
+        assert!(validate_new_excluded_app(&initial, "1password.exe").is_err());
+        assert!(validate_new_excluded_app(&initial, "not_an_exe").is_err());
+        assert!(validate_new_excluded_app(&initial, r"C:\Apps\secret.exe").is_err());
     }
 }
