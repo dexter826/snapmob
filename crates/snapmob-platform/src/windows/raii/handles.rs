@@ -6,9 +6,9 @@ use std::{ffi::c_void, marker::PhantomData};
 use windows::{
     Win32::{
         Foundation::{
-            CloseHandle, E_INVALIDARG, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError,
-            GlobalFree, HANDLE, HGLOBAL, HLOCAL, HWND, LocalFree, RPC_E_CHANGED_MODE, S_FALSE,
-            S_OK, SetLastError,
+            CloseHandle, E_INVALIDARG, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
+            ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GetLastError, GlobalFree, HANDLE, HGLOBAL, HLOCAL,
+            HWND, LocalFree, RPC_E_CHANGED_MODE, S_FALSE, S_OK, SetLastError,
         },
         Graphics::Gdi::{DeleteObject, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC},
         Security::Cryptography::CRYPT_INTEGER_BLOB,
@@ -19,7 +19,9 @@ use windows::{
             DataExchange::{CloseClipboard, OpenClipboard, SetClipboardData},
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
             Registry::{HKEY, RegCloseKey},
-            Threading::{CreateEventW, CreateMutexW, SetEvent},
+            Threading::{
+                CreateEventW, CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent,
+            },
         },
         UI::WindowsAndMessaging::{
             DestroyIcon, GetIconInfo, HHOOK, HICON, ICONINFO, UnhookWindowsHookEx,
@@ -57,13 +59,19 @@ impl Drop for OwnedHandle {
     }
 }
 
-/// RAII owner for a manual-reset Win32 event handle created with `EVENT_MODIFY_STATE` access.
+/// RAII owner for a Win32 event handle created with `EVENT_MODIFY_STATE` access.
 pub(in crate::windows) struct OwnedEvent(OwnedHandle);
 
 impl OwnedEvent {
     pub(in crate::windows) fn create_manual_reset() -> Result<Self> {
         // SAFETY: No attributes or name are needed for the unnamed manual-reset shutdown event.
         let handle = unsafe { CreateEventW(None, true, false, None) }?;
+        Ok(Self(OwnedHandle(handle)))
+    }
+
+    pub(in crate::windows) fn create_auto_reset() -> Result<Self> {
+        // SAFETY: No attributes or name are needed for the unnamed auto-reset notification event.
+        let handle = unsafe { CreateEventW(None, false, false, None) }?;
         Ok(Self(OwnedHandle(handle)))
     }
 
@@ -159,27 +167,35 @@ impl<'a> GlobalLockGuard<'a> {
         handle: HGLOBAL,
         _clipboard: &'a ClipboardGuard,
     ) -> Result<Self> {
-        // SAFETY: Caller guarantees `handle` is a live HGLOBAL tied to `_clipboard`.
-        let size = unsafe { GlobalSize(handle) };
-        // SAFETY: Caller guarantees `handle` is a live HGLOBAL; Drop unlocks it once.
+        // SAFETY: Caller guarantees `handle` is a live HGLOBAL tied to `_clipboard`;
+        // locking first pins the movable block before querying its size, and `guard` unlocks it on drop.
         let ptr = unsafe { GlobalLock(handle) };
         if ptr.is_null() {
             return Err(Error::from_win32());
         }
-        Ok(Self {
+        let mut guard = Self {
             handle,
             ptr,
-            size,
+            size: 0,
             _owner: PhantomData,
             _not_send_sync: PhantomData,
-        })
+        };
+        // SAFETY: `handle` is locked and live while `guard` and `_clipboard` remain alive.
+        let size = unsafe { GlobalSize(handle) };
+        if size > isize::MAX.unsigned_abs() {
+            // Dropping `guard` immediately calls `GlobalUnlock(handle)`.
+            return Err(Error::from_hresult(E_INVALIDARG));
+        }
+        guard.size = size;
+        Ok(guard)
     }
 
     pub(in crate::windows) fn as_bytes(&self) -> &[u8] {
         if self.size == 0 {
             return &[];
         }
-        // SAFETY: `self.ptr` is non-null and locked for `self.size` readable bytes until Drop.
+        // SAFETY: `self.ptr` is non-null, locked for `self.size` readable bytes until Drop,
+        // and `lock` verified `self.size <= isize::MAX.unsigned_abs()`.
         unsafe { std::slice::from_raw_parts(self.ptr.cast::<u8>(), self.size) }
     }
 }
@@ -308,6 +324,22 @@ impl OwnedMutex {
             return Ok(None);
         }
         Ok(Some(Self { _handle: owned }))
+    }
+
+    /// Checks whether a named mutex currently exists without creating or acquiring it.
+    pub(in crate::windows) fn exists(name: &HSTRING) -> Result<bool> {
+        // SAFETY: `name` is a valid null-terminated UTF-16 string; opening with SYNCHRONIZE
+        // queries existence without creating a new kernel object or acquiring mutex ownership.
+        match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, name) } {
+            Ok(handle) => {
+                // SAFETY: `handle` was just opened by `OpenMutexW` and is closed immediately on drop.
+                let _owned = unsafe { OwnedHandle::from_raw(handle) };
+                Ok(true)
+            }
+            Err(err) if err.code() == ERROR_FILE_NOT_FOUND.to_hresult() => Ok(false),
+            Err(err) if err.code() == ERROR_ACCESS_DENIED.to_hresult() => Ok(true),
+            Err(err) => Err(err),
+        }
     }
 }
 

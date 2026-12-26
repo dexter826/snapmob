@@ -116,9 +116,6 @@ impl MainPopupView {
 
     pub(super) fn set_overlay(&mut self, overlay: ActiveOverlay) {
         self.overlay.active = overlay;
-        if let Some(controller) = &self.window_controller {
-            controller.set_overlay_open(overlay != ActiveOverlay::None);
-        }
     }
 
     pub(super) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {

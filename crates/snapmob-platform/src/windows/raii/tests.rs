@@ -30,11 +30,79 @@ fn owned_mutex_releases_on_drop() -> windows::core::Result<()> {
         r"Local\MOB.SnapMOB.Test.RaiiMutex.{}",
         std::process::id()
     ));
+    assert!(!OwnedMutex::exists(&name)?);
     let first = OwnedMutex::try_create(&name)?.expect("first mutex creation succeeds");
+    assert!(OwnedMutex::exists(&name)?);
     assert!(OwnedMutex::try_create(&name)?.is_none());
     drop(first);
+    assert!(!OwnedMutex::exists(&name)?);
     let third = OwnedMutex::try_create(&name)?;
     assert!(third.is_some());
+    Ok(())
+}
+
+#[test]
+fn owned_auto_reset_event_resets_after_single_wait() -> windows::core::Result<()> {
+    use windows::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject};
+
+    let event = OwnedEvent::create_auto_reset()?;
+    event.signal()?;
+    // SAFETY: `event.raw()` is a live event handle; 0ms timeout polls without blocking.
+    assert_eq!(
+        unsafe { WaitForSingleObject(event.raw(), 0) },
+        WAIT_OBJECT_0
+    );
+    // Auto-reset cleared the event on the first wait, so a second immediate wait times out.
+    // SAFETY: `event.raw()` is a live event handle; 0ms timeout polls without blocking.
+    assert_ne!(
+        unsafe { WaitForSingleObject(event.raw(), 0) },
+        WAIT_OBJECT_0
+    );
+    Ok(())
+}
+
+#[test]
+fn owned_user_data_window_sets_and_tears_down_cleanly() -> windows::core::Result<()> {
+    use windows::Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        UI::WindowsAndMessaging::{
+            DefWindowProcW, FindWindowExW, GWLP_USERDATA, GetWindowLongPtrW, HWND_MESSAGE,
+        },
+    };
+
+    unsafe extern "system" fn noop_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        // SAFETY: Always forwards to default Win32 window procedure.
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    let state = Box::new(42u64);
+    let class_name = HSTRING::from(format!("SnapMOBRaiiTestWindow.{}", std::process::id()));
+    let title = HSTRING::from(format!("SnapMOB.RaiiTestWindow.{}", std::process::id()));
+
+    // SAFETY: `noop_wnd_proc` is a valid non-unwinding WNDPROC that never dereferences GWLP_USERDATA.
+    let window = unsafe {
+        OwnedUserDataWindow::create_message_window(
+            class_name.clone(),
+            &title,
+            Some(noop_wnd_proc),
+            &*state,
+        )
+    }?;
+    assert!(std::mem::needs_drop::<OwnedUserDataWindow<'_, u64>>());
+    // SAFETY: `window.hwnd()` is owned by this thread and live until `window` drops.
+    let installed_ptr = unsafe { GetWindowLongPtrW(window.hwnd(), GWLP_USERDATA) };
+    assert_eq!(installed_ptr, std::ptr::from_ref(&*state) as isize);
+
+    drop(window);
+    // SAFETY: Searching HWND_MESSAGE after `window` dropped confirms teardown.
+    let after_drop = unsafe { FindWindowExW(Some(HWND_MESSAGE), None, &class_name, &title) };
+    assert!(after_drop.is_err() || after_drop.is_ok_and(|h| h.0.is_null()));
+    drop(state);
     Ok(())
 }
 

@@ -10,6 +10,6 @@ pub(super) use handles::{
     OwnedScreenDc,
 };
 pub(super) use window::{
-    ClipboardListenerGuard, OwnedHotKey, OwnedHwnd, OwnedWindowClass, WindowUserDataGuard,
-    run_message_loop, run_message_loop_with,
+    ClipboardListenerGuard, OwnedHotKey, OwnedHwnd, OwnedUserDataWindow, run_message_loop,
+    run_message_loop_with,
 };

@@ -40,7 +40,11 @@ impl SecretStore for WinDpapiSecretStore {
         };
         let input = CRYPT_INTEGER_BLOB {
             cbData: len,
-            pbData: plaintext.as_ptr().cast_mut(),
+            pbData: if plaintext.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                plaintext.as_ptr().cast_mut()
+            },
         };
         let mut output = CRYPT_INTEGER_BLOB::default();
         // SAFETY: `input` borrows `plaintext` for the duration of the call (DPAPI does not mutate it),
@@ -172,6 +176,13 @@ mod tests {
             .unprotect(&protected)
             .expect("DPAPI unprotect succeeds");
         assert_eq!(recovered.as_slice(), plaintext);
+
+        // Empty plaintext passes pbData = null (never a dangling non-null slice pointer);
+        // Win32 CryptProtectData rejects the null buffer cleanly rather than accepting a dangling pointer.
+        let empty_err = store
+            .protect(&[])
+            .expect_err("DPAPI protect with empty slice (pbData = null) returns error");
+        assert!(matches!(empty_err, SecretStoreError::Backend(_)));
 
         // Tampering at header, middle, end, or truncating must all classify as UnusableKey.
         let mut tampered_header = protected.clone();

@@ -4,14 +4,14 @@ use snapmob_core::{
 };
 use windows::Win32::UI::{
     Input::KeyboardAndMouse::{
-        MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU,
-        VK_LWIN, VK_MENU, VK_RCONTROL, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
+        MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VIRTUAL_KEY, VK_C, VK_CONTROL, VK_L, VK_LCONTROL,
+        VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
     },
     WindowsAndMessaging::{KBDLLHOOKSTRUCT, KBDLLHOOKSTRUCT_FLAGS, LLKHF_EXTENDED, LLKHF_INJECTED},
 };
 
 use super::{
-    WinHotkeyManager,
+    PlatformError, WinHotkeyManager,
     keymap::{
         ModifiersState, RawKeyChord, hotkey_key_to_vk, hotkey_modifiers_to_win32,
         matches_raw_chord, select_backend,
@@ -49,12 +49,30 @@ fn injected_modifiers_block_the_exact_shortcut_until_released() {
         ),
     ] {
         let mut state = ShortcutState::default();
-        assert_eq!(state.event(&win, true), KeyDisposition::Forward);
-        assert_eq!(state.event(&press, true), KeyDisposition::Forward);
-        assert_eq!(state.event(&v, true), KeyDisposition::Forward);
-        assert_eq!(state.event(&v, false), KeyDisposition::Forward);
-        assert_eq!(state.event(&release, false), KeyDisposition::Forward);
-        assert_eq!(state.event(&v, true), KeyDisposition::Candidate);
+        assert_eq!(
+            state.event_with(&win, true, |_| true),
+            KeyDisposition::Forward
+        );
+        assert_eq!(
+            state.event_with(&press, true, |_| true),
+            KeyDisposition::Forward
+        );
+        assert_eq!(
+            state.event_with(&v, true, |_| true),
+            KeyDisposition::Forward
+        );
+        assert_eq!(
+            state.event_with(&v, false, |_| true),
+            KeyDisposition::Forward
+        );
+        assert_eq!(
+            state.event_with(&release, false, |_| true),
+            KeyDisposition::Forward
+        );
+        assert_eq!(
+            state.event_with(&v, true, |vk| vk == VK_LWIN),
+            KeyDisposition::Candidate
+        );
     }
 }
 
@@ -65,16 +83,196 @@ fn injected_v_is_forwarded_and_a_consumed_physical_press_is_paired() {
     let v = key(VK_V, 0, plain);
     let injected_v = key(VK_V, 0, LLKHF_INJECTED);
     let mut state = ShortcutState::default();
-    assert_eq!(state.event(&win, true), KeyDisposition::Forward);
-    assert_eq!(state.event(&injected_v, true), KeyDisposition::Forward);
-    assert_eq!(state.event(&injected_v, false), KeyDisposition::Forward);
-    assert_eq!(state.event(&v, true), KeyDisposition::Candidate);
+    assert_eq!(
+        state.event_with(&win, true, |vk| vk == VK_RWIN),
+        KeyDisposition::Forward
+    );
+    assert_eq!(
+        state.event_with(&injected_v, true, |vk| vk == VK_RWIN),
+        KeyDisposition::Forward
+    );
+    assert_eq!(
+        state.event_with(&injected_v, false, |vk| vk == VK_RWIN),
+        KeyDisposition::Forward
+    );
+    assert_eq!(
+        state.event_with(&v, true, |vk| vk == VK_RWIN),
+        KeyDisposition::Candidate
+    );
     state.target_consumed = true;
-    assert_eq!(state.event(&injected_v, false), KeyDisposition::Forward);
-    assert_eq!(state.event(&win, false), KeyDisposition::Forward);
-    assert_eq!(state.event(&v, true), KeyDisposition::Consume);
-    assert_eq!(state.event(&v, false), KeyDisposition::Consume);
-    assert_eq!(state.event(&v, true), KeyDisposition::Forward);
+    assert_eq!(
+        state.event_with(&injected_v, false, |vk| vk == VK_RWIN),
+        KeyDisposition::Forward
+    );
+    // Genuine auto-repeat while RWin is still held stays consumed.
+    assert_eq!(
+        state.event_with(&v, true, |vk| vk == VK_RWIN),
+        KeyDisposition::Consume
+    );
+    // Releasing RWin before releasing V still consumes the paired V key-up.
+    assert_eq!(
+        state.event_with(&win, false, |_| false),
+        KeyDisposition::Forward
+    );
+    assert_eq!(
+        state.event_with(&v, false, |_| false),
+        KeyDisposition::Consume
+    );
+    assert_eq!(
+        state.event_with(&v, true, |_| false),
+        KeyDisposition::Forward
+    );
+}
+
+#[test]
+fn stuck_lwin_after_win_l_reconciles_and_forwards_plain_v() {
+    let plain = KBDLLHOOKSTRUCT_FLAGS(0);
+    let lwin = key(VK_LWIN, 0, plain);
+    let l = key(VK_L, 0, plain);
+    let v = key(VK_V, 0, plain);
+    let mut state = ShortcutState::default();
+
+    // Simulate Win+L locking the session: LWin key-up is never delivered to WH_KEYBOARD_LL.
+    assert_eq!(
+        state.event_with(&lwin, true, |vk| vk == VK_LWIN),
+        KeyDisposition::Forward
+    );
+    assert_eq!(
+        state.event_with(&l, true, |vk| vk == VK_LWIN),
+        KeyDisposition::Forward
+    );
+
+    // After unlock, OS reports LWin is no longer down; plain V must forward instead of firing Win+V.
+    assert_eq!(
+        state.event_with(&v, true, |_| false),
+        KeyDisposition::Forward
+    );
+    assert_eq!(
+        state.event_with(&v, false, |_| false),
+        KeyDisposition::Forward
+    );
+}
+
+#[test]
+fn stuck_target_consumed_recovers_after_missed_keyup_while_preserving_autorepeat() {
+    let plain = KBDLLHOOKSTRUCT_FLAGS(0);
+    let lwin = key(VK_LWIN, 0, plain);
+    let v = key(VK_V, 0, plain);
+    let mut state = ShortcutState::default();
+
+    assert_eq!(
+        state.event_with(&lwin, true, |vk| vk == VK_LWIN),
+        KeyDisposition::Forward
+    );
+    assert_eq!(
+        state.event_with(&v, true, |vk| vk == VK_LWIN),
+        KeyDisposition::Candidate
+    );
+    state.target_consumed = true;
+
+    // Genuine auto-repeat while LWin is still physically held remains Consume.
+    assert_eq!(
+        state.event_with(&v, true, |vk| vk == VK_LWIN),
+        KeyDisposition::Consume
+    );
+
+    // Simulate V key-up lost across UAC/elevated window, then LWin released (or its key-up lost).
+    assert_eq!(
+        state.event_with(&lwin, false, |_| false),
+        KeyDisposition::Forward
+    );
+    // Next plain V press reconciles stuck target_down/target_consumed and forwards normally.
+    assert_eq!(
+        state.event_with(&v, true, |_| false),
+        KeyDisposition::Forward
+    );
+    assert_eq!(
+        state.event_with(&v, false, |_| false),
+        KeyDisposition::Forward
+    );
+
+    // Also verify recovery when BOTH V key-up AND LWin key-up were lost simultaneously.
+    assert_eq!(
+        state.event_with(&lwin, true, |vk| vk == VK_LWIN),
+        KeyDisposition::Forward
+    );
+    assert_eq!(
+        state.event_with(&v, true, |vk| vk == VK_LWIN),
+        KeyDisposition::Candidate
+    );
+    state.target_consumed = true;
+    assert_eq!(
+        state.event_with(&v, true, |_| false),
+        KeyDisposition::Forward
+    );
+}
+
+#[test]
+fn stuck_unconsumed_target_down_recovers_on_next_chord_press() {
+    let plain = KBDLLHOOKSTRUCT_FLAGS(0);
+    let lwin = key(VK_LWIN, 0, plain);
+    let v = key(VK_V, 0, plain);
+    let mut state = ShortcutState::default();
+
+    // Plain V down whose key-up is lost on an elevated window.
+    assert_eq!(
+        state.event_with(&v, true, |_| false),
+        KeyDisposition::Forward
+    );
+    // Later user presses Win+V; oracle reports LWin down and V not previously down.
+    assert_eq!(
+        state.event_with(&lwin, true, |vk| vk == VK_LWIN),
+        KeyDisposition::Forward
+    );
+    assert_eq!(
+        state.event_with(&v, true, |vk| vk == VK_LWIN),
+        KeyDisposition::Candidate
+    );
+}
+
+#[test]
+fn shortcut_state_update_target_switches_chord_and_clears_target_flags() {
+    let plain = KBDLLHOOKSTRUCT_FLAGS(0);
+    let lwin = key(VK_LWIN, 0, plain);
+    let lshift = key(VK_LSHIFT, 0, plain);
+    let v = key(VK_V, 0, plain);
+    let c = key(VK_C, 0, plain);
+    let mut state = ShortcutState::for_chord(RawKeyChord::WIN_V);
+
+    assert_eq!(
+        state.event_with(&lwin, true, |vk| vk == VK_LWIN),
+        KeyDisposition::Forward
+    );
+    assert_eq!(
+        state.event_with(&v, true, |vk| vk == VK_LWIN),
+        KeyDisposition::Candidate
+    );
+    state.target_consumed = true;
+
+    let win_shift_c = RawKeyChord {
+        win: true,
+        ctrl: false,
+        alt: false,
+        shift: true,
+        vk: u32::from(VK_C.0),
+    };
+    state.update_target(win_shift_c);
+    assert!(!state.target_consumed);
+
+    // Old target key is now forwarded even while LWin is held.
+    assert_eq!(
+        state.event_with(&v, true, |vk| vk == VK_LWIN),
+        KeyDisposition::Forward
+    );
+    // New target chord matches using preserved LWin + new LShift.
+    assert_eq!(
+        state.event_with(&lshift, true, |vk| vk == VK_LWIN || vk == VK_LSHIFT),
+        KeyDisposition::Forward
+    );
+    assert_eq!(
+        state.event_with(&c, true, |vk| vk == VK_LWIN || vk == VK_LSHIFT),
+        KeyDisposition::Candidate
+    );
 }
 
 #[test]
@@ -190,9 +388,129 @@ fn test_hotkey_manager_registers_rebinds_and_stops_cleanly() {
 
     let manager = WinHotkeyManager::start(&initial).expect("start RegisterHotKey manager");
     assert_eq!(manager.active_backend(), HotkeyBackendKind::RegisterHotKey);
+    // Same-chord rebind is a clean no-op that preserves the active binding.
+    let noop_backend = manager.rebind(&initial).expect("same-chord rebind no-op");
+    assert_eq!(noop_backend, HotkeyBackendKind::RegisterHotKey);
     let new_backend = manager.rebind(&rebound).expect("rebind hotkey");
     assert_eq!(new_backend, HotkeyBackendKind::RegisterHotKey);
     assert_eq!(manager.active_backend(), HotkeyBackendKind::RegisterHotKey);
     assert!(manager.events().try_recv().is_err());
+    drop(manager);
+}
+
+#[test]
+fn test_hotkey_manager_atomic_rebind_preserves_previous_hotkey_on_conflict() {
+    let chord_a = HotkeyChord::new(
+        vec![
+            HotkeyModifier::Ctrl,
+            HotkeyModifier::Alt,
+            HotkeyModifier::Shift,
+        ],
+        HotkeyKey::parse("F22").expect("F22"),
+    )
+    .expect("valid chord A");
+    let chord_blocked = HotkeyChord::new(
+        vec![
+            HotkeyModifier::Ctrl,
+            HotkeyModifier::Alt,
+            HotkeyModifier::Shift,
+        ],
+        HotkeyKey::parse("F21").expect("F21"),
+    )
+    .expect("valid blocked chord");
+    let chord_b = HotkeyChord::new(
+        vec![
+            HotkeyModifier::Ctrl,
+            HotkeyModifier::Alt,
+            HotkeyModifier::Shift,
+        ],
+        HotkeyKey::parse("F20").expect("F20"),
+    )
+    .expect("valid chord B");
+
+    let blocker = WinHotkeyManager::start(&chord_blocked).expect("start blocker hotkey");
+    let manager = WinHotkeyManager::start(&chord_a).expect("start primary hotkey");
+
+    // Attempting to rebind onto an already-registered chord must fail without dropping chord_a.
+    let err = manager
+        .rebind(&chord_blocked)
+        .expect_err("rebind onto conflicting chord must fail");
+    assert!(matches!(err, PlatformError::HotkeyAlreadyRegistered));
+    assert_eq!(manager.active_backend(), HotkeyBackendKind::RegisterHotKey);
+
+    // Confirm chord_a is STILL actively held by `manager`.
+    let still_held = WinHotkeyManager::start(&chord_a);
+    assert!(matches!(
+        still_held,
+        Err(PlatformError::HotkeyAlreadyRegistered)
+    ));
+
+    // Rebinding to an available chord succeeds and releases chord_a cleanly afterwards.
+    let backend = manager.rebind(&chord_b).expect("rebind to chord B");
+    assert_eq!(backend, HotkeyBackendKind::RegisterHotKey);
+    let reclaimed_a =
+        WinHotkeyManager::start(&chord_a).expect("chord A is free after atomic rebind to chord B");
+    drop(reclaimed_a);
+    drop(manager);
+    drop(blocker);
+}
+
+#[test]
+fn test_hotkey_manager_low_level_hook_in_place_and_cross_backend_rebinds() {
+    let win_f24 = HotkeyChord::new(
+        vec![
+            HotkeyModifier::Win,
+            HotkeyModifier::Ctrl,
+            HotkeyModifier::Alt,
+            HotkeyModifier::Shift,
+        ],
+        HotkeyKey::parse("F24").expect("F24"),
+    )
+    .expect("valid Win chord");
+    let win_f23 = HotkeyChord::new(
+        vec![
+            HotkeyModifier::Win,
+            HotkeyModifier::Ctrl,
+            HotkeyModifier::Alt,
+            HotkeyModifier::Shift,
+        ],
+        HotkeyKey::parse("F23").expect("F23"),
+    )
+    .expect("valid Win chord 2");
+    let rhk_f19 = HotkeyChord::new(
+        vec![
+            HotkeyModifier::Ctrl,
+            HotkeyModifier::Alt,
+            HotkeyModifier::Shift,
+        ],
+        HotkeyKey::parse("F19").expect("F19"),
+    )
+    .expect("valid RHK chord");
+
+    let manager = WinHotkeyManager::start(&win_f24).expect("start LL hook manager");
+    assert_eq!(manager.active_backend(), HotkeyBackendKind::LowLevelHook);
+
+    // LowLevelHook -> LowLevelHook updates target chord in place without unhooking.
+    assert_eq!(
+        manager.rebind(&win_f23).expect("LL -> LL rebind"),
+        HotkeyBackendKind::LowLevelHook
+    );
+    assert_eq!(manager.active_backend(), HotkeyBackendKind::LowLevelHook);
+    assert_eq!(
+        manager.rebind(&win_f23).expect("LL same-chord no-op"),
+        HotkeyBackendKind::LowLevelHook
+    );
+
+    // LowLevelHook -> RegisterHotKey -> LowLevelHook cross-backend transitions.
+    assert_eq!(
+        manager.rebind(&rhk_f19).expect("LL -> RHK rebind"),
+        HotkeyBackendKind::RegisterHotKey
+    );
+    assert_eq!(manager.active_backend(), HotkeyBackendKind::RegisterHotKey);
+    assert_eq!(
+        manager.rebind(&win_f24).expect("RHK -> LL rebind"),
+        HotkeyBackendKind::LowLevelHook
+    );
+    assert_eq!(manager.active_backend(), HotkeyBackendKind::LowLevelHook);
     drop(manager);
 }

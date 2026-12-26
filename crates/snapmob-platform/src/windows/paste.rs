@@ -138,7 +138,7 @@ fn encode_hdrop(paths: &[PathBuf]) -> Result<Vec<u8>, PlatformError> {
     wide_units.push(0);
 
     let header_size = u32::try_from(size_of::<DROPFILES>())
-        .map_err(|_| PlatformError::InvalidArgument("DROPFILES header overflow"))?;
+        .map_err(|_| PlatformError::Internal("DROPFILES header overflow"))?;
     let mut bytes = Vec::with_capacity(size_of::<DROPFILES>() + wide_units.len() * 2);
     bytes.extend_from_slice(&header_size.to_le_bytes()); // pFiles
     bytes.extend_from_slice(&0i32.to_le_bytes()); // pt.x
@@ -351,14 +351,14 @@ fn is_process_token_elevated(process: HANDLE) -> Result<bool, PlatformError> {
     // SAFETY: `process` is a valid process handle and `raw_token` is valid output storage.
     unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut raw_token) }?;
     // SAFETY: `raw_token` was just opened by `OpenProcessToken` and is uniquely owned here.
-    let token = unsafe { OwnedHandle::from_raw(raw_token) }.ok_or(
-        PlatformError::InvalidArgument("OpenProcessToken returned invalid handle"),
-    )?;
+    let token = unsafe { OwnedHandle::from_raw(raw_token) }.ok_or(PlatformError::Internal(
+        "OpenProcessToken returned invalid handle",
+    ))?;
 
     let mut elevation = TOKEN_ELEVATION::default();
     let mut returned_len: u32 = 0;
     let info_size = u32::try_from(size_of::<TOKEN_ELEVATION>())
-        .map_err(|_| PlatformError::InvalidArgument("TOKEN_ELEVATION size overflow"))?;
+        .map_err(|_| PlatformError::Internal("TOKEN_ELEVATION size overflow"))?;
     // SAFETY: `token` is open with TOKEN_QUERY and `elevation` has `info_size` writable bytes.
     unsafe {
         GetTokenInformation(
@@ -475,7 +475,7 @@ fn send_ctrl_v() -> Result<(), PlatformError> {
         keyboard_input(VK_CONTROL, KEYEVENTF_KEYUP),
     ];
     let input_size = i32::try_from(size_of::<INPUT>())
-        .map_err(|_| PlatformError::InvalidArgument("INPUT size overflow"))?;
+        .map_err(|_| PlatformError::Internal("INPUT size overflow"))?;
     // SAFETY: `inputs` contains 4 valid keyboard INPUT records and `input_size` matches `size_of::<INPUT>()`.
     let sent = unsafe { SendInput(&inputs, input_size) };
     if sent != 4 {

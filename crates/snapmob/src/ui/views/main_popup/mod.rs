@@ -19,7 +19,7 @@ use snapmob_core::{
     domain::{BlobId, ClipItem, TypeFilter},
     ports::HotkeyBackendKind,
 };
-use snapmob_platform::{WinWindowController, WindowTarget};
+use snapmob_platform::WindowTarget;
 
 use events::{notification_dismiss_duration, should_clear_notification_on_hide};
 use media::{
@@ -181,7 +181,6 @@ pub struct MainPopupView {
     pub(super) appearance: AppearanceState,
     pub(super) send_command: CommandSender,
     pub(super) hide_and_send: HideCallback,
-    pub(super) window_controller: Option<Rc<WinWindowController>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -241,7 +240,6 @@ impl MainPopupView {
             appearance,
             send_command: init.send_command,
             hide_and_send: init.hide_and_send,
-            window_controller: None,
             _subscriptions: subscriptions,
         }
     }
@@ -313,13 +311,7 @@ impl MainPopupView {
                 && this.popup_visible
                 && this.overlay.active == ActiveOverlay::None
             {
-                let should_hide = this
-                    .window_controller
-                    .as_ref()
-                    .is_none_or(|ctrl| ctrl.should_hide_on_deactivate());
-                if should_hide {
-                    this.hide_popup(Some(UiCommand::PopupHidden), Some(window), cx);
-                }
+                this.hide_popup(Some(UiCommand::PopupHidden), Some(window), cx);
             }
         });
 
@@ -331,10 +323,6 @@ impl MainPopupView {
             max_image_enter_sub,
             activation_sub,
         ]
-    }
-
-    pub fn attach_window_controller(&mut self, controller: Rc<WinWindowController>) {
-        self.window_controller = Some(controller);
     }
 
     pub fn set_appearance(

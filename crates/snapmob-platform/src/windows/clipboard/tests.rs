@@ -22,7 +22,7 @@ use super::{
     },
     watcher::capture_clipboard_update_with,
 };
-use crate::windows::WinAppInfoProvider;
+use crate::windows::{PlatformError, WinAppInfoProvider};
 
 fn make_source_app(exe: &str, display: &str) -> SourceAppInfo {
     SourceAppInfo {
@@ -245,6 +245,167 @@ fn test_dib_v5_and_dib_to_rgba_conversion() {
     assert_eq!(rgba_v5.width(), 1);
     assert_eq!(rgba_v5.height(), 1);
     assert_eq!(rgba_v5.rgba(), &[0x11, 0x22, 0x33, 0x80]);
+}
+
+#[test]
+fn test_dib_to_rgba_rejects_malformed_headers_overflows_and_truncated_buffers() {
+    // Empty and <40-byte slices.
+    assert!(matches!(
+        dib_to_rgba(&[]),
+        Err(PlatformError::InvalidImageData)
+    ));
+    assert!(matches!(
+        dib_to_rgba(&[0u8; 39]),
+        Err(PlatformError::InvalidImageData)
+    ));
+
+    // biSize < 40.
+    for small_size in [0u32, 12, 39] {
+        let mut buf = make_dib_header(40, 1, 1, 32, 0);
+        buf[0..4].copy_from_slice(&small_size.to_le_bytes());
+        buf.extend_from_slice(&[0, 0, 0, 255]);
+        assert!(matches!(
+            dib_to_rgba(&buf),
+            Err(PlatformError::InvalidImageData)
+        ));
+    }
+
+    // biSize > slice.len().
+    for oversized in [44u32, 124, u32::MAX] {
+        let mut buf = make_dib_header(40, 1, 1, 32, 0);
+        buf[0..4].copy_from_slice(&oversized.to_le_bytes());
+        assert!(matches!(
+            dib_to_rgba(&buf),
+            Err(PlatformError::InvalidImageData)
+        ));
+    }
+
+    // i32::MIN height, zero height, and non-positive width.
+    for (w, h) in [(1, i32::MIN), (1, 0), (0, 1), (-1, 1)] {
+        let mut buf = make_dib_header(40, w, h, 32, 0);
+        buf.extend_from_slice(&[0, 0, 0, 255]);
+        assert!(matches!(
+            dib_to_rgba(&buf),
+            Err(PlatformError::InvalidImageData)
+        ));
+    }
+
+    // clr_used overflow / huge palette offset.
+    for clr_used in [u32::MAX, 0x4000_0000u32, 1024] {
+        let mut buf = make_dib_header(40, 1, 1, 32, 0);
+        buf[32..36].copy_from_slice(&clr_used.to_le_bytes());
+        buf.extend_from_slice(&[0, 0, 0, 255]);
+        assert!(matches!(
+            dib_to_rgba(&buf),
+            Err(PlatformError::InvalidImageData)
+        ));
+    }
+
+    // Dimensions exceeding 16,384 px side cap or 128 MiB RGBA byte cap.
+    for (w, h) in [(16_385, 1), (1, 16_385), (8_192, 4_097), (16_384, 2_049)] {
+        let buf = make_dib_header(40, w, h, 32, 0);
+        assert!(matches!(
+            dib_to_rgba(&buf),
+            Err(PlatformError::InvalidImageData)
+        ));
+    }
+
+    // Truncated pixel buffers (32bpp, 24bpp padded stride, and 40-byte BI_BITFIELDS masks/pixels).
+    let mut trunc_32 = make_dib_header(40, 2, 2, 32, 0);
+    trunc_32.extend_from_slice(&[0u8; 15]);
+    assert!(matches!(
+        dib_to_rgba(&trunc_32),
+        Err(PlatformError::InvalidImageData)
+    ));
+
+    let mut trunc_24 = make_dib_header(40, 2, 2, 24, 0);
+    // 2px * 3 = 6 bytes -> padded stride is 8 bytes -> 2 rows need 16 bytes; provide 14.
+    trunc_24.extend_from_slice(&[0u8; 14]);
+    assert!(matches!(
+        dib_to_rgba(&trunc_24),
+        Err(PlatformError::InvalidImageData)
+    ));
+
+    let mut trunc_bf_masks = make_dib_header(40, 1, 1, 32, 3);
+    trunc_bf_masks.extend_from_slice(&[0u8; 8]); // Needs 12 bytes of masks + 4 bytes of pixel.
+    assert!(matches!(
+        dib_to_rgba(&trunc_bf_masks),
+        Err(PlatformError::InvalidImageData)
+    ));
+
+    let mut trunc_bf_pixels = make_dib_header(40, 1, 1, 32, 3);
+    trunc_bf_pixels.extend_from_slice(&0x00FF_0000u32.to_le_bytes());
+    trunc_bf_pixels.extend_from_slice(&0x0000_FF00u32.to_le_bytes());
+    trunc_bf_pixels.extend_from_slice(&0x0000_00FFu32.to_le_bytes());
+    trunc_bf_pixels.extend_from_slice(&[0u8; 3]); // 1 byte short.
+    assert!(matches!(
+        dib_to_rgba(&trunc_bf_pixels),
+        Err(PlatformError::InvalidImageData)
+    ));
+
+    // BI_BITFIELDS with header size between 40 and 56 is invalid.
+    let mut mid_header_bf = make_dib_header(52, 1, 1, 32, 3);
+    mid_header_bf.extend_from_slice(&[0u8; 16]);
+    assert!(matches!(
+        dib_to_rgba(&mid_header_bf),
+        Err(PlatformError::InvalidImageData)
+    ));
+}
+
+#[test]
+fn test_dib_to_rgba_bitfields_40_masks_and_zero_alpha_promotion() {
+    // 40-byte BITMAPINFOHEADER + BI_BITFIELDS (3) with 12-byte trailing RGB masks (alpha = 255).
+    let mut dib40_bf = make_dib_header(40, 1, 1, 32, 3);
+    dib40_bf.extend_from_slice(&0x00FF_0000u32.to_le_bytes()); // R
+    dib40_bf.extend_from_slice(&0x0000_FF00u32.to_le_bytes()); // G
+    dib40_bf.extend_from_slice(&0x0000_00FFu32.to_le_bytes()); // B
+    dib40_bf.extend_from_slice(&0x0012_3456u32.to_le_bytes()); // pixel
+    let rgba40_bf = dib_to_rgba(&dib40_bf).expect("40-byte BI_BITFIELDS decodes");
+    assert_eq!(rgba40_bf.rgba(), &[0x12, 0x34, 0x56, 255]);
+
+    // Zero masks and non-contiguous masks must never panic or divide by zero.
+    let mut zero_masks = make_dib_header(40, 1, 1, 32, 3);
+    zero_masks.extend_from_slice(&[0u8; 12]);
+    zero_masks.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    let zero_rgba = dib_to_rgba(&zero_masks).expect("zero masks decode safely");
+    assert_eq!(zero_rgba.rgba(), &[0, 0, 0, 255]);
+
+    let mut non_contig = make_dib_header(124, 1, 1, 32, 3);
+    non_contig[40..44].copy_from_slice(&0x8000_0001u32.to_le_bytes());
+    non_contig[44..48].copy_from_slice(&0x00F0_0F00u32.to_le_bytes());
+    non_contig[48..52].copy_from_slice(&0x000F_00F0u32.to_le_bytes());
+    non_contig[52..56].copy_from_slice(&0u32.to_le_bytes());
+    non_contig.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    let non_contig_rgba = dib_to_rgba(&non_contig).expect("non-contiguous masks decode safely");
+    assert_eq!(non_contig_rgba.rgba(), &[255, 255, 255, 255]);
+
+    // 32bpp BI_RGB with all-zero alpha bytes promotes every pixel to opaque (alpha = 255).
+    let mut bgrx = make_dib_header(40, 2, -1, 32, 0);
+    bgrx.extend_from_slice(&[0x33, 0x22, 0x11, 0x00, 0x66, 0x55, 0x44, 0x00]);
+    let promoted = dib_to_rgba(&bgrx).expect("32bpp all-zero alpha decodes");
+    assert_eq!(
+        promoted.rgba(),
+        &[0x11, 0x22, 0x33, 255, 0x44, 0x55, 0x66, 255]
+    );
+
+    // 32bpp BI_RGB with at least one non-zero alpha preserves explicit transparent pixels.
+    let mut mixed_alpha = make_dib_header(40, 2, -1, 32, 0);
+    mixed_alpha.extend_from_slice(&[0x33, 0x22, 0x11, 0x00, 0x66, 0x55, 0x44, 0x80]);
+    let preserved = dib_to_rgba(&mixed_alpha).expect("32bpp mixed alpha decodes");
+    assert_eq!(
+        preserved.rgba(),
+        &[0x11, 0x22, 0x33, 0, 0x44, 0x55, 0x66, 0x80]
+    );
+
+    // 32bpp BI_BITFIELDS V5 with explicit alpha mask and all-zero alpha also promotes to opaque.
+    let mut v5_zero_alpha = make_dib_header(124, 1, 1, 32, 3);
+    v5_zero_alpha[40..44].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
+    v5_zero_alpha[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes());
+    v5_zero_alpha[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
+    v5_zero_alpha[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes());
+    v5_zero_alpha.extend_from_slice(&0x00AA_BBCCu32.to_le_bytes());
+    let v5_promoted = dib_to_rgba(&v5_zero_alpha).expect("DIBV5 all-zero alpha decodes");
+    assert_eq!(v5_promoted.rgba(), &[0xAA, 0xBB, 0xCC, 255]);
 }
 
 #[test]

@@ -1,47 +1,34 @@
-// Broadcast WM_SETTINGCHANGE theme listening requires a Win32 hidden window and WndProc.
+// Registry change notification watching for Windows dark/light theme changes requires Win32 FFI.
 #![allow(unsafe_code)]
 
 use std::{
-    panic::catch_unwind,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+    sync::Arc,
     thread::{self, JoinHandle},
 };
 
 use crossbeam_channel::{Receiver, Sender, bounded};
 use windows::{
     Win32::{
-        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
-        System::LibraryLoader::GetModuleHandleW,
-        UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, WINDOW_STYLE,
-            WM_SETTINGCHANGE, WS_EX_TOOLWINDOW,
+        Foundation::{ERROR_FILE_NOT_FOUND, WAIT_EVENT, WAIT_OBJECT_0},
+        System::{
+            Registry::{
+                HKEY, HKEY_CURRENT_USER, KEY_NOTIFY, REG_NOTIFY_CHANGE_LAST_SET,
+                REG_NOTIFY_CHANGE_NAME, RegNotifyChangeKeyValue, RegOpenKeyExW,
+            },
+            Threading::{INFINITE, WaitForMultipleObjects},
         },
     },
-    core::{HSTRING, w},
+    core::HSTRING,
 };
 
-use super::backdrop::read_system_is_dark;
+use super::backdrop::{PERSONALIZE_SUBKEY, read_system_is_dark};
 use crate::windows::{
     PlatformError,
-    raii::{OwnedEvent, OwnedHwnd, OwnedWindowClass, WindowUserDataGuard, run_message_loop},
+    raii::{OwnedEvent, OwnedHkey},
 };
 
-static THEME_CLASS_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-struct ThemeWatcherState {
-    last_is_dark: AtomicBool,
-    changes_tx: Sender<bool>,
-}
-
-struct ThemeWindowResources<'a> {
-    // Drop order: clear GWLP_USERDATA first (`dropck` enforces `'a`), then DestroyWindow, then UnregisterClassW.
-    _user_data: WindowUserDataGuard<'a, ThemeWatcherState>,
-    _hwnd: OwnedHwnd,
-    _class: OwnedWindowClass,
-}
+const THEMES_FALLBACK_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes";
+const WAIT_REG_EVENT: WAIT_EVENT = WAIT_EVENT(WAIT_OBJECT_0.0 + 1);
 
 pub(super) struct ThemeWatcher {
     stop: Arc<OwnedEvent>,
@@ -51,16 +38,47 @@ pub(super) struct ThemeWatcher {
 
 impl ThemeWatcher {
     pub(super) fn start() -> Result<Self, PlatformError> {
+        Self::start_watching(
+            PERSONALIZE_SUBKEY.to_owned(),
+            Some(THEMES_FALLBACK_SUBKEY.to_owned()),
+            read_system_is_dark,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn start_for_subkey(
+        subkey: String,
+        read_is_dark: impl Fn() -> Result<bool, PlatformError> + Send + 'static,
+    ) -> Result<Self, PlatformError> {
+        Self::start_watching(subkey, None, read_is_dark)
+    }
+
+    fn start_watching<F>(
+        primary_subkey: String,
+        fallback_subkey: Option<String>,
+        read_is_dark: F,
+    ) -> Result<Self, PlatformError>
+    where
+        F: Fn() -> Result<bool, PlatformError> + Send + 'static,
+    {
         let stop = Arc::new(OwnedEvent::create_manual_reset()?);
         let worker_stop = Arc::clone(&stop);
         let (changes_tx, changes_rx) = bounded(16);
         let (ready_tx, ready_rx) = bounded(1);
-        let initial_dark = read_system_is_dark().unwrap_or(true);
+        let initial_dark = read_is_dark().unwrap_or(true);
 
         let worker = thread::Builder::new()
             .name("snapmob-theme".into())
             .spawn(move || {
-                run_theme_watcher_thread(initial_dark, changes_tx, &worker_stop, &ready_tx);
+                run_theme_watcher_thread(
+                    &primary_subkey,
+                    fallback_subkey.as_deref(),
+                    initial_dark,
+                    read_is_dark,
+                    &changes_tx,
+                    &worker_stop,
+                    &ready_tx,
+                );
             })
             .map_err(PlatformError::ThemeThread)?;
 
@@ -88,132 +106,132 @@ impl Drop for ThemeWatcher {
     }
 }
 
-fn run_theme_watcher_thread(
-    initial_dark: bool,
-    changes_tx: Sender<bool>,
+fn open_notify_key(subkey: &str) -> Result<Option<OwnedHkey>, PlatformError> {
+    let wide_subkey = HSTRING::from(subkey);
+    let mut raw_key = HKEY::default();
+    // SAFETY: `wide_subkey` is valid null-terminated UTF-16 and `raw_key` is valid output storage.
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            &wide_subkey,
+            Some(0),
+            KEY_NOTIFY,
+            &raw mut raw_key,
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    status.ok()?;
+    // SAFETY: `raw_key` was just opened by `RegOpenKeyExW` and is uniquely owned here.
+    let key = unsafe { OwnedHkey::new(raw_key) }
+        .ok_or(PlatformError::Internal("RegOpenKeyExW returned null HKEY"))?;
+    Ok(Some(key))
+}
+
+fn open_theme_notify_key(
+    primary_subkey: &str,
+    fallback_subkey: Option<&str>,
+) -> Result<(OwnedHkey, bool), PlatformError> {
+    if let Some(key) = open_notify_key(primary_subkey)? {
+        return Ok((key, false));
+    }
+    if let Some(fallback) = fallback_subkey
+        && let Some(key) = open_notify_key(fallback)?
+    {
+        return Ok((key, true));
+    }
+    Err(PlatformError::Windows(ERROR_FILE_NOT_FOUND.into()))
+}
+
+fn arm_reg_notify(
+    key: &OwnedHkey,
+    watch_subtree: bool,
+    reg_event: &OwnedEvent,
+) -> Result<(), PlatformError> {
+    let filter = if watch_subtree {
+        REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET
+    } else {
+        REG_NOTIFY_CHANGE_LAST_SET
+    };
+    // SAFETY: `key` is a live HKEY opened with KEY_NOTIFY and `reg_event` is a live auto-reset
+    // event that strictly outlives `key` on this same thread, so `RegCloseKey` cancels pending
+    // asynchronous notifications before `reg_event` is closed or the thread exits.
+    unsafe {
+        RegNotifyChangeKeyValue(
+            key.raw(),
+            watch_subtree,
+            filter,
+            Some(reg_event.raw()),
+            true,
+        )
+    }
+    .ok()?;
+    Ok(())
+}
+
+fn run_theme_watcher_thread<F>(
+    primary_subkey: &str,
+    fallback_subkey: Option<&str>,
+    mut last_is_dark: bool,
+    read_is_dark: F,
+    changes_tx: &Sender<bool>,
     stop: &OwnedEvent,
     ready_tx: &Sender<Result<(), PlatformError>>,
-) {
-    let state = Box::new(ThemeWatcherState {
-        last_is_dark: AtomicBool::new(initial_dark),
-        changes_tx,
-    });
-
-    let _resources = match create_theme_listener_window(&state) {
-        Ok(resources) => {
-            if ready_tx.send(Ok(())).is_err() {
-                return;
-            }
-            resources
+) where
+    F: Fn() -> Result<bool, PlatformError>,
+{
+    // Declare `reg_event` before `key` so `key` (`RegCloseKey`) always drops before `reg_event`.
+    let reg_event = match OwnedEvent::create_auto_reset() {
+        Ok(event) => event,
+        Err(err) => {
+            let _ = ready_tx.send(Err(err.into()));
+            return;
         }
+    };
+    let (key, watch_subtree) = match open_theme_notify_key(primary_subkey, fallback_subkey) {
+        Ok(pair) => pair,
         Err(err) => {
             let _ = ready_tx.send(Err(err));
             return;
         }
     };
-
-    run_message_loop(stop);
-}
-
-fn create_theme_listener_window(
-    state: &ThemeWatcherState,
-) -> Result<ThemeWindowResources<'_>, PlatformError> {
-    // SAFETY: Passing None returns the HMODULE of the current executable, valid until process exit.
-    let module = unsafe { GetModuleHandleW(None) }?;
-    let instance = HINSTANCE(module.0);
-
-    let seq = THEME_CLASS_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let class_name = HSTRING::from(format!("SnapMOBThemeWindow.{}.{seq}", std::process::id()));
-    let owned_class = OwnedWindowClass::register(class_name, instance, Some(theme_wnd_proc))?;
-
-    // Note: Windows does NOT deliver HWND_BROADCAST messages (including WM_SETTINGCHANGE) to
-    // HWND_MESSAGE windows. We create an unshown 0x0 top-level tool window (parent = None) so
-    // it remains completely hidden while still receiving broadcast WM_SETTINGCHANGE events.
-    // SAFETY: Creates a hidden top-level window with the class just registered on this thread.
-    let hwnd = unsafe {
-        CreateWindowExW(
-            WS_EX_TOOLWINDOW,
-            owned_class.class_name(),
-            w!("SnapMOBThemeWindow"),
-            WINDOW_STYLE(0),
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            Some(owned_class.instance()),
-            None,
-        )
-    }?;
-    // SAFETY: `hwnd` was just created on this thread and is uniquely owned by `ThemeWindowResources`.
-    let owned_hwnd = unsafe { OwnedHwnd::new(hwnd) }.ok_or(PlatformError::InvalidWindowHandle)?;
-    // SAFETY: `owned_hwnd` is live on this thread, `_user_data` drops before `_hwnd` in
-    // `ThemeWindowResources`, and `theme_wnd_proc` only reads `GWLP_USERDATA` as `*const ThemeWatcherState`.
-    let user_data = unsafe { WindowUserDataGuard::install(owned_hwnd.raw(), state) }?;
-
-    Ok(ThemeWindowResources {
-        _user_data: user_data,
-        _hwnd: owned_hwnd,
-        _class: owned_class,
-    })
-}
-
-/// # Safety
-/// If `lparam.0 != 0`, `lparam` must come from a live `WM_SETTINGCHANGE` message and point to a
-/// valid NUL-terminated UTF-16 string that remains readable for the duration of this call.
-unsafe fn lparam_is_immersive_color_set(lparam: LPARAM) -> bool {
-    if lparam.0 == 0 {
-        return true;
+    if let Err(err) = arm_reg_notify(&key, watch_subtree, &reg_event) {
+        let _ = ready_tx.send(Err(err));
+        return;
     }
-    let ptr = lparam.0 as *const u16;
-    if ptr.is_null() || !ptr.is_aligned() {
-        return false;
+    if ready_tx.send(Ok(())).is_err() {
+        return;
     }
-    let mut units = [0u16; 32];
-    let mut len = 0usize;
-    while len < units.len() {
-        // SAFETY: Caller guarantees `ptr` points to a live NUL-terminated UTF-16 string, and we
-        // verified `ptr` is non-null and aligned for `u16`.
-        let unit = unsafe { *ptr.add(len) };
-        if unit == 0 {
+
+    let handles = [stop.raw(), reg_event.raw()];
+    loop {
+        if let Ok(is_dark) = read_is_dark()
+            && is_dark != last_is_dark
+        {
+            last_is_dark = is_dark;
+            let _ = changes_tx.try_send(is_dark);
+        }
+
+        // SAFETY: Both handles in `handles` (`stop` and `reg_event`) remain valid for the entire wait.
+        let ready = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+        if ready == WAIT_OBJECT_0 {
             break;
         }
-        units[len] = unit;
-        len += 1;
-    }
-    String::from_utf16_lossy(&units[..len]).eq_ignore_ascii_case("ImmersiveColorSet")
-}
-
-unsafe extern "system" fn theme_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    let _ = catch_unwind(|| {
-        if msg != WM_SETTINGCHANGE {
-            return;
+        if ready != WAIT_REG_EVENT {
+            break;
         }
-        // SAFETY: `msg == WM_SETTINGCHANGE`; Win32 guarantees `lparam` is either 0 or points to a
-        // NUL-terminated UTF-16 setting name string valid for this WndProc invocation.
-        if !unsafe { lparam_is_immersive_color_set(lparam) } {
-            return;
-        }
-        // SAFETY: `hwnd` is a live window owned by this thread.
-        let raw_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ThemeWatcherState;
-        // SAFETY: GWLP_USERDATA is either null or points to `ThemeWatcherState` owned by
-        // `run_theme_watcher_thread`; `WindowUserDataGuard<'a, ThemeWatcherState>` clears it before drop.
-        let Some(state) = (unsafe { raw_ptr.as_ref() }) else {
-            return;
-        };
-        if let Ok(is_dark) = read_system_is_dark() {
-            let prev = state.last_is_dark.swap(is_dark, Ordering::AcqRel);
-            if prev != is_dark {
-                let _ = state.changes_tx.try_send(is_dark);
+        if arm_reg_notify(&key, watch_subtree, &reg_event).is_err() {
+            if let Ok(is_dark) = read_is_dark()
+                && is_dark != last_is_dark
+            {
+                let _ = changes_tx.try_send(is_dark);
             }
+            break;
         }
-    });
-    // SAFETY: Always forward WM_SETTINGCHANGE and other messages to DefWindowProcW.
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    // Explicitly close the registry key before closing the notification event handle.
+    drop(key);
+    drop(reg_event);
 }

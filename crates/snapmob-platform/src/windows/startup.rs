@@ -58,6 +58,21 @@ pub(crate) fn format_startup_command(exe_path: &Path) -> Result<String, Platform
             "startup executable path must be non-empty without NUL, quotes, or line breaks",
         ));
     }
+    if !exe_path.is_absolute() {
+        return Err(PlatformError::InvalidArgument(
+            "startup executable path must be absolute",
+        ));
+    }
+    if raw.starts_with(r"\\?\") {
+        return Err(PlatformError::InvalidArgument(
+            "startup executable path must not use a verbatim \\\\?\\ prefix",
+        ));
+    }
+    if raw.ends_with('\\') {
+        return Err(PlatformError::InvalidArgument(
+            "startup executable path must not end with a trailing backslash",
+        ));
+    }
     Ok(format!("\"{raw}\" --minimized"))
 }
 
@@ -127,28 +142,39 @@ fn query_reg_string(
         return Ok(None);
     }
 
-    let mut buffer = vec![0u8; usize::try_from(byte_len).unwrap_or(0)];
-    let mut actual_len = byte_len;
-    // SAFETY: `buffer` has `actual_len` writable bytes and `key` is a live HKEY.
-    let status = unsafe {
-        RegQueryValueExW(
-            key.raw(),
-            value_name,
-            None,
-            Some(&raw mut value_type),
-            Some(buffer.as_mut_ptr()),
-            Some(&raw mut actual_len),
-        )
-    };
-    if status == ERROR_FILE_NOT_FOUND {
-        return Ok(None);
+    for attempt in 0..2 {
+        let mut buffer = vec![0u8; usize::try_from(byte_len).unwrap_or(0)];
+        let mut actual_len = byte_len;
+        let mut actual_type = REG_VALUE_TYPE::default();
+        // SAFETY: `buffer` has `actual_len` writable bytes and `key` is a live HKEY.
+        let status = unsafe {
+            RegQueryValueExW(
+                key.raw(),
+                value_name,
+                None,
+                Some(&raw mut actual_type),
+                Some(buffer.as_mut_ptr()),
+                Some(&raw mut actual_len),
+            )
+        };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if status == ERROR_MORE_DATA {
+            if attempt == 0 && actual_len > 0 && actual_len <= MAX_REG_STRING_BYTES {
+                byte_len = actual_len;
+                continue;
+            }
+            return Ok(None);
+        }
+        status.ok()?;
+        if actual_type != REG_SZ && actual_type != REG_EXPAND_SZ {
+            return Ok(None);
+        }
+        let valid_len = usize::try_from(actual_len).unwrap_or(0).min(buffer.len());
+        return Ok(decode_reg_sz(&buffer[..valid_len]));
     }
-    if status == ERROR_MORE_DATA {
-        return Ok(None);
-    }
-    status.ok()?;
-    let valid_len = usize::try_from(actual_len).unwrap_or(0).min(buffer.len());
-    Ok(decode_reg_sz(&buffer[..valid_len]))
+    Ok(None)
 }
 
 impl StartupManager for WinStartupManager {
@@ -191,7 +217,7 @@ impl StartupManager for WinStartupManager {
             }
             .ok()?;
             // SAFETY: `raw_key` was just opened/created by `RegCreateKeyExW` and is uniquely owned here.
-            let key = unsafe { OwnedHkey::new(raw_key) }.ok_or(PlatformError::InvalidArgument(
+            let key = unsafe { OwnedHkey::new(raw_key) }.ok_or(PlatformError::Internal(
                 "RegCreateKeyExW returned null HKEY",
             ))?;
             // SAFETY: `encoded` is a valid NUL-terminated UTF-16 REG_SZ byte slice.
@@ -239,6 +265,11 @@ mod tests {
 
         for invalid in [
             "",
+            "snapmob.exe",
+            r".\snapmob.exe",
+            r"relative\snapmob.exe",
+            r"\\?\C:\Path\snapmob.exe",
+            r"C:\Path\snapmob.exe\",
             "C:\\bad\"quote\\snapmob.exe",
             "C:\\bad\0nul\\snapmob.exe",
             "C:\\bad\nline\\snapmob.exe",

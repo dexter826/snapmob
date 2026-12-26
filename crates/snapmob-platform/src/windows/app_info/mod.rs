@@ -281,11 +281,18 @@ fn read_pe_display_name(exe_path: &Path) -> Option<String> {
         return None;
     }
 
-    let mut data = vec![0u8; usize::try_from(size).ok()?];
-    // SAFETY: `data` has `size` writable bytes for GetFileVersionInfoW.
-    unsafe { GetFileVersionInfoW(&wide_path, Some(0), size, data.as_mut_ptr().cast()) }.ok()?;
+    let byte_len = usize::try_from(size).ok()?;
+    let word_len = byte_len.div_ceil(size_of::<u32>());
+    let mut aligned_buf = vec![0u32; word_len];
+    // SAFETY: `aligned_buf` is 4-byte aligned and has `word_len * 4 >= byte_len` writable bytes
+    // for GetFileVersionInfoW / VerQueryValueW.
+    unsafe { GetFileVersionInfoW(&wide_path, Some(0), size, aligned_buf.as_mut_ptr().cast()) }
+        .ok()?;
+    // SAFETY: `aligned_buf` holds `word_len * 4 >= byte_len` initialized bytes and is not mutated
+    // while `data` borrows it; `byte_len <= MAX_VERSION_INFO_BYTES <= isize::MAX`.
+    let data = unsafe { std::slice::from_raw_parts(aligned_buf.as_ptr().cast::<u8>(), byte_len) };
 
-    let mut translations = read_version_translations(&data);
+    let mut translations = read_version_translations(data);
     for fallback in [(0x0409u16, 0x04B0u16), (0x0409, 0x04E4), (0x0000, 0x04B0)] {
         if !translations.contains(&fallback) {
             translations.push(fallback);
@@ -297,7 +304,7 @@ fn read_pe_display_name(exe_path: &Path) -> Option<String> {
             let sub_block = HSTRING::from(format!(
                 "\\StringFileInfo\\{lang:04X}{code_page:04X}\\{field}"
             ));
-            if let Some(value) = query_version_string(&data, &sub_block) {
+            if let Some(value) = query_version_string(data, &sub_block) {
                 let trimmed = value.trim();
                 if !trimmed.is_empty() {
                     return Some(trimmed.to_owned());

@@ -20,14 +20,13 @@ use snapmob_core::{
 };
 use windows::{
     Win32::{
-        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
-        System::{DataExchange::GetClipboardSequenceNumber, LibraryLoader::GetModuleHandleW},
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        System::DataExchange::GetClipboardSequenceNumber,
         UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, HWND_MESSAGE,
-            WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE,
+            DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, WM_CLIPBOARDUPDATE,
         },
     },
-    core::{HSTRING, w},
+    core::HSTRING,
 };
 
 use super::{
@@ -40,10 +39,7 @@ use super::{
 };
 use crate::windows::{
     PlatformError, WinAppInfoProvider,
-    raii::{
-        ClipboardListenerGuard, OwnedEvent, OwnedHwnd, OwnedWindowClass, WindowUserDataGuard,
-        run_message_loop,
-    },
+    raii::{ClipboardListenerGuard, OwnedEvent, OwnedUserDataWindow, run_message_loop},
 };
 
 const EVENT_CHANNEL_CAPACITY: usize = 64;
@@ -65,12 +61,8 @@ struct ClipboardWindowResources<'a> {
     // Struct fields drop in declaration order:
     // 1. Remove the clipboard format listener while HWND and state are live.
     _listener: ClipboardListenerGuard,
-    // 2. Clear GWLP_USERDATA before HWND destruction or WatcherState drop (`dropck` enforces `'a`).
-    _user_data: WindowUserDataGuard<'a, WatcherState>,
-    // 3. Destroy the HWND before unregistering its window class.
-    _hwnd: OwnedHwnd,
-    // 4. Unregister the window class once no windows remain.
-    _class: OwnedWindowClass,
+    // 2. Clear GWLP_USERDATA, destroy HWND, and unregister window class in guaranteed order.
+    _window: OwnedUserDataWindow<'a, WatcherState>,
 }
 
 /// Win32 `WM_CLIPBOARDUPDATE` watcher backed by a dedicated `HWND_MESSAGE` thread.
@@ -190,46 +182,28 @@ fn run_watcher_thread(
 fn create_clipboard_window(
     state: &WatcherState,
 ) -> Result<ClipboardWindowResources<'_>, PlatformError> {
-    // SAFETY: Passing None returns the HMODULE of the current executable, valid until process exit.
-    let module = unsafe { GetModuleHandleW(None) }?;
-    let instance = HINSTANCE(module.0);
-
     let seq = CLASS_COUNTER.fetch_add(1, Ordering::Relaxed);
     let class_name = HSTRING::from(format!(
         "SnapMOBClipboardWindow.{}.{seq}",
         std::process::id()
     ));
-    let owned_class = OwnedWindowClass::register(class_name, instance, Some(clipboard_wnd_proc))?;
-
-    // SAFETY: Creates a hidden message-only window with the class just registered on this thread.
-    let hwnd = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            owned_class.class_name(),
-            w!("SnapMOBClipboardWindow"),
-            WINDOW_STYLE(0),
-            0,
-            0,
-            0,
-            0,
-            Some(HWND_MESSAGE),
-            None,
-            Some(owned_class.instance()),
-            None,
+    let title = HSTRING::from("SnapMOBClipboardWindow");
+    // SAFETY: `clipboard_wnd_proc` catches all panics, safely forwards messages when
+    // `GWLP_USERDATA` is zero, and only reads `GWLP_USERDATA` as `*const WatcherState` while
+    // `OwnedUserDataWindow<'_, WatcherState>` is alive.
+    let window = unsafe {
+        OwnedUserDataWindow::create_message_window(
+            class_name,
+            &title,
+            Some(clipboard_wnd_proc),
+            state,
         )
     }?;
-    // SAFETY: `hwnd` was just created on this thread and is uniquely owned by `ClipboardWindowResources`.
-    let owned_hwnd = unsafe { OwnedHwnd::new(hwnd) }.ok_or(PlatformError::InvalidWindowHandle)?;
-    // SAFETY: `owned_hwnd` is live on this thread, `_user_data` drops before `_hwnd` in
-    // `ClipboardWindowResources`, and `clipboard_wnd_proc` only reads `GWLP_USERDATA` as `*const WatcherState`.
-    let user_data = unsafe { WindowUserDataGuard::install(owned_hwnd.raw(), state) }?;
-    let listener = ClipboardListenerGuard::register(owned_hwnd.raw())?;
+    let listener = ClipboardListenerGuard::register(window.hwnd())?;
 
     Ok(ClipboardWindowResources {
         _listener: listener,
-        _user_data: user_data,
-        _hwnd: owned_hwnd,
-        _class: owned_class,
+        _window: window,
     })
 }
 
