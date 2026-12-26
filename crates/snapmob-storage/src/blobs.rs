@@ -8,7 +8,7 @@ use std::{
 };
 
 use lru::LruCache;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use snapmob_core::{
     domain::{BlobId, RgbaImage},
     ports::{BlobStore, BlobWrite, StoredImage},
@@ -37,6 +37,10 @@ pub type DecodedImage = RgbaImage;
 pub struct EncryptedBlobStore {
     directory: PathBuf,
     crypto: Arc<CryptoBox>,
+    // Serializes filesystem reads against atomic writes/deletes/sweeps so concurrent readers on
+    // Windows cannot observe STATUS_DELETE_PENDING (ERROR_ACCESS_DENIED) or live temp sweeps.
+    // Lock order: `disk_lock` -> `cache` -> `thumb_cache`.
+    disk_lock: RwLock<()>,
     cache: Mutex<PreviewCache>,
     thumb_cache: Mutex<ThumbCache>,
 }
@@ -58,6 +62,7 @@ impl EncryptedBlobStore {
         Self {
             directory,
             crypto,
+            disk_lock: RwLock::new(()),
             cache: Mutex::new(PreviewCache {
                 generation: 0,
                 bytes: 0,
@@ -113,41 +118,55 @@ impl EncryptedBlobStore {
             }
             cache.generation
         };
-        let thumb = match File::open(self.thumb_path(id)) {
-            Ok(file) => {
-                let bytes = read_bounded_file(file, MAX_THUMB_BYTES + ENCRYPTION_OVERHEAD)?;
-                let png = self.crypto.decrypt_owned(thumb_aad(id).as_bytes(), bytes)?;
-                let image = decode_png(&png, THUMB_SIDE, THUMB_PIXELS_BYTES)?;
-                if (image.width(), image.height()) != (THUMB_SIDE, THUMB_SIDE) {
-                    return Err(StorageError::InvalidImage);
-                }
-                image
+        let thumb_bytes = {
+            let _disk_guard = self.disk_lock.read();
+            match File::open(self.thumb_path(id)) {
+                Ok(file) => Some(read_bounded_file(
+                    file,
+                    MAX_THUMB_BYTES + ENCRYPTION_OVERHEAD,
+                )?),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let full = self.read(id)?;
-                let generated = build_cover_thumbnail(&full, THUMB_SIDE)?;
-                if self.thumb_cache.lock().generation == generation && self.path(id).exists() {
-                    if let Err(error) = self.write_thumbnail(id, &generated) {
+        };
+        let thumb = if let Some(bytes) = thumb_bytes {
+            let png = self.crypto.decrypt_owned(thumb_aad(id).as_bytes(), bytes)?;
+            let image = decode_png(&png, THUMB_SIDE, THUMB_PIXELS_BYTES)?;
+            if (image.width(), image.height()) != (THUMB_SIDE, THUMB_SIDE) {
+                return Err(StorageError::InvalidImage);
+            }
+            image
+        } else {
+            let full = self.read(id)?;
+            let generated = build_cover_thumbnail(&full, THUMB_SIDE)?;
+            match self.encode_encrypted_thumbnail(id, &generated) {
+                Ok(ciphertext) => {
+                    let _disk_guard = self.disk_lock.write();
+                    if self.thumb_cache.lock().generation == generation
+                        && self.path(id).exists()
+                        && !self.thumb_path(id).exists()
+                        && let Err(error) = write_atomic(
+                            &self.thumb_path(id),
+                            &ciphertext,
+                            atomicwrites::AllowOverwrite,
+                        )
+                    {
                         tracing::warn!(
                             blob_id = id.as_str(),
                             error = %error,
                             "failed to persist regenerated blob thumbnail"
                         );
                     }
-                    if (self.thumb_cache.lock().generation != generation || !self.path(id).exists())
-                        && let Err(error) = fs::remove_file(self.thumb_path(id))
-                        && error.kind() != io::ErrorKind::NotFound
-                    {
-                        tracing::debug!(
-                            blob_id = id.as_str(),
-                            error = %error,
-                            "failed to remove stale regenerated blob thumbnail"
-                        );
-                    }
                 }
-                generated
+                Err(error) => {
+                    tracing::warn!(
+                        blob_id = id.as_str(),
+                        error = %error,
+                        "failed to encode regenerated blob thumbnail"
+                    );
+                }
             }
-            Err(error) => return Err(error.into()),
+            generated
         };
         let thumb = Arc::new(thumb);
         let mut cache = self.thumb_cache.lock();
@@ -174,6 +193,7 @@ impl EncryptedBlobStore {
     /// # Errors
     /// Returns an I/O error if listing or removing files fails; earlier removals may have succeeded.
     pub fn sweep_orphans(&self, referenced: &HashSet<BlobId>) -> Result<usize, StorageError> {
+        let _disk_guard = self.disk_lock.write();
         let entries = match fs::read_dir(&self.directory) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
@@ -232,7 +252,7 @@ impl EncryptedBlobStore {
             if referenced.contains(&id) || !swept.insert(id.clone()) {
                 continue;
             }
-            match self.remove(&id) {
+            match self.remove_locked(&id) {
                 Ok(true) => removed += 1,
                 Ok(false) => {}
                 Err(error) => {
@@ -261,18 +281,22 @@ impl EncryptedBlobStore {
         self.directory.join(format!("{}.thumb.enc", id.as_str()))
     }
 
-    fn write_thumbnail(&self, id: &BlobId, thumb: &RgbaImage) -> Result<(), StorageError> {
+    fn encode_encrypted_thumbnail(
+        &self,
+        id: &BlobId,
+        thumb: &RgbaImage,
+    ) -> Result<Vec<u8>, StorageError> {
         let png = encode_png(thumb, MAX_THUMB_BYTES)?;
-        let ciphertext = self.crypto.encrypt(thumb_aad(id).as_bytes(), &png)?;
-        write_atomic(
-            &self.thumb_path(id),
-            &ciphertext,
-            atomicwrites::AllowOverwrite,
-        )?;
-        Ok(())
+        self.crypto.encrypt(thumb_aad(id).as_bytes(), &png)
     }
 
     fn remove(&self, id: &BlobId) -> Result<bool, StorageError> {
+        let _disk_guard = self.disk_lock.write();
+        self.remove_locked(id)
+    }
+
+    /// Caller must hold `self.disk_lock.write()`.
+    fn remove_locked(&self, id: &BlobId) -> Result<bool, StorageError> {
         let mut removed_any = false;
         let mut first_err: Option<StorageError> = None;
         for path in [self.path(id), self.thumb_path(id)] {
@@ -316,31 +340,50 @@ impl BlobStore for EncryptedBlobStore {
             Err(StorageError::ImageExceedsLimit) => return Ok(BlobWrite::TooLarge),
             Err(error) => return Err(error),
         };
-        fs::create_dir_all(&self.directory)?;
         let mut random_id = [0; 16];
         random_bytes(&mut random_id)?;
         let id = BlobId::new(&hex::encode(random_id))?;
         let ciphertext = self.crypto.encrypt(blob_aad(&id).as_bytes(), &png)?;
-        write_atomic(
-            &self.path(&id),
-            &ciphertext,
-            atomicwrites::DisallowOverwrite,
-        )?;
-        match build_cover_thumbnail(image, THUMB_SIDE) {
-            Ok(thumb) => {
-                if let Err(error) = self.write_thumbnail(&id, &thumb) {
+        let thumb_ciphertext = match build_cover_thumbnail(image, THUMB_SIDE) {
+            Ok(thumb) => match self.encode_encrypted_thumbnail(&id, &thumb) {
+                Ok(bytes) => Some(bytes),
+                Err(error) => {
                     tracing::warn!(
                         blob_id = id.as_str(),
                         error = %error,
-                        "failed to persist blob thumbnail"
+                        "failed to encode blob thumbnail"
                     );
+                    None
                 }
-            }
+            },
             Err(error) => {
                 tracing::warn!(
                     blob_id = id.as_str(),
                     error = %error,
                     "failed to build blob thumbnail"
+                );
+                None
+            }
+        };
+        {
+            let _disk_guard = self.disk_lock.write();
+            fs::create_dir_all(&self.directory)?;
+            write_atomic(
+                &self.path(&id),
+                &ciphertext,
+                atomicwrites::DisallowOverwrite,
+            )?;
+            if let Some(thumb_bytes) = thumb_ciphertext
+                && let Err(error) = write_atomic(
+                    &self.thumb_path(&id),
+                    &thumb_bytes,
+                    atomicwrites::AllowOverwrite,
+                )
+            {
+                tracing::warn!(
+                    blob_id = id.as_str(),
+                    error = %error,
+                    "failed to persist blob thumbnail"
                 );
             }
         }
@@ -351,8 +394,11 @@ impl BlobStore for EncryptedBlobStore {
     }
 
     fn read(&self, id: &BlobId) -> Result<RgbaImage, Self::Error> {
-        let file = File::open(self.path(id))?;
-        let bytes = read_bounded_file(file, MAX_PNG_BYTES + ENCRYPTION_OVERHEAD)?;
+        let bytes = {
+            let _disk_guard = self.disk_lock.read();
+            let file = File::open(self.path(id))?;
+            read_bounded_file(file, MAX_PNG_BYTES + ENCRYPTION_OVERHEAD)?
+        };
         let png = self.crypto.decrypt_owned(blob_aad(id).as_bytes(), bytes)?;
         decode_png(&png, MAX_IMAGE_SIDE, MAX_PIXELS_BYTES)
     }
