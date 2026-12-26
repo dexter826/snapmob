@@ -22,7 +22,7 @@ pub use blobs::{DecodedImage, EncryptedBlobStore, THUMB_SIDE};
 pub use crypto::CryptoBox;
 pub use error::StorageError;
 pub use icons::DiskIconCache;
-pub use link_cache::{CachedLinkPage, DiskLinkPreviewCache};
+pub use link_cache::DiskLinkPreviewCache;
 pub use recovery::open_or_recover_storage;
 pub use sqlite::SqliteHistoryRepository;
 pub use thumbnail::build_cover_thumbnail;

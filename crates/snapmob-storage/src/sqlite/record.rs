@@ -100,9 +100,9 @@ pub(super) fn encrypt_payload(
         },
         ClipPayload::Link { url } => StoredPayload::Link(Cow::Borrowed(url.raw())),
         ClipPayload::Email { address } => StoredPayload::Email(Cow::Borrowed(address.raw())),
-        ClipPayload::Color { raw, rgba } => StoredPayload::Color {
-            raw: Cow::Borrowed(raw),
-            rgba: *rgba,
+        ClipPayload::Color(color) => StoredPayload::Color {
+            raw: Cow::Borrowed(color.raw()),
+            rgba: color.rgba(),
         },
         ClipPayload::Image {
             blob_id,
@@ -153,10 +153,7 @@ pub(super) fn decrypt_payload(
             if parsed.rgba() != rgba {
                 return Err(StorageError::InvalidRow);
             }
-            ClipPayload::Color {
-                raw: raw.into_owned(),
-                rgba,
-            }
+            ClipPayload::Color(parsed)
         }
         StoredPayload::Image {
             blob_id,
@@ -375,8 +372,8 @@ mod tests {
             Ok(data.iter().map(|byte| byte ^ 0xa5).collect())
         }
 
-        fn unprotect(&self, data: &[u8]) -> Result<Vec<u8>, SecretStoreError> {
-            self.protect(data)
+        fn unprotect(&self, data: &[u8]) -> Result<Zeroizing<Vec<u8>>, SecretStoreError> {
+            self.protect(data).map(Zeroizing::new)
         }
     }
 
@@ -387,28 +384,27 @@ mod tests {
         let id = ClipId::new(1)?;
         let hash = ContentHash::new([9; 32]);
 
-        let valid = ClipPayload::Color {
-            raw: " #ff0000 ".into(),
-            rgba: [255, 0, 0, 255],
-        };
+        let valid = ClipPayload::Color(ColorValue::parse(" #ff0000 ")?);
         let valid_ct = encrypt_payload(&crypto, id, &hash, &valid)?;
         assert_eq!(decrypt_payload(&crypto, id, &hash, &valid_ct)?, valid);
 
-        let mismatched = ClipPayload::Color {
-            raw: "#ff0000".into(),
+        let mismatched: StoredPayload<'_, Vec<NativePath>> = StoredPayload::Color {
+            raw: Cow::Borrowed("#ff0000"),
             rgba: [0, 255, 0, 255],
         };
-        let mismatched_ct = encrypt_payload(&crypto, id, &hash, &mismatched)?;
+        let mismatched_plain = encode_json(&mismatched, MAX_PAYLOAD_JSON)?;
+        let mismatched_ct = crypto.encrypt(&aad(PAYLOAD, id, &hash), &mismatched_plain)?;
         assert!(matches!(
             decrypt_payload(&crypto, id, &hash, &mismatched_ct),
             Err(StorageError::InvalidRow)
         ));
 
-        let invalid_raw = ClipPayload::Color {
-            raw: "not-a-color".into(),
+        let invalid_raw: StoredPayload<'_, Vec<NativePath>> = StoredPayload::Color {
+            raw: Cow::Borrowed("not-a-color"),
             rgba: [255, 0, 0, 255],
         };
-        let invalid_raw_ct = encrypt_payload(&crypto, id, &hash, &invalid_raw)?;
+        let invalid_raw_plain = encode_json(&invalid_raw, MAX_PAYLOAD_JSON)?;
+        let invalid_raw_ct = crypto.encrypt(&aad(PAYLOAD, id, &hash), &invalid_raw_plain)?;
         assert!(matches!(
             decrypt_payload(&crypto, id, &hash, &invalid_raw_ct),
             Err(StorageError::InvalidData(CoreError::InvalidColor))

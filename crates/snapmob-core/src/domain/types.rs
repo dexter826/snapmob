@@ -140,6 +140,30 @@ impl HttpUrl {
     pub fn raw(&self) -> &str {
         &self.0
     }
+
+    /// Returns an RFC 3986 percent-encoded ASCII URL safe to pass to an OS shell launcher.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::InvalidHttpUrl`] if the URL contains shell/argument-sensitive
+    /// characters (`"`, `<`, `>`, `` ` ``, `\`, control characters, or whitespace) or does not
+    /// parse as an `http`/`https` URL with a host.
+    pub fn to_launch_url(&self) -> Result<String, CoreError> {
+        let text = self.as_str();
+        if text.is_empty()
+            || text.contains(|ch: char| {
+                ch.is_control()
+                    || ch.is_whitespace()
+                    || matches!(ch, '\0' | '\\' | '"' | '<' | '>' | '`')
+            })
+        {
+            return Err(CoreError::InvalidHttpUrl);
+        }
+        let parsed = url::Url::parse(text).map_err(|_| CoreError::InvalidHttpUrl)?;
+        if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+            return Err(CoreError::InvalidHttpUrl);
+        }
+        Ok(parsed.into())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -654,6 +678,39 @@ mod tests {
             "a@example.com,b@example.com",
         ] {
             assert!(EmailAddress::parse(input).is_err(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn http_url_to_launch_url_normalizes_and_rejects_shell_sensitive_chars() {
+        let non_ascii = HttpUrl::parse("  https://example.com/tài-liệu?q=đắk#mục  ").unwrap();
+        let launch = non_ascii.to_launch_url().unwrap();
+        assert!(launch.is_ascii());
+        assert_eq!(
+            launch,
+            "https://example.com/t%C3%A0i-li%E1%BB%87u?q=%C4%91%E1%BA%AFk#m%E1%BB%A5c"
+        );
+        // Display text retains the original trimmed Unicode URL.
+        assert_eq!(non_ascii.as_str(), "https://example.com/tài-liệu?q=đắk#mục");
+
+        let idn = HttpUrl::parse("http://bücher.example/café").unwrap();
+        assert_eq!(
+            idn.to_launch_url().unwrap(),
+            "http://xn--bcher-kva.example/caf%C3%A9"
+        );
+
+        for dangerous in [
+            r#"https://example.com/path"arg"#,
+            "https://example.com/<script>",
+            "https://example.com/a>b",
+            "https://example.com/`whoami`",
+            r#"https://example.com/?q="quoted""#,
+        ] {
+            let parsed = HttpUrl::parse(dangerous).unwrap();
+            assert!(
+                parsed.to_launch_url().is_err(),
+                "expected to_launch_url to reject {dangerous:?}"
+            );
         }
     }
 }

@@ -118,7 +118,7 @@ pub fn render_metadata_pane(
     // Row 2: Content Type
     rows = rows.child(metadata_kv_row(
         "Content Type",
-        content_type_label(item.content_type),
+        content_type_label(item.content_type()),
         false,
         palette,
     ));
@@ -227,7 +227,7 @@ fn type_specific_row(payload: &ClipPayload) -> Option<(&'static str, String)> {
             };
             Some(("Files", label))
         }
-        ClipPayload::Color { raw, .. } => Some(("Color", raw.trim().to_owned())),
+        ClipPayload::Color(color) => Some(("Color", color.raw().trim().to_owned())),
         ClipPayload::Link { url } => {
             let host = url
                 .as_str()
@@ -250,7 +250,7 @@ const fn type_specific_uses_mono(payload: &ClipPayload) -> bool {
         ClipPayload::Text { .. }
             | ClipPayload::Image { .. }
             | ClipPayload::File { .. }
-            | ClipPayload::Color { .. }
+            | ClipPayload::Color(_)
     )
 }
 

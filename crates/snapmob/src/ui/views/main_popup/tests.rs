@@ -1,8 +1,7 @@
 use std::time::Duration;
 
 use snapmob_core::domain::{
-    BlobId, ClipId, ClipItem, ClipPayload, ContentHash, ContentType, ExeName, RgbaImage,
-    SourceAppInfo,
+    BlobId, ClipId, ClipItem, ClipPayload, ContentHash, ExeName, RgbaImage, SourceAppInfo,
 };
 
 use super::{
@@ -23,7 +22,6 @@ fn sample_image_item(id: i64) -> ClipItem {
     ClipItem {
         id: ClipId::new(id).expect("positive id"),
         content_hash: ContentHash::new([1u8; 32]),
-        content_type: ContentType::Image,
         payload: ClipPayload::Image {
             blob_id: BlobId::new("blob-img-1").expect("valid blob id"),
             width: 2,
@@ -263,7 +261,6 @@ fn test_preview_text_for_item_handles_selectable_and_non_text_variants() {
     assert_eq!(preview_text_for_item(None, None), None);
     assert_eq!(preview_text_for_item(Some(&item), None), None);
 
-    item.content_type = ContentType::Text;
     item.payload = ClipPayload::Text {
         text: "hello world".to_owned(),
         char_count: 11,
@@ -274,7 +271,6 @@ fn test_preview_text_for_item_handles_selectable_and_non_text_variants() {
         Some(("hello world".to_owned(), false))
     );
 
-    item.content_type = ContentType::Email;
     item.payload = ClipPayload::Email {
         address: EmailAddress::parse("dev@example.com").expect("valid email"),
     };
@@ -283,7 +279,6 @@ fn test_preview_text_for_item_handles_selectable_and_non_text_variants() {
         Some(("dev@example.com".to_owned(), false))
     );
 
-    item.content_type = ContentType::Link;
     item.payload = ClipPayload::Link {
         url: HttpUrl::parse("https://example.com/docs").expect("valid url"),
     };

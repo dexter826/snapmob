@@ -11,7 +11,7 @@ use gpui::RenderImage;
 use snapmob_core::{
     config::{AppearanceConfig, Config},
     domain::{BlobId, ClipId, ClipItem, HttpUrl, RgbaImage, TypeFilter},
-    ports::{DeleteAllScope, HotkeyBackendKind, PasteMode, PasteOutcome},
+    ports::{DeleteAllScope, HotkeyBackendKind, PasteOutcome},
     services::UpdateCheckOutcome,
 };
 use snapmob_platform::{SelfWriteSuppressor, WinHotkeyManager, WindowTarget};
@@ -22,6 +22,12 @@ use crate::ui::components::clip_list::ListRow;
 /// Verbatim notice shown when auto-paste cannot send input to an elevated target window.
 pub const ADMIN_PASTE_NOTICE: &str =
     "Target window runs as Administrator — copied to clipboard, press Ctrl+V";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasteMode {
+    Default,
+    FilePaths,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotificationKind {

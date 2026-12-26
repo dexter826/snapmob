@@ -7,7 +7,7 @@ use snapmob_core::{
     },
     ports::{
         AppInfoProvider, BlobStore, ClipboardEvent, DeleteAllScope, HistoryRepository, InsertError,
-        PasteContent, PasteEngine, PasteMode, PasteOutcome, ShellLauncher,
+        PasteContent, PasteEngine, PasteOutcome, ShellLauncher,
     },
     services::{IngestError, IngestOutcome},
 };
@@ -16,7 +16,7 @@ use snapmob_platform::WindowTarget;
 use super::{
     catalog::RetentionScheduler,
     notification_for_paste_outcome, now_unix_ms,
-    protocol::{UiCommand, UiEvent, UiNotification},
+    protocol::{PasteMode, UiCommand, UiEvent, UiNotification},
     should_surface_paste_notice,
     worker::{WorkerBackend, WorkerState},
 };
@@ -105,23 +105,26 @@ impl WorkerState<'_> {
             }
         };
 
-        let write_result = match &item.payload {
-            ClipPayload::Text { text, .. } => self
+        let write_result = match (&item.payload, mode) {
+            (ClipPayload::Text { text, .. }, PasteMode::Default) => {
+                self.paste_engine.write_clipboard(PasteContent::Text(text))
+            }
+            (ClipPayload::Link { url }, PasteMode::Default) => self
                 .paste_engine
-                .write_clipboard(PasteContent::Text(text), mode),
-            ClipPayload::Link { url } => self
+                .write_clipboard(PasteContent::Text(url.raw())),
+            (ClipPayload::Email { address }, PasteMode::Default) => self
                 .paste_engine
-                .write_clipboard(PasteContent::Text(url.raw()), mode),
-            ClipPayload::Email { address } => self
+                .write_clipboard(PasteContent::Text(address.raw())),
+            (ClipPayload::Color(color), PasteMode::Default) => self
                 .paste_engine
-                .write_clipboard(PasteContent::Text(address.raw()), mode),
-            ClipPayload::Color { raw, .. } => self
+                .write_clipboard(PasteContent::Text(color.raw())),
+            (ClipPayload::File { paths, .. }, PasteMode::Default) => self
                 .paste_engine
-                .write_clipboard(PasteContent::Text(raw), mode),
-            ClipPayload::File { paths, .. } => self
+                .write_clipboard(PasteContent::Files(paths)),
+            (ClipPayload::File { paths, .. }, PasteMode::FilePaths) => self
                 .paste_engine
-                .write_clipboard(PasteContent::Files(paths), mode),
-            ClipPayload::Image { blob_id, .. } => {
+                .write_clipboard(PasteContent::FilePaths(paths)),
+            (ClipPayload::Image { blob_id, .. }, PasteMode::Default) => {
                 let Some(service) = self.service.as_ref() else {
                     return Err("Clipboard storage is unavailable".to_owned());
                 };
@@ -130,7 +133,10 @@ impl WorkerState<'_> {
                     .read(blob_id)
                     .map_err(|err| format!("Could not read clipboard image: {err}"))?;
                 self.paste_engine
-                    .write_clipboard(PasteContent::Image(&image), mode)
+                    .write_clipboard(PasteContent::Image(&image))
+            }
+            (_, PasteMode::FilePaths) => {
+                return Err("Paste File Paths is only available for file entries".to_owned());
             }
         };
 

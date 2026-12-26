@@ -123,8 +123,9 @@ pub fn render_preview_pane(
         ClipPayload::Email { address } => {
             render_email_preview(address.as_str(), preview_input, palette).into_any_element()
         }
-        ClipPayload::Color { raw, rgba } => {
-            render_color_preview(raw, *rgba, on_copy_text, palette).into_any_element()
+        ClipPayload::Color(color) => {
+            render_color_preview(color.raw(), color.rgba(), on_copy_text, palette)
+                .into_any_element()
         }
         ClipPayload::Image { width, height, .. } => {
             render_image_preview(*width, *height, image_preview, palette).into_any_element()

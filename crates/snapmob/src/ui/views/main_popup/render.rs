@@ -4,12 +4,10 @@ use gpui::{
     App, ClickEvent, Context, Entity, Focusable, IntoElement, MouseButton, MouseDownEvent,
     ParentElement, Render, Styled, Window, div, prelude::*, px, relative, uniform_list,
 };
-use snapmob_core::{
-    domain::{ClipPayload, TypeFilter},
-    ports::PasteMode,
-};
+use snapmob_core::domain::{ClipPayload, TypeFilter};
 
 use super::{ActiveOverlay, MainPopupView, footer_shows_actions, should_render_settings_body};
+use crate::coordinator::PasteMode;
 use crate::ui::theme::ThemePalette;
 use crate::ui::{
     components::{

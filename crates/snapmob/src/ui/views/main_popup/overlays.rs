@@ -1,12 +1,9 @@
 use gpui::{Context, Focusable, Window};
-use snapmob_core::{
-    domain::{ClipId, ClipPayload, TypeFilter},
-    ports::PasteMode,
-};
+use snapmob_core::domain::{ClipId, ClipPayload, TypeFilter};
 
 use super::MainPopupView;
 use crate::{
-    coordinator::UiCommand,
+    coordinator::{PasteMode, UiCommand},
     ui::components::{
         action_panel::{
             ActionDescriptor, ActionKind, build_context_actions, build_empty_context_actions,

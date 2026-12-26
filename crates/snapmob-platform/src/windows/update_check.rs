@@ -3,7 +3,7 @@ use std::time::Duration;
 use async_channel::Receiver;
 use reqwest::{Client, StatusCode, header::ACCEPT, redirect::Policy};
 use snapmob_core::{
-    is_public_ip,
+    domain::is_public_ip,
     ports::{UpdateFetchError, UpdateReleaseFetcher},
 };
 

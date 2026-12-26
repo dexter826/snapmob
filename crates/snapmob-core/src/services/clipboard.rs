@@ -128,13 +128,7 @@ impl<R: HistoryRepository, B: BlobStore> ClipboardService<R, B> {
             ),
             ClassifiedClip::Link { url } => (ClipPayload::Link { url }, None),
             ClassifiedClip::Email { address } => (ClipPayload::Email { address }, None),
-            ClassifiedClip::Color(color) => (
-                ClipPayload::Color {
-                    raw: color.raw().to_owned(),
-                    rgba: color.rgba(),
-                },
-                None,
-            ),
+            ClassifiedClip::Color(color) => (ClipPayload::Color(color), None),
             ClassifiedClip::File { paths } => (
                 ClipPayload::File {
                     paths,

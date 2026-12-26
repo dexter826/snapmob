@@ -1,7 +1,7 @@
 // Win32 DPAPI CryptProtectData / CryptUnprotectData FFI is isolated in this private module.
 #![allow(unsafe_code)]
 
-use snapmob_core::ports::{SecretStore, SecretStoreError};
+use snapmob_core::ports::{SecretStore, SecretStoreError, Zeroizing};
 use windows::{
     Win32::{
         Foundation::{
@@ -63,7 +63,7 @@ impl SecretStore for WinDpapiSecretStore {
         Ok(guarded.as_slice().to_vec())
     }
 
-    fn unprotect(&self, protected: &[u8]) -> Result<Vec<u8>, SecretStoreError> {
+    fn unprotect(&self, protected: &[u8]) -> Result<Zeroizing<Vec<u8>>, SecretStoreError> {
         if protected.is_empty() {
             return Err(SecretStoreError::UnusableKey(Box::new(
                 PlatformError::InvalidArgument("DPAPI protected payload is empty"),
@@ -98,7 +98,7 @@ impl SecretStore for WinDpapiSecretStore {
         // SAFETY: CryptUnprotectData succeeded and transferred ownership of `output.pbData` (LocalAlloc).
         // Dropping `guarded` zeroizes decrypted plaintext memory before calling LocalFree.
         let guarded = unsafe { DpapiBuffer::from_blob(output) };
-        Ok(guarded.as_slice().to_vec())
+        Ok(Zeroizing::new(guarded.as_slice().to_vec()))
     }
 }
 

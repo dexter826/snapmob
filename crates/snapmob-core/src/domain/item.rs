@@ -38,10 +38,7 @@ pub enum ClipPayload {
     Email {
         address: EmailAddress,
     },
-    Color {
-        raw: String,
-        rgba: [u8; 4],
-    },
+    Color(ColorValue),
     Image {
         blob_id: BlobId,
         width: u32,
@@ -61,7 +58,7 @@ impl ClipPayload {
             Self::Text { .. } => ContentType::Text,
             Self::Link { .. } => ContentType::Link,
             Self::Email { .. } => ContentType::Email,
-            Self::Color { .. } => ContentType::Color,
+            Self::Color(_) => ContentType::Color,
             Self::Image { .. } => ContentType::Image,
             Self::File { .. } => ContentType::File,
         }
@@ -76,11 +73,10 @@ pub struct SourceAppInfo {
     pub icon_key: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClipItem {
     pub id: ClipId,
     pub content_hash: ContentHash,
-    pub content_type: ContentType,
     pub payload: ClipPayload,
     pub source_app: SourceAppInfo,
     pub is_pinned: bool,
@@ -91,15 +87,12 @@ pub struct ClipItem {
     pub last_copied_at: i64,
 }
 
-impl PartialEq for ClipItem {
-    fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
-    }
-}
-
-impl Eq for ClipItem {}
-
 impl ClipItem {
+    #[must_use]
+    pub fn content_type(&self) -> ContentType {
+        self.payload.content_type()
+    }
+
     pub fn promote_duplicate(&mut self, source_app: SourceAppInfo, copied_at_ms: i64) {
         self.times_copied = self.times_copied.saturating_add(1);
         self.last_copied_at = copied_at_ms;
@@ -196,5 +189,71 @@ impl ClassifiedClip {
             Self::Image(_) => ContentType::Image,
             Self::File { .. } => ContentType::File,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_source(name: &str) -> SourceAppInfo {
+        SourceAppInfo {
+            exe_name: ExeName::parse(name).unwrap(),
+            display_name: name.to_owned(),
+            exe_path: None,
+            icon_key: None,
+        }
+    }
+
+    fn sample_item(payload: ClipPayload) -> ClipItem {
+        ClipItem {
+            id: ClipId::new(1).unwrap(),
+            content_hash: ContentHash::new([7; 32]),
+            payload,
+            source_app: sample_source("app.exe"),
+            is_pinned: false,
+            times_copied: 1,
+            first_copied_at: 100,
+            last_copied_at: 100,
+        }
+    }
+
+    #[test]
+    fn clip_item_equality_is_structural_across_fields() {
+        let base = sample_item(ClipPayload::Text {
+            text: "hello".into(),
+            char_count: 5,
+            word_count: 1,
+        });
+        assert_eq!(base, base.clone());
+
+        let mut pinned = base.clone();
+        pinned.is_pinned = true;
+        assert_ne!(base, pinned);
+
+        let mut re_timestamped = base.clone();
+        re_timestamped.last_copied_at = 200;
+        assert_ne!(base, re_timestamped);
+
+        let mut different_source = base.clone();
+        different_source.source_app = sample_source("other.exe");
+        assert_ne!(base, different_source);
+
+        let mut different_count = base.clone();
+        different_count.times_copied = 2;
+        assert_ne!(base, different_count);
+    }
+
+    #[test]
+    fn clip_item_derives_content_type_and_preserves_color_value() {
+        let color = ColorValue::parse("  #112233  ").unwrap();
+        let item = sample_item(ClipPayload::Color(color.clone()));
+        assert_eq!(item.content_type(), ContentType::Color);
+        assert_eq!(item.payload, ClipPayload::Color(color));
+        let ClipPayload::Color(stored) = &item.payload else {
+            panic!("expected color payload");
+        };
+        assert_eq!(stored.raw(), "  #112233  ");
+        assert_eq!(stored.rgba(), [0x11, 0x22, 0x33, 0xff]);
     }
 }

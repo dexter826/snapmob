@@ -1,9 +1,9 @@
 use gpui::{Context, Focusable, KeyDownEvent, Modifiers, ScrollStrategy, Window};
-use snapmob_core::{domain::ContentType, ports::PasteMode};
+use snapmob_core::domain::ContentType;
 
 use super::{ActiveOverlay, EscapeOutcome, MainPopupView, resolve_escape_action};
 use crate::{
-    coordinator::UiCommand,
+    coordinator::{PasteMode, UiCommand},
     ui::components::{
         clip_list::scroll_target_for_row, confirm_dialog::ConfirmDialogKind,
         hotkey_recorder::gpui_keystroke_to_chord,

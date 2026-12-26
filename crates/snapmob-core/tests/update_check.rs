@@ -1,6 +1,7 @@
+use snapmob_core::ports::UpdateFetchError;
 use snapmob_core::services::{
     LatestRelease, UpdateCheckOutcome, cached_update_release, parse_latest_release_json,
-    parse_version_tag,
+    parse_version_tag, resolve_update_check,
 };
 
 fn release_json(tag: &str, html_url: &str) -> String {
@@ -153,4 +154,45 @@ fn draft_and_prerelease_flags_are_rejected() {
         parse_latest_release_json(&stable, "0.1.0"),
         UpdateCheckOutcome::Available(_)
     ));
+}
+
+#[test]
+fn resolve_update_check_maps_ok_and_every_fetch_error_variant() {
+    let body = release_json("v0.2.0", RELEASE_URL);
+    assert!(matches!(
+        resolve_update_check(Ok(body.clone()), "0.1.0"),
+        UpdateCheckOutcome::Available(LatestRelease { ref version_text, .. })
+            if version_text == "0.2.0"
+    ));
+    assert_eq!(
+        resolve_update_check(Ok(body), "0.2.0"),
+        UpdateCheckOutcome::UpToDate
+    );
+    assert_eq!(
+        resolve_update_check(Ok("not-json".to_owned()), "0.1.0"),
+        UpdateCheckOutcome::Failed
+    );
+    assert_eq!(
+        resolve_update_check(Err(UpdateFetchError::RateLimited), "0.1.0"),
+        UpdateCheckOutcome::RateLimited
+    );
+    assert_eq!(
+        resolve_update_check(Err(UpdateFetchError::HttpStatus(404)), "0.1.0"),
+        UpdateCheckOutcome::ReleaseUnavailable
+    );
+    for failed in [
+        UpdateFetchError::Cancelled,
+        UpdateFetchError::TimedOut,
+        UpdateFetchError::Transport,
+        UpdateFetchError::HttpStatus(403),
+        UpdateFetchError::HttpStatus(500),
+        UpdateFetchError::HttpStatus(503),
+        UpdateFetchError::InvalidResponse,
+    ] {
+        assert_eq!(
+            resolve_update_check(Err(failed), "0.1.0"),
+            UpdateCheckOutcome::Failed,
+            "error={failed:?}"
+        );
+    }
 }

@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 
 use chrono::{Local, NaiveDate, TimeZone};
 use snapmob_core::domain::{
-    BlobId, ClipId, ClipItem, ClipPayload, ContentHash, ContentType, EmailAddress, ExeName,
-    HttpUrl, SourceAppInfo, TypeFilter,
+    BlobId, ClipId, ClipItem, ClipPayload, ColorValue, ContentHash, EmailAddress, ExeName, HttpUrl,
+    SourceAppInfo, TypeFilter,
 };
 use snapmob_core::ports::RetentionEntry;
 use snapmob_core::services::{RetentionPolicy, SearchIndex, SearchSectionKind, fold_vietnamese};
@@ -29,7 +29,6 @@ fn item(value: i64, text: String, timestamp: i64, pinned: bool) -> ClipItem {
     ClipItem {
         id: id(value),
         content_hash: ContentHash::new([0; 32]),
-        content_type: ContentType::Text,
         payload: ClipPayload::Text {
             char_count: text.chars().count(),
             word_count: text.split_whitespace().count(),
@@ -135,7 +134,6 @@ fn search_indexes_paths_and_basenames_and_respects_utf8_budget() {
         Vec::<i64>::new()
     );
     let mut file = item(2, String::new(), timestamp(16), false);
-    file.content_type = ContentType::File;
     file.payload = ClipPayload::File {
         paths: vec![PathBuf::from("parent/Thư mục/Đơn.txt")],
         total_size: None,
@@ -413,7 +411,6 @@ fn payload_item(value: i64, payload: ClipPayload, ts: i64) -> ClipItem {
     ClipItem {
         id: id(value),
         content_hash: ContentHash::new([0; 32]),
-        content_type: payload.content_type(),
         payload,
         source_app: SourceAppInfo {
             exe_name: ExeName::parse("app.exe").unwrap(),
@@ -454,10 +451,7 @@ fn search_index_snippets_trim_leading_whitespace_and_cover_all_payload_types() {
     ));
     index.upsert(&payload_item(
         4,
-        ClipPayload::Color {
-            raw: "  #ff00aa  ".into(),
-            rgba: [255, 0, 170, 255],
-        },
+        ClipPayload::Color(ColorValue::parse("  #ff00aa  ").unwrap()),
         timestamp(14),
     ));
     index.upsert(&payload_item(

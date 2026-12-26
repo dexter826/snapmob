@@ -1,18 +1,15 @@
 // WinHTTP request execution, header queries, and bounded reads require Win32 FFI.
 #![allow(unsafe_code)]
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Instant,
-};
+use std::{rc::Rc, sync::atomic::AtomicBool, time::Instant};
 
-use parking_lot::Mutex;
-use snapmob_core::domain::{
-    HttpUrl, HttpsUrlParts, LinkPreviewScope, classify_link_preview_scope, parse_https_url_parts,
-    resolve_https_url,
+use async_channel::Receiver;
+use snapmob_core::{
+    domain::{
+        HttpUrl, HttpsUrlParts, LinkPreviewScope, classify_link_preview_scope,
+        parse_https_url_parts, resolve_https_url,
+    },
+    ports::LinkPreviewFetchError,
 };
 use windows::{
     Win32::{
@@ -56,54 +53,87 @@ enum HopOutcome {
 }
 
 pub(super) fn fetch_https_bytes(
-    inflight: &Mutex<Option<Arc<CallbackContext>>>,
     session: &OwnedHinternet,
     url: &HttpUrl,
     spec: FetchSpec<'_>,
-    cancel: &AtomicBool,
+    cancel: &Receiver<()>,
     deadline: Instant,
-) -> Option<(Vec<u8>, HttpUrl)> {
+) -> Result<(Vec<u8>, HttpUrl), LinkPreviewFetchError> {
     let mut current_url = url.clone();
 
     for hop in 0..=spec.max_redirects {
-        if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
-            return None;
+        if cancel.is_closed() {
+            return Err(LinkPreviewFetchError::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return Err(LinkPreviewFetchError::Transient);
         }
         if classify_link_preview_scope(&current_url) == LinkPreviewScope::Blocked {
-            return None;
+            return Err(LinkPreviewFetchError::Blocked);
         }
-        let parts = parse_https_url_parts(&current_url)?;
+        let parts = parse_https_url_parts(&current_url).ok_or(LinkPreviewFetchError::Blocked)?;
 
-        match execute_https_hop(inflight, session, &parts, spec, cancel, deadline)? {
-            HopOutcome::Ok(bytes) => return Some((bytes, current_url)),
+        match execute_https_hop(session, &parts, spec, cancel, deadline)? {
+            HopOutcome::Ok(bytes) => return Ok((bytes, current_url)),
             HopOutcome::Redirect(location) => {
                 if hop == spec.max_redirects {
-                    return None;
+                    return Err(LinkPreviewFetchError::Transient);
                 }
-                current_url = resolve_https_url(current_url.as_str(), &location)?;
+                current_url = resolve_https_url(current_url.as_str(), &location)
+                    .ok_or(LinkPreviewFetchError::Blocked)?;
             }
         }
     }
 
-    None
+    Err(LinkPreviewFetchError::Transient)
+}
+
+fn check_abort(
+    ctx: &CallbackContext,
+    cancel: &Receiver<()>,
+    deadline: Instant,
+) -> Result<(), LinkPreviewFetchError> {
+    if ctx.is_blocked() {
+        return Err(LinkPreviewFetchError::Blocked);
+    }
+    if cancel.is_closed() {
+        return Err(LinkPreviewFetchError::Cancelled);
+    }
+    if Instant::now() >= deadline {
+        return Err(LinkPreviewFetchError::Transient);
+    }
+    Ok(())
+}
+
+fn classify_winhttp_failure(ctx: &CallbackContext, cancel: &Receiver<()>) -> LinkPreviewFetchError {
+    if ctx.is_blocked() {
+        LinkPreviewFetchError::Blocked
+    } else if cancel.is_closed() {
+        LinkPreviewFetchError::Cancelled
+    } else {
+        LinkPreviewFetchError::Transient
+    }
 }
 
 fn execute_https_hop(
-    inflight: &Mutex<Option<Arc<CallbackContext>>>,
     session: &OwnedHinternet,
     parts: &HttpsUrlParts,
     spec: FetchSpec<'_>,
-    cancel: &AtomicBool,
+    cancel: &Receiver<()>,
     deadline: Instant,
-) -> Option<HopOutcome> {
-    if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
-        return None;
+) -> Result<HopOutcome, LinkPreviewFetchError> {
+    if cancel.is_closed() {
+        return Err(LinkPreviewFetchError::Cancelled);
+    }
+    if Instant::now() >= deadline {
+        return Err(LinkPreviewFetchError::Transient);
     }
 
     let server_name = HSTRING::from(parts.host.as_str());
     // SAFETY: `session.raw()` is a live WinHTTP session handle and `server_name` is valid UTF-16.
     let connection =
-        unsafe { OwnedHinternet::new(WinHttpConnect(session.raw(), &server_name, parts.port, 0)) }?;
+        unsafe { OwnedHinternet::new(WinHttpConnect(session.raw(), &server_name, parts.port, 0)) }
+            .ok_or(LinkPreviewFetchError::Transient)?;
 
     let verb = HSTRING::from("GET");
     let object_name = HSTRING::from(parts.path_and_query.as_str());
@@ -121,15 +151,14 @@ fn execute_https_hop(
         )
     };
     // SAFETY: `raw_request` was just opened by `WinHttpOpenRequest` and ownership moves to `ActiveRequest`.
-    let active_request = Arc::new(unsafe { ActiveRequest::new(raw_request) }?);
-    let ctx = Arc::new(CallbackContext {
+    let active_request =
+        unsafe { ActiveRequest::new(raw_request) }.ok_or(LinkPreviewFetchError::Transient)?;
+    let ctx = Rc::new(CallbackContext {
         request: active_request,
         blocked: AtomicBool::new(false),
-        cancelled: AtomicBool::new(false),
     });
     let _guard = RequestGuard {
-        inflight,
-        ctx: Arc::clone(&ctx),
+        ctx: Rc::clone(&ctx),
     };
 
     let disable_flags: u32 =
@@ -143,7 +172,7 @@ fn execute_https_hop(
             Some(&disable_bytes),
         )
     }
-    .ok()?;
+    .map_err(|_| LinkPreviewFetchError::Transient)?;
 
     // SAFETY: `raw_request` is live and `_guard` uninstalls this callback before dropping `ctx`.
     let prev_cb = unsafe {
@@ -155,43 +184,47 @@ fn execute_https_hop(
         )
     };
     if prev_cb.is_some_and(|cb| cb as usize == usize::MAX) {
-        return None;
+        return Err(LinkPreviewFetchError::Transient);
     }
 
-    // Publish active request for cross-thread `cancel_inflight()`, then re-check `cancel` so a
-    // concurrent `cancel.store(true) + cancel_inflight()` cannot miss this handle.
-    *inflight.lock() = Some(Arc::clone(&ctx));
-    if cancel.load(Ordering::Acquire) || ctx.is_aborted() || Instant::now() >= deadline {
-        return None;
-    }
+    check_abort(&ctx, cancel, deadline)?;
 
     let headers_utf16: Vec<u16> = format!("Accept: {}\r\n", spec.accept_header)
         .encode_utf16()
         .collect();
-    let raw = ctx.request.raw_if_open()?;
-    let dw_context = Arc::as_ptr(&ctx) as usize;
+    let raw = ctx
+        .request
+        .raw_if_open()
+        .ok_or_else(|| classify_winhttp_failure(&ctx, cancel))?;
+    let dw_context = Rc::as_ptr(&ctx) as usize;
     // SAFETY: `raw` is a live request handle, `headers_utf16` is valid UTF-16, and `dw_context`
     // points to `ctx` which `_guard` keeps alive for the full synchronous call.
-    unsafe { WinHttpSendRequest(raw, Some(&headers_utf16), None, 0, 0, dw_context) }.ok()?;
+    unsafe { WinHttpSendRequest(raw, Some(&headers_utf16), None, 0, 0, dw_context) }
+        .map_err(|_| classify_winhttp_failure(&ctx, cancel))?;
 
-    if ctx.is_aborted() || cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
-        return None;
-    }
+    check_abort(&ctx, cancel, deadline)?;
 
-    let raw = ctx.request.raw_if_open()?;
+    let raw = ctx
+        .request
+        .raw_if_open()
+        .ok_or_else(|| classify_winhttp_failure(&ctx, cancel))?;
     // SAFETY: `raw` is a live request handle whose request was sent; `lpReserved` must be null.
-    unsafe { WinHttpReceiveResponse(raw, std::ptr::null_mut()) }.ok()?;
+    unsafe { WinHttpReceiveResponse(raw, std::ptr::null_mut()) }
+        .map_err(|_| classify_winhttp_failure(&ctx, cancel))?;
 
-    if ctx.is_aborted() || cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
-        return None;
-    }
+    check_abort(&ctx, cancel, deadline)?;
 
-    let raw = ctx.request.raw_if_open()?;
-    match query_status_code(raw)? {
+    let raw = ctx
+        .request
+        .raw_if_open()
+        .ok_or_else(|| classify_winhttp_failure(&ctx, cancel))?;
+    match query_status_code(raw).ok_or(LinkPreviewFetchError::Transient)? {
         200 => read_response_bounded(&ctx, spec.max_bytes, spec.limit_mode, cancel, deadline)
             .map(HopOutcome::Ok),
-        301 | 302 | 303 | 307 | 308 => query_location_header(raw).map(HopOutcome::Redirect),
-        _ => None,
+        301 | 302 | 303 | 307 | 308 => query_location_header(raw)
+            .map(HopOutcome::Redirect)
+            .ok_or(LinkPreviewFetchError::Transient),
+        _ => Err(LinkPreviewFetchError::Transient),
     }
 }
 
@@ -281,18 +314,19 @@ fn read_response_bounded(
     ctx: &CallbackContext,
     max_bytes: usize,
     limit_mode: ReadLimitMode,
-    cancel: &AtomicBool,
+    cancel: &Receiver<()>,
     deadline: Instant,
-) -> Option<Vec<u8>> {
+) -> Result<Vec<u8>, LinkPreviewFetchError> {
     let mut out = Vec::new();
     let mut chunk = [0u8; READ_CHUNK_BYTES];
-    let chunk_len = u32::try_from(chunk.len()).ok()?;
+    let chunk_len = u32::try_from(chunk.len()).map_err(|_| LinkPreviewFetchError::Transient)?;
 
     loop {
-        if ctx.is_aborted() || cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
-            return None;
-        }
-        let raw = ctx.request.raw_if_open()?;
+        check_abort(ctx, cancel, deadline)?;
+        let raw = ctx
+            .request
+            .raw_if_open()
+            .ok_or_else(|| classify_winhttp_failure(ctx, cancel))?;
         let mut bytes_read = 0u32;
         // SAFETY: `raw` is a live received response handle, `chunk` provides
         // `chunk_len` writable bytes, and `bytes_read` is valid output storage.
@@ -304,25 +338,28 @@ fn read_response_bounded(
                 &raw mut bytes_read,
             )
         }
-        .ok()?;
+        .map_err(|_| classify_winhttp_failure(ctx, cancel))?;
 
-        if ctx.is_aborted() || cancel.load(Ordering::Acquire) {
-            return None;
+        if ctx.is_blocked() {
+            return Err(LinkPreviewFetchError::Blocked);
+        }
+        if cancel.is_closed() {
+            return Err(LinkPreviewFetchError::Cancelled);
         }
 
-        let read = usize::try_from(bytes_read).ok()?;
+        let read = usize::try_from(bytes_read).map_err(|_| LinkPreviewFetchError::Transient)?;
         if read == 0 {
-            return Some(out);
+            return Ok(out);
         }
         let prev_len = out.len();
         match limit_mode {
             ReadLimitMode::Truncate => {
                 let remaining = max_bytes.saturating_sub(prev_len);
                 let take = read.min(remaining);
-                out.extend_from_slice(chunk.get(..take)?);
+                out.extend_from_slice(chunk.get(..take).ok_or(LinkPreviewFetchError::Transient)?);
                 let scan_start = prev_len.saturating_sub(6);
                 if out.len() >= max_bytes || html_head_complete(&out[scan_start..]) {
-                    return Some(out);
+                    return Ok(out);
                 }
             }
             ReadLimitMode::Reject => {
@@ -330,9 +367,9 @@ fn read_response_bounded(
                     .checked_add(read)
                     .is_none_or(|total| total > max_bytes)
                 {
-                    return None;
+                    return Err(LinkPreviewFetchError::Transient);
                 }
-                out.extend_from_slice(chunk.get(..read)?);
+                out.extend_from_slice(chunk.get(..read).ok_or(LinkPreviewFetchError::Transient)?);
             }
         }
     }

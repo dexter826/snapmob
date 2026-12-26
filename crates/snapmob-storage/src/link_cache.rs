@@ -12,7 +12,10 @@ use lru::LruCache;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use snapmob_core::domain::RgbaImage;
+use snapmob_core::{
+    domain::RgbaImage,
+    ports::{CachedLinkPage, LinkPreviewCache},
+};
 
 use crate::{
     StorageError,
@@ -35,13 +38,6 @@ const MAX_OG_PIXELS_BYTES: usize = (MAX_OG_WIDTH as usize) * (MAX_OG_HEIGHT as u
 const PAGE_CACHE_ENTRIES: NonZeroUsize = NonZeroUsize::new(64).expect("nonzero cache capacity");
 const MAX_DISK_PAGE_SETS: usize = 128;
 const MAX_DISK_PAGE_BYTES: u64 = 32 * 1024 * 1024;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CachedLinkPage {
-    pub title: Option<String>,
-    pub description: Option<String>,
-    pub og_image: Option<RgbaImage>,
-}
 
 #[derive(Serialize, Deserialize)]
 struct PageMetaJson {
@@ -77,11 +73,32 @@ impl DiskLinkPreviewCache {
         }
     }
 
-    /// Read a cached 32x32 host favicon from memory or disk.
-    ///
-    /// # Errors
-    /// Returns an I/O or bounded PNG decoding error if a cached favicon is unreadable or invalid.
-    pub fn read_favicon(&self, host: &str) -> Result<Option<RgbaImage>, StorageError> {
+    fn favicons_dir(&self) -> PathBuf {
+        self.directory.join("favicons")
+    }
+
+    fn pages_dir(&self) -> PathBuf {
+        self.directory.join("pages")
+    }
+
+    fn favicon_path(&self, hash: &[u8; 32]) -> PathBuf {
+        self.favicons_dir()
+            .join(format!("{}.png", hex::encode(hash)))
+    }
+
+    fn page_meta_path(&self, hash: &[u8; 32]) -> PathBuf {
+        self.pages_dir().join(format!("{}.json", hex::encode(hash)))
+    }
+
+    fn page_image_path(&self, hash: &[u8; 32]) -> PathBuf {
+        self.pages_dir().join(format!("{}.png", hex::encode(hash)))
+    }
+}
+
+impl LinkPreviewCache for DiskLinkPreviewCache {
+    type Error = StorageError;
+
+    fn read_favicon(&self, host: &str) -> Result<Option<RgbaImage>, StorageError> {
         let hash = hash_key(&host.to_ascii_lowercase());
         let generation = {
             let mut state = self.state.lock();
@@ -105,11 +122,7 @@ impl DiskLinkPreviewCache {
         Ok(Some(icon))
     }
 
-    /// Write a 32x32 host favicon to disk and update the in-memory cache.
-    ///
-    /// # Errors
-    /// Returns an image validation, PNG encoding, or I/O error.
-    pub fn write_favicon(&self, host: &str, icon: &RgbaImage) -> Result<(), StorageError> {
+    fn write_favicon(&self, host: &str, icon: &RgbaImage) -> Result<(), StorageError> {
         check_favicon(icon)?;
         let generation = self.state.lock().generation;
         let png = encode_png(icon, MAX_FAVICON_BYTES)?;
@@ -135,11 +148,7 @@ impl DiskLinkPreviewCache {
         Ok(())
     }
 
-    /// Read cached page metadata and optional Open Graph preview image from memory or disk.
-    ///
-    /// # Errors
-    /// Returns an I/O, JSON decoding, or bounded PNG decoding error.
-    pub fn read_page(&self, url: &str) -> Result<Option<Arc<CachedLinkPage>>, StorageError> {
+    fn read_page(&self, url: &str) -> Result<Option<Arc<CachedLinkPage>>, StorageError> {
         let hash = hash_key(url);
         let generation = {
             let mut state = self.state.lock();
@@ -184,11 +193,7 @@ impl DiskLinkPreviewCache {
         Ok(Some(page))
     }
 
-    /// Persist page metadata and optional Open Graph image to disk and update memory cache.
-    ///
-    /// # Errors
-    /// Returns a size-limit, image validation, serialization, PNG encoding, or I/O error.
-    pub fn write_page(&self, url: &str, page: &CachedLinkPage) -> Result<(), StorageError> {
+    fn write_page(&self, url: &str, page: &CachedLinkPage) -> Result<(), StorageError> {
         let generation = self.state.lock().generation;
         let meta = PageMetaJson {
             title: page.title.clone(),
@@ -236,11 +241,7 @@ impl DiskLinkPreviewCache {
         Ok(())
     }
 
-    /// Clear all cached favicons and pages from memory and disk.
-    ///
-    /// # Errors
-    /// Returns an I/O error if removing cached directories fails.
-    pub fn clear(&self) -> Result<(), StorageError> {
+    fn clear(&self) -> Result<(), StorageError> {
         let _disk_guard = self.disk_lock.lock();
         {
             let mut state = self.state.lock();
@@ -251,27 +252,6 @@ impl DiskLinkPreviewCache {
         remove_dir_if_present(&self.favicons_dir())?;
         remove_dir_if_present(&self.pages_dir())?;
         Ok(())
-    }
-
-    fn favicons_dir(&self) -> PathBuf {
-        self.directory.join("favicons")
-    }
-
-    fn pages_dir(&self) -> PathBuf {
-        self.directory.join("pages")
-    }
-
-    fn favicon_path(&self, hash: &[u8; 32]) -> PathBuf {
-        self.favicons_dir()
-            .join(format!("{}.png", hex::encode(hash)))
-    }
-
-    fn page_meta_path(&self, hash: &[u8; 32]) -> PathBuf {
-        self.pages_dir().join(format!("{}.json", hex::encode(hash)))
-    }
-
-    fn page_image_path(&self, hash: &[u8; 32]) -> PathBuf {
-        self.pages_dir().join(format!("{}.png", hex::encode(hash)))
     }
 }
 

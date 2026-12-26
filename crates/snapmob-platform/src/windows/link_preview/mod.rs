@@ -7,27 +7,23 @@ mod tests;
 
 use std::{
     fmt,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
     time::{Duration, Instant},
 };
 
-use parking_lot::Mutex;
+use async_channel::Receiver;
 use snapmob_core::{
     domain::{
         HttpUrl, LinkPreviewData, LinkPreviewScope, ParsedLinkMeta, RgbaImage,
         classify_link_preview_scope, extract_host_lowercase, parse_link_metadata,
         resolve_https_url,
     },
-    ports::LinkPreviewFetcher,
+    ports::{LinkPreviewFetchError, LinkPreviewFetcher},
 };
 
 use self::{
     decode::{decode_favicon_32, decode_og_image_bounded},
     http::{FetchSpec, ReadLimitMode, fetch_https_bytes},
-    session::{CallbackContext, OwnedHinternet, open_session},
+    session::{OwnedHinternet, open_session},
 };
 
 const DEFAULT_USER_AGENT: &str = "SnapMOB/0.1";
@@ -43,7 +39,6 @@ const FETCH_DEADLINE: Duration = Duration::from_secs(8);
 /// Native Windows `WinHTTP` implementation of [`LinkPreviewFetcher`] with SSRF and privacy guards.
 pub struct WinLinkPreviewFetcher {
     user_agent: String,
-    inflight: Mutex<Option<Arc<CallbackContext>>>,
 }
 
 impl fmt::Debug for WinLinkPreviewFetcher {
@@ -65,19 +60,16 @@ impl WinLinkPreviewFetcher {
     pub fn new() -> Self {
         Self {
             user_agent: String::from(DEFAULT_USER_AGENT),
-            inflight: Mutex::new(None),
         }
     }
 
     fn fetch_favicon_from_url(
-        &self,
         session: &OwnedHinternet,
         url: &HttpUrl,
-        cancel: &AtomicBool,
+        cancel: &Receiver<()>,
         deadline: Instant,
-    ) -> Option<RgbaImage> {
+    ) -> Result<RgbaImage, LinkPreviewFetchError> {
         let (bytes, _) = fetch_https_bytes(
-            &self.inflight,
             session,
             url,
             FetchSpec {
@@ -89,18 +81,16 @@ impl WinLinkPreviewFetcher {
             cancel,
             deadline,
         )?;
-        decode_favicon_32(&bytes)
+        decode_favicon_32(&bytes).ok_or(LinkPreviewFetchError::NoMetadata)
     }
 
     fn fetch_og_image_from_url(
-        &self,
         session: &OwnedHinternet,
         url: &HttpUrl,
-        cancel: &AtomicBool,
+        cancel: &Receiver<()>,
         deadline: Instant,
-    ) -> Option<RgbaImage> {
+    ) -> Result<RgbaImage, LinkPreviewFetchError> {
         let (bytes, _) = fetch_https_bytes(
-            &self.inflight,
             session,
             url,
             FetchSpec {
@@ -112,50 +102,29 @@ impl WinLinkPreviewFetcher {
             cancel,
             deadline,
         )?;
-        decode_og_image_bounded(&bytes)
+        decode_og_image_bounded(&bytes).ok_or(LinkPreviewFetchError::NoMetadata)
     }
-}
 
-impl LinkPreviewFetcher for WinLinkPreviewFetcher {
-    fn fetch(
-        &self,
+    fn fetch_optional_image(
+        fetch: impl FnOnce() -> Result<RgbaImage, LinkPreviewFetchError>,
+    ) -> Result<Option<RgbaImage>, LinkPreviewFetchError> {
+        match fetch() {
+            Ok(img) => Ok(Some(img)),
+            Err(LinkPreviewFetchError::Cancelled) => Err(LinkPreviewFetchError::Cancelled),
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn fetch_full_page(
+        session: &OwnedHinternet,
         url: &HttpUrl,
-        scope: LinkPreviewScope,
-        cancel: &AtomicBool,
-    ) -> Option<LinkPreviewData> {
-        if cancel.load(Ordering::Acquire) {
-            return None;
-        }
-
-        // Self-enforce URL scope clamp so callers cannot bypass Blocked or HostFaviconOnly rules.
-        let actual_scope = classify_link_preview_scope(url);
-        let effective_scope = match (scope, actual_scope) {
-            (LinkPreviewScope::Blocked, _) | (_, LinkPreviewScope::Blocked) => return None,
-            (LinkPreviewScope::HostFaviconOnly, _) | (_, LinkPreviewScope::HostFaviconOnly) => {
-                LinkPreviewScope::HostFaviconOnly
-            }
-            (LinkPreviewScope::FullPage, LinkPreviewScope::FullPage) => LinkPreviewScope::FullPage,
-        };
-
-        let host = extract_host_lowercase(url)?;
-        let session = open_session(&self.user_agent)?;
-        let deadline = Instant::now() + FETCH_DEADLINE;
-
-        if effective_scope == LinkPreviewScope::HostFaviconOnly {
-            let favicon_url = HttpUrl::parse(&format!("https://{host}/favicon.ico")).ok()?;
-            let favicon = self.fetch_favicon_from_url(&session, &favicon_url, cancel, deadline)?;
-            return Some(LinkPreviewData {
-                host,
-                title: None,
-                description: None,
-                og_image: None,
-                favicon: Some(favicon),
-            });
-        }
-
-        let (meta, final_url) = fetch_https_bytes(
-            &self.inflight,
-            &session,
+        host: String,
+        cancel: &Receiver<()>,
+        deadline: Instant,
+    ) -> Result<LinkPreviewData, LinkPreviewFetchError> {
+        let mut html_failed_transient = false;
+        let (meta, final_url) = match fetch_https_bytes(
+            session,
             url,
             FetchSpec {
                 max_bytes: MAX_HTML_BYTES,
@@ -165,58 +134,79 @@ impl LinkPreviewFetcher for WinLinkPreviewFetcher {
             },
             cancel,
             deadline,
-        )
-        .map_or_else(
-            || (ParsedLinkMeta::default(), url.clone()),
-            |(html_bytes, final_url)| {
+        ) {
+            Ok((html_bytes, final_url)) => {
                 let html = String::from_utf8_lossy(&html_bytes);
-                let parsed = parse_link_metadata(&html, final_url.as_str());
-                (parsed, final_url)
-            },
-        );
+                (parse_link_metadata(&html, final_url.as_str()), final_url)
+            }
+            Err(err @ (LinkPreviewFetchError::Cancelled | LinkPreviewFetchError::Blocked)) => {
+                return Err(err);
+            }
+            Err(LinkPreviewFetchError::Transient | LinkPreviewFetchError::NoMetadata) => {
+                html_failed_transient = true;
+                (ParsedLinkMeta::default(), url.clone())
+            }
+        };
 
-        if cancel.load(Ordering::Acquire) {
-            return None;
+        if cancel.is_closed() {
+            return Err(LinkPreviewFetchError::Cancelled);
         }
 
-        let og_image = meta
+        let og_image = match meta
             .og_image_url
             .as_deref()
             .and_then(|raw| resolve_https_url(final_url.as_str(), raw))
-            .and_then(|img_url| self.fetch_og_image_from_url(&session, &img_url, cancel, deadline));
+        {
+            Some(img_url) => Self::fetch_optional_image(|| {
+                Self::fetch_og_image_from_url(session, &img_url, cancel, deadline)
+            })?,
+            None => None,
+        };
 
-        if cancel.load(Ordering::Acquire) {
-            return None;
+        if cancel.is_closed() {
+            return Err(LinkPreviewFetchError::Cancelled);
         }
 
-        let fallback_host = extract_host_lowercase(&final_url).unwrap_or_else(|| host.clone());
-        let favicon = meta
+        let favicon_from_meta = match meta
             .icon_url
             .as_deref()
             .and_then(|raw| resolve_https_url(final_url.as_str(), raw))
-            .and_then(|icon_url| self.fetch_favicon_from_url(&session, &icon_url, cancel, deadline))
-            .or_else(|| {
-                if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
-                    return None;
-                }
-                let fallback =
-                    HttpUrl::parse(&format!("https://{fallback_host}/favicon.ico")).ok()?;
-                self.fetch_favicon_from_url(&session, &fallback, cancel, deadline)
-            });
+        {
+            Some(icon_url) => Self::fetch_optional_image(|| {
+                Self::fetch_favicon_from_url(session, &icon_url, cancel, deadline)
+            })?,
+            None => None,
+        };
 
-        if cancel.load(Ordering::Acquire) {
-            return None;
+        let fallback_host = extract_host_lowercase(&final_url).unwrap_or_else(|| host.clone());
+        let favicon = match favicon_from_meta {
+            Some(icon) => Some(icon),
+            None if cancel.is_closed() => return Err(LinkPreviewFetchError::Cancelled),
+            None if Instant::now() >= deadline => None,
+            None => match HttpUrl::parse(&format!("https://{fallback_host}/favicon.ico")).ok() {
+                Some(fallback) => Self::fetch_optional_image(|| {
+                    Self::fetch_favicon_from_url(session, &fallback, cancel, deadline)
+                })?,
+                None => None,
+            },
+        };
+
+        if cancel.is_closed() {
+            return Err(LinkPreviewFetchError::Cancelled);
         }
-
         if meta.title.is_none()
             && meta.description.is_none()
             && og_image.is_none()
             && favicon.is_none()
         {
-            return None;
+            return Err(if html_failed_transient {
+                LinkPreviewFetchError::Transient
+            } else {
+                LinkPreviewFetchError::NoMetadata
+            });
         }
 
-        Some(LinkPreviewData {
+        Ok(LinkPreviewData {
             host,
             title: meta.title,
             description: meta.description,
@@ -224,12 +214,48 @@ impl LinkPreviewFetcher for WinLinkPreviewFetcher {
             favicon,
         })
     }
+}
 
-    fn cancel_inflight(&self) {
-        let active = self.inflight.lock().take();
-        if let Some(ctx) = active {
-            ctx.cancelled.store(true, Ordering::Release);
-            ctx.request.close();
+impl LinkPreviewFetcher for WinLinkPreviewFetcher {
+    fn fetch(
+        &self,
+        url: &HttpUrl,
+        scope: LinkPreviewScope,
+        cancel: &Receiver<()>,
+    ) -> Result<LinkPreviewData, LinkPreviewFetchError> {
+        if cancel.is_closed() {
+            return Err(LinkPreviewFetchError::Cancelled);
         }
+
+        // Self-enforce URL scope clamp so callers cannot bypass Blocked or HostFaviconOnly rules.
+        let actual_scope = classify_link_preview_scope(url);
+        let effective_scope = match (scope, actual_scope) {
+            (LinkPreviewScope::Blocked, _) | (_, LinkPreviewScope::Blocked) => {
+                return Err(LinkPreviewFetchError::Blocked);
+            }
+            (LinkPreviewScope::HostFaviconOnly, _) | (_, LinkPreviewScope::HostFaviconOnly) => {
+                LinkPreviewScope::HostFaviconOnly
+            }
+            (LinkPreviewScope::FullPage, LinkPreviewScope::FullPage) => LinkPreviewScope::FullPage,
+        };
+
+        let host = extract_host_lowercase(url).ok_or(LinkPreviewFetchError::Blocked)?;
+        let session = open_session(&self.user_agent).ok_or(LinkPreviewFetchError::Transient)?;
+        let deadline = Instant::now() + FETCH_DEADLINE;
+
+        if effective_scope == LinkPreviewScope::HostFaviconOnly {
+            let favicon_url = HttpUrl::parse(&format!("https://{host}/favicon.ico"))
+                .map_err(|_| LinkPreviewFetchError::Blocked)?;
+            let favicon = Self::fetch_favicon_from_url(&session, &favicon_url, cancel, deadline)?;
+            return Ok(LinkPreviewData {
+                host,
+                title: None,
+                description: None,
+                og_image: None,
+                favicon: Some(favicon),
+            });
+        }
+
+        Self::fetch_full_page(&session, url, host, cancel, deadline)
     }
 }

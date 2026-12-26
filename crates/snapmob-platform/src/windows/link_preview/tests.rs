@@ -1,13 +1,12 @@
 use std::{
     io::Cursor,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::atomic::AtomicBool,
 };
 
 use image::{ImageFormat, Rgba};
 use snapmob_core::{
     domain::{HttpUrl, LinkPreviewScope, is_public_ip},
-    ports::LinkPreviewFetcher,
+    ports::{LinkPreviewFetchError, LinkPreviewFetcher},
 };
 
 use super::{
@@ -107,36 +106,33 @@ fn decode_og_image_bounded_downscales_preserving_aspect_and_preserves_small_imag
 }
 
 #[test]
-fn fetch_blocked_scope_or_cancelled_returns_none_immediately_without_network_io() {
+fn fetch_blocked_scope_or_cancelled_returns_typed_error_immediately_without_network_io() {
     let fetcher = WinLinkPreviewFetcher::new();
-    let not_cancelled = AtomicBool::new(false);
-    let cancelled = AtomicBool::new(true);
-    assert!(
-        fetcher
-            .fetch(
-                &url("https://nonexistent.invalid/blocked"),
-                LinkPreviewScope::Blocked,
-                &not_cancelled,
-            )
-            .is_none()
+    let (_open_tx, open_rx) = async_channel::bounded(1);
+    let (closed_tx, closed_rx) = async_channel::bounded(1);
+    closed_tx.close();
+    assert_eq!(
+        fetcher.fetch(
+            &url("https://nonexistent.invalid/blocked"),
+            LinkPreviewScope::Blocked,
+            &open_rx,
+        ),
+        Err(LinkPreviewFetchError::Blocked)
     );
-    assert!(
-        fetcher
-            .fetch(
-                &url("http://127.0.0.1/admin"),
-                LinkPreviewScope::FullPage,
-                &not_cancelled,
-            )
-            .is_none()
+    assert_eq!(
+        fetcher.fetch(
+            &url("http://127.0.0.1/admin"),
+            LinkPreviewScope::FullPage,
+            &open_rx,
+        ),
+        Err(LinkPreviewFetchError::Blocked)
     );
-    assert!(
-        fetcher
-            .fetch(
-                &url("https://example.com/cancelled"),
-                LinkPreviewScope::FullPage,
-                &cancelled,
-            )
-            .is_none()
+    assert_eq!(
+        fetcher.fetch(
+            &url("https://example.com/cancelled"),
+            LinkPreviewScope::FullPage,
+            &closed_rx,
+        ),
+        Err(LinkPreviewFetchError::Cancelled)
     );
-    fetcher.cancel_inflight();
 }

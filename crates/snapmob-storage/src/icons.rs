@@ -68,6 +68,15 @@ impl IconCache for DiskIconCache {
         self.icons.get_mut().put(hash, icon.clone());
         Ok(())
     }
+
+    fn clear(&mut self) -> Result<(), Self::Error> {
+        self.icons.get_mut().clear();
+        match fs::remove_dir_all(&self.directory) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
 }
 
 fn check_icon(icon: &RgbaImage) -> Result<(), StorageError> {

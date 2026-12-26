@@ -82,8 +82,8 @@ impl IndexedCatalog {
         self.index.upsert(item);
         self.indexed_ids.insert(item.id);
         match &item.payload {
-            ClipPayload::Color { rgba, .. } => {
-                self.color_swatches.insert(item.id, *rgba);
+            ClipPayload::Color(color) => {
+                self.color_swatches.insert(item.id, color.rgba());
                 self.image_blobs.remove(&item.id);
                 self.link_meta.remove(&item.id);
             }
@@ -137,8 +137,8 @@ impl IndexedCatalog {
             next_index.upsert(item);
             next_ids.insert(item.id);
             match &item.payload {
-                ClipPayload::Color { rgba, .. } => {
-                    next_colors.insert(item.id, *rgba);
+                ClipPayload::Color(color) => {
+                    next_colors.insert(item.id, color.rgba());
                 }
                 ClipPayload::Image { blob_id, .. } => {
                     next_image_blobs.insert(item.id, blob_id.clone());

@@ -1,4 +1,4 @@
-use crate::domain::HttpUrl;
+use crate::{domain::HttpUrl, ports::UpdateFetchError};
 
 const RELEASE_PAGE: &str = "https://github.com/dexter826/snapmob/releases/tag/";
 
@@ -85,6 +85,26 @@ fn parse_latest_release_json_inner(
         }))
     } else {
         Some(UpdateCheckOutcome::UpToDate)
+    }
+}
+
+/// Maps a release fetch result into a domain [`UpdateCheckOutcome`].
+#[must_use]
+pub fn resolve_update_check(
+    fetch: Result<String, UpdateFetchError>,
+    current_version: &str,
+) -> UpdateCheckOutcome {
+    match fetch {
+        Ok(body) => parse_latest_release_json(&body, current_version),
+        Err(UpdateFetchError::RateLimited) => UpdateCheckOutcome::RateLimited,
+        Err(UpdateFetchError::HttpStatus(404)) => UpdateCheckOutcome::ReleaseUnavailable,
+        Err(
+            UpdateFetchError::Cancelled
+            | UpdateFetchError::TimedOut
+            | UpdateFetchError::Transport
+            | UpdateFetchError::HttpStatus(_)
+            | UpdateFetchError::InvalidResponse,
+        ) => UpdateCheckOutcome::Failed,
     }
 }
 

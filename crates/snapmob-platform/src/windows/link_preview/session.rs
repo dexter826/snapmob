@@ -4,11 +4,9 @@
 use std::{
     ffi::c_void,
     net::IpAddr,
+    rc::Rc,
     str::FromStr,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use parking_lot::Mutex;
@@ -86,18 +84,11 @@ pub(super) fn open_session(user_agent: &str) -> Option<OwnedHinternet> {
     Some(session)
 }
 
-/// Thread-safe owner for a `WinHTTP` request handle that supports one-shot cancellation via
-/// `WinHttpCloseHandle` from either the status callback or another thread (`cancel_inflight`).
+/// One-shot owner for a `WinHTTP` request handle that supports safe closing from either
+/// the synchronous status callback (on SSRF block) or `RequestGuard::drop`.
 pub(super) struct ActiveRequest {
     handle: Mutex<Option<HINTERNET>>,
 }
-
-// SAFETY: WinHTTP `HINTERNET` request handles are safe to close from another thread via
-// `WinHttpCloseHandle` to abort an in-flight synchronous operation.
-unsafe impl Send for ActiveRequest {}
-// SAFETY: Concurrent access to the raw handle is serialized by `self.handle`, guaranteeing
-// `WinHttpCloseHandle` is called at most once.
-unsafe impl Sync for ActiveRequest {}
 
 impl ActiveRequest {
     /// # Safety
@@ -133,33 +124,22 @@ impl ActiveRequest {
 }
 
 pub(super) struct CallbackContext {
-    pub(super) request: Arc<ActiveRequest>,
+    pub(super) request: ActiveRequest,
     pub(super) blocked: AtomicBool,
-    pub(super) cancelled: AtomicBool,
 }
 
 impl CallbackContext {
-    pub(super) fn is_aborted(&self) -> bool {
-        self.blocked.load(Ordering::Acquire) || self.cancelled.load(Ordering::Acquire)
+    pub(super) fn is_blocked(&self) -> bool {
+        self.blocked.load(Ordering::Acquire)
     }
 }
 
-pub(super) struct RequestGuard<'a> {
-    pub(super) inflight: &'a Mutex<Option<Arc<CallbackContext>>>,
-    pub(super) ctx: Arc<CallbackContext>,
+pub(super) struct RequestGuard {
+    pub(super) ctx: Rc<CallbackContext>,
 }
 
-impl Drop for RequestGuard<'_> {
+impl Drop for RequestGuard {
     fn drop(&mut self) {
-        {
-            let mut slot = self.inflight.lock();
-            if slot
-                .as_ref()
-                .is_some_and(|active| Arc::ptr_eq(active, &self.ctx))
-            {
-                *slot = None;
-            }
-        }
         self.ctx.request.close_and_uninstall_callback();
     }
 }
@@ -180,11 +160,11 @@ pub(super) unsafe extern "system" fn winhttp_status_callback(
         {
             return;
         }
-        // SAFETY: `dwcontext` was passed as `Arc::as_ptr(&ctx) as usize` to `WinHttpSendRequest`
-        // and `RequestGuard` keeps `ctx` alive until after the synchronous call returns and the
-        // callback is uninstalled.
+        // SAFETY: `dwcontext` was passed as `Rc::as_ptr(&ctx) as usize` to `WinHttpSendRequest`
+        // and `RequestGuard` keeps `ctx` alive on this thread until after the synchronous call
+        // returns and the callback is uninstalled.
         let ctx = unsafe { &*(dwcontext as *const CallbackContext) };
-        if ctx.is_aborted() {
+        if ctx.is_blocked() {
             ctx.request.close();
             return;
         }

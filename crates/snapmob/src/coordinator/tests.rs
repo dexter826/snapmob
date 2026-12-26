@@ -12,8 +12,8 @@ use std::{
 use crossbeam_channel::{Receiver, Sender, bounded};
 use snapmob_core::{
     domain::{
-        BlobId, ClipId, ClipItem, ClipPayload, ClipboardSnapshot, ContentHash, ContentType,
-        ExeName, RgbaImage, SourceAppInfo,
+        BlobId, ClipId, ClipItem, ClipPayload, ClipboardSnapshot, ContentHash, ExeName, RgbaImage,
+        SourceAppInfo,
     },
     ports::{
         BlobStore, BlobWrite, ClipboardEvent, DeletedClip, HistoryRepository, InsertError, NewClip,
@@ -257,7 +257,6 @@ fn make_clip_item(id: i64, text: &str) -> ClipItem {
     ClipItem {
         id: ClipId::new(id).expect("positive id"),
         content_hash: ContentHash::new([u8::try_from(id).expect("small id"); 32]),
-        content_type: ContentType::Text,
         payload: ClipPayload::Text {
             text: text.to_owned(),
             char_count: text.chars().count(),
@@ -598,8 +597,9 @@ impl snapmob_core::ports::SecretStore for TestSecretStore {
     fn unprotect(
         &self,
         protected: &[u8],
-    ) -> Result<Vec<u8>, snapmob_core::ports::SecretStoreError> {
-        Ok(protected.to_vec())
+    ) -> Result<snapmob_core::ports::Zeroizing<Vec<u8>>, snapmob_core::ports::SecretStoreError>
+    {
+        Ok(snapmob_core::ports::Zeroizing::new(protected.to_vec()))
     }
 }
 

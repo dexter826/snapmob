@@ -55,12 +55,12 @@ impl CryptoBox {
         if wrapped.len() as u64 > MAX_WRAPPED_KEY_BYTES {
             return Err(StorageError::MasterKeyUnreadable);
         }
-        let master = Zeroizing::new(secret_store.unprotect(&wrapped).map_err(
-            |error| match error {
+        let master = secret_store
+            .unprotect(&wrapped)
+            .map_err(|error| match error {
                 SecretStoreError::UnusableKey(_) => StorageError::MasterKeyUnreadable,
                 err @ SecretStoreError::Backend(_) => StorageError::SecretStore(err),
-            },
-        )?);
+            })?;
         if master.len() != KEY_BYTES {
             return Err(StorageError::MasterKeyUnreadable);
         }

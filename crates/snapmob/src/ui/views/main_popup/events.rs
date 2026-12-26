@@ -49,7 +49,7 @@ pub(super) fn preview_text_for_item(
             }
         }
         ClipPayload::Email { address } => Some((address.as_str().to_owned(), false)),
-        ClipPayload::Color { .. } | ClipPayload::Image { .. } | ClipPayload::File { .. } => None,
+        ClipPayload::Color(_) | ClipPayload::Image { .. } | ClipPayload::File { .. } => None,
     }
 }
 

@@ -293,7 +293,7 @@ fn insert_row(
         params![
             payload,
             source,
-            content_type_code(item.content_type),
+            content_type_code(item.content_type()),
             blob_ref(&item.payload),
             id.value()
         ],
@@ -359,7 +359,7 @@ fn decode_row(row: &Row<'_>, crypto: &CryptoBox) -> Result<ClipItem, StorageErro
         copied_at_ms: row.get(8)?,
     }
     .with_id(id);
-    if content_type_code(item.content_type) != row.get::<_, i64>(2)?
+    if content_type_code(item.content_type()) != row.get::<_, i64>(2)?
         || blob_ref(&item.payload) != column_blob
     {
         return Err(StorageError::InvalidRow);
@@ -373,7 +373,7 @@ fn decode_row(row: &Row<'_>, crypto: &CryptoBox) -> Result<ClipItem, StorageErro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use snapmob_core::ports::{SecretStore, SecretStoreError};
+    use snapmob_core::ports::{SecretStore, SecretStoreError, Zeroizing};
 
     struct FakeSecretStore;
 
@@ -382,8 +382,8 @@ mod tests {
             Ok(data.iter().map(|byte| byte ^ 0xa5).collect())
         }
 
-        fn unprotect(&self, data: &[u8]) -> Result<Vec<u8>, SecretStoreError> {
-            self.protect(data)
+        fn unprotect(&self, data: &[u8]) -> Result<Zeroizing<Vec<u8>>, SecretStoreError> {
+            self.protect(data).map(Zeroizing::new)
         }
     }
 

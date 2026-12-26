@@ -6,18 +6,17 @@ use std::sync::Arc;
 
 use rusqlite::Connection;
 use snapmob_core::domain::{
-    BlobId, ClipItem, ClipPayload, ContentHash, EmailAddress, ExeName, HttpUrl, RgbaImage,
-    SourceAppInfo,
+    BlobId, ClipItem, ClipPayload, ColorValue, ContentHash, EmailAddress, ExeName, HttpUrl,
+    RgbaImage, SourceAppInfo,
 };
-use snapmob_core::ports::DeleteAllScope;
 use snapmob_core::ports::{
-    BlobStore, BlobWrite, HistoryRepository, IconCache, InsertError, NewClip, SecretStore,
-    SecretStoreError, StoredImage,
+    BlobStore, BlobWrite, CachedLinkPage, DeleteAllScope, HistoryRepository, IconCache,
+    InsertError, LinkPreviewCache, NewClip, SecretStore, SecretStoreError, StoredImage, Zeroizing,
 };
 use snapmob_core::services::ClipboardService;
 use snapmob_storage::{
-    CachedLinkPage, CryptoBox, DiskIconCache, DiskLinkPreviewCache, OpenedStorage, StorageError,
-    StorageRecovery, THUMB_SIDE, build_cover_thumbnail, open_or_recover_storage,
+    CryptoBox, DiskIconCache, DiskLinkPreviewCache, OpenedStorage, StorageError, StorageRecovery,
+    THUMB_SIDE, build_cover_thumbnail, open_or_recover_storage,
 };
 use tempfile::TempDir;
 
@@ -41,14 +40,16 @@ impl SecretStore for FakeSecretStore {
             .collect())
     }
 
-    fn unprotect(&self, protected: &[u8]) -> Result<Vec<u8>, SecretStoreError> {
+    fn unprotect(&self, protected: &[u8]) -> Result<Zeroizing<Vec<u8>>, SecretStoreError> {
         if let Some(kind) = self.unprotect_error {
             return Err(SecretStoreError::Backend(Box::new(io::Error::from(kind))));
         }
         let body = protected.strip_prefix(b"fake:").ok_or_else(|| {
             SecretStoreError::UnusableKey(Box::new(io::Error::from(io::ErrorKind::InvalidData)))
         })?;
-        Ok(body.iter().map(|byte| byte ^ 0xa5).collect())
+        Ok(Zeroizing::new(
+            body.iter().map(|byte| byte ^ 0xa5).collect(),
+        ))
     }
 }
 
@@ -108,15 +109,8 @@ fn image_payload(id: &BlobId) -> ClipPayload {
 }
 
 fn assert_item(actual: &ClipItem, expected: &ClipItem) {
-    assert_eq!(actual.id, expected.id);
-    assert_eq!(actual.content_hash, expected.content_hash);
-    assert_eq!(actual.content_type, expected.content_type);
-    assert_eq!(actual.payload, expected.payload);
-    assert_eq!(actual.source_app, expected.source_app);
-    assert_eq!(actual.is_pinned, expected.is_pinned);
-    assert_eq!(actual.times_copied, expected.times_copied);
-    assert_eq!(actual.first_copied_at, expected.first_copied_at);
-    assert_eq!(actual.last_copied_at, expected.last_copied_at);
+    assert_eq!(actual, expected);
+    assert_eq!(actual.content_type(), expected.content_type());
 }
 
 #[test]
@@ -169,10 +163,7 @@ fn test_sqlite_encrypted_payload_and_migrations() -> TestResult {
         ClipPayload::Email {
             address: EmailAddress::parse(" A@example.com ")?,
         },
-        ClipPayload::Color {
-            raw: "\t#00ff00 ".into(),
-            rgba: [0, 255, 0, 255],
-        },
+        ClipPayload::Color(ColorValue::parse("\t#00ff00 ")?),
         image_payload(&BlobId::new("fake-image")?),
         ClipPayload::File {
             paths: vec![native_path(), "second".into()],
@@ -961,8 +952,13 @@ fn disk_icon_cache_roundtrips_under_a_safe_path() -> TestResult {
     cache.write(key, &pixels)?;
     assert_eq!(cache.read(key)?, Some(pixels.clone()));
     assert_eq!(DiskIconCache::new(dir.clone()).read(key)?, Some(pixels));
-    assert_eq!(fs::read_dir(dir)?.count(), 1);
+    assert_eq!(fs::read_dir(&dir)?.count(), 1);
     assert!(!root.path().join("never-a-file-name.png").exists());
+    cache.clear()?;
+    assert_eq!(cache.read(key)?, None);
+    assert!(!dir.exists());
+    // Clearing an already-empty cache is a successful no-op.
+    cache.clear()?;
     Ok(())
 }
 

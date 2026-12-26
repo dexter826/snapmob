@@ -4,8 +4,8 @@ use std::io;
 use std::path::PathBuf;
 
 use snapmob_core::domain::{
-    BlobId, ClipId, ClipItem, ClipPayload, ClipboardSnapshot, ContentHash, ContentType, ExeName,
-    RgbaImage, SourceAppInfo,
+    BlobId, ClipId, ClipItem, ClipPayload, ClipboardSnapshot, ColorValue, ContentHash, ContentType,
+    ExeName, RgbaImage, SourceAppInfo,
 };
 use snapmob_core::ports::{
     BlobStore, BlobWrite, ClipboardEvent, DeleteAllScope, DeletedClip, HistoryRepository,
@@ -436,7 +436,7 @@ fn ingest_records_link_email_color_and_file_payloads() {
     else {
         panic!("expected link");
     };
-    assert_eq!(link.content_type, ContentType::Link);
+    assert_eq!(link.content_type(), ContentType::Link);
     assert!(matches!(
         link.payload,
         ClipPayload::Link { ref url } if url.as_str() == "https://example.com/docs"
@@ -459,7 +459,7 @@ fn ingest_records_link_email_color_and_file_payloads() {
     else {
         panic!("expected email");
     };
-    assert_eq!(email.content_type, ContentType::Email);
+    assert_eq!(email.content_type(), ContentType::Email);
     assert!(matches!(
         email.payload,
         ClipPayload::Email { ref address } if address.as_str() == "dev@example.com"
@@ -482,13 +482,10 @@ fn ingest_records_link_email_color_and_file_payloads() {
     else {
         panic!("expected color");
     };
-    assert_eq!(color.content_type, ContentType::Color);
+    assert_eq!(color.content_type(), ContentType::Color);
     assert_eq!(
         color.payload,
-        ClipPayload::Color {
-            raw: "#112233".into(),
-            rgba: [0x11, 0x22, 0x33, 0xff],
-        }
+        ClipPayload::Color(ColorValue::parse("#112233").unwrap())
     );
 
     let IngestOutcome::Recorded { item: file } = clips
@@ -508,7 +505,7 @@ fn ingest_records_link_email_color_and_file_payloads() {
     else {
         panic!("expected file");
     };
-    assert_eq!(file.content_type, ContentType::File);
+    assert_eq!(file.content_type(), ContentType::File);
     assert_eq!(
         file.payload,
         ClipPayload::File {

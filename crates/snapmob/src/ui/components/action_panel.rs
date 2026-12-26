@@ -92,7 +92,7 @@ pub fn build_context_actions(item: &ClipItem, active_app_name: &str) -> Vec<Acti
         Some("Ctrl+Enter"),
     ));
 
-    match item.content_type {
+    match item.content_type() {
         ContentType::File => {
             actions.push(ActionDescriptor::standard(
                 ActionKind::PasteFilePaths,
@@ -472,7 +472,7 @@ mod tests {
     use std::path::PathBuf;
 
     use snapmob_core::domain::{
-        ClipId, ClipItem, ClipPayload, ContentHash, ContentType, ExeName, HttpUrl, SourceAppInfo,
+        ClipId, ClipItem, ClipPayload, ContentHash, ExeName, HttpUrl, SourceAppInfo,
     };
 
     use super::{ActionKind, build_context_actions, filter_actions};
@@ -486,11 +486,10 @@ mod tests {
         }
     }
 
-    fn make_item(content_type: ContentType, payload: ClipPayload, is_pinned: bool) -> ClipItem {
+    fn make_item(payload: ClipPayload, is_pinned: bool) -> ClipItem {
         ClipItem {
             id: ClipId::new(1).expect("positive id"),
             content_hash: ContentHash::new([1u8; 32]),
-            content_type,
             payload,
             source_app: source_app(),
             is_pinned,
@@ -503,7 +502,6 @@ mod tests {
     #[test]
     fn test_context_actions_match_content_type() {
         let link_item = make_item(
-            ContentType::Link,
             ClipPayload::Link {
                 url: HttpUrl::parse("https://docs.rs/gpui").expect("valid url"),
             },
@@ -529,7 +527,6 @@ mod tests {
         assert_eq!(link_actions[0].shortcut, Some("Enter"));
 
         let file_item = make_item(
-            ContentType::File,
             ClipPayload::File {
                 paths: vec![PathBuf::from(r"C:\Temp\spec.md")],
                 total_size: Some(42),
@@ -552,7 +549,6 @@ mod tests {
         );
 
         let unpinned_text = make_item(
-            ContentType::Text,
             ClipPayload::Text {
                 text: "hello".to_owned(),
                 char_count: 5,
@@ -583,7 +579,6 @@ mod tests {
         }));
 
         let pinned_text = make_item(
-            ContentType::Text,
             ClipPayload::Text {
                 text: "pinned".to_owned(),
                 char_count: 6,
@@ -602,7 +597,6 @@ mod tests {
     #[test]
     fn test_action_panel_fuzzy_filter() {
         let file_item = make_item(
-            ContentType::File,
             ClipPayload::File {
                 paths: vec![PathBuf::from(r"C:\Temp\spec.md")],
                 total_size: Some(42),
@@ -622,7 +616,6 @@ mod tests {
         );
 
         let pinned_item = make_item(
-            ContentType::Text,
             ClipPayload::Text {
                 text: "pinned".to_owned(),
                 char_count: 6,

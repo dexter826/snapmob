@@ -167,7 +167,7 @@ impl SearchIndex {
             item.id,
             Entry {
                 row: SearchRow {
-                    content_type: item.content_type,
+                    content_type: item.content_type(),
                     snippet,
                     is_pinned: item.is_pinned,
                     last_copied_at: item.last_copied_at,
@@ -280,9 +280,8 @@ fn index_payload(payload: &ClipPayload, fields: &mut Vec<Field>, remaining: &mut
     match payload {
         ClipPayload::Image { width, height, .. } => format!("{width} × {height}"),
         ClipPayload::File { paths, .. } => index_file_paths(paths, fields, remaining),
-        ClipPayload::Text { text, .. } | ClipPayload::Color { raw: text, .. } => {
-            add_text(fields, remaining, text)
-        }
+        ClipPayload::Text { text, .. } => add_text(fields, remaining, text),
+        ClipPayload::Color(color) => add_text(fields, remaining, color.raw()),
         ClipPayload::Link { url } => add_text(fields, remaining, url.raw()),
         ClipPayload::Email { address } => add_text(fields, remaining, address.raw()),
     }

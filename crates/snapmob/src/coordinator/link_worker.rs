@@ -13,9 +13,9 @@ use anyhow::{Context as _, Result};
 use crossbeam_channel::{Receiver, Sender, bounded, select_biased, unbounded};
 use snapmob_core::{
     domain::{HttpUrl, LinkPreviewScope, RgbaImage, classify_link_preview_scope},
-    ports::LinkPreviewFetcher,
+    ports::{CachedLinkPage, LinkPreviewCache, LinkPreviewFetchError, LinkPreviewFetcher},
 };
-use snapmob_storage::{CachedLinkPage, DiskLinkPreviewCache};
+use snapmob_storage::DiskLinkPreviewCache;
 
 use super::protocol::{LinkPreviewRender, UiEvent, emit_event};
 use crate::ui::rgba_to_render_image;
@@ -76,6 +76,19 @@ impl<T: Eq + Hash + Clone> BoundedSet<T> {
     }
 }
 
+struct EpochCancel {
+    epoch: u64,
+    tx: smol::channel::Sender<()>,
+    rx: smol::channel::Receiver<()>,
+}
+
+impl EpochCancel {
+    fn new(epoch: u64) -> Self {
+        let (tx, rx) = smol::channel::bounded(1);
+        Self { epoch, tx, rx }
+    }
+}
+
 /// Dedicated background worker (`"snapmob-link-preview"`) for bounded HTTPS favicon and
 /// Open Graph preview fetching so network I/O never blocks `"snapmob-worker"` or GPUI.
 pub(super) struct LinkPreviewWorker {
@@ -83,10 +96,10 @@ pub(super) struct LinkPreviewWorker {
     page_slot: Arc<Mutex<Option<PageJob>>>,
     page_notify_tx: Sender<()>,
     favicon_tx: Sender<FaviconJob>,
-    fetcher: Arc<dyn LinkPreviewFetcher>,
     enabled: Arc<AtomicBool>,
-    cancel: Arc<AtomicBool>,
+    shutting_down: Arc<AtomicBool>,
     media_epoch: Arc<AtomicU64>,
+    epoch_cancel: Arc<Mutex<EpochCancel>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -104,24 +117,26 @@ impl LinkPreviewWorker {
         let (favicon_tx, favicon_rx) = bounded(FAVICON_QUEUE_CAPACITY);
         let page_slot = Arc::new(Mutex::new(None));
         let enabled = Arc::new(AtomicBool::new(initial_enabled));
-        let cancel = Arc::new(AtomicBool::new(false));
+        let shutting_down = Arc::new(AtomicBool::new(false));
         let media_epoch = Arc::new(AtomicU64::new(0));
+        let epoch_cancel = Arc::new(Mutex::new(EpochCancel::new(0)));
 
-        let worker_fetcher = Arc::clone(&fetcher);
         let worker_slot = Arc::clone(&page_slot);
         let worker_enabled = Arc::clone(&enabled);
-        let worker_cancel = Arc::clone(&cancel);
+        let worker_shutting_down = Arc::clone(&shutting_down);
         let worker_epoch = Arc::clone(&media_epoch);
+        let worker_epoch_cancel = Arc::clone(&epoch_cancel);
 
         let thread = thread::Builder::new()
             .name("snapmob-link-preview".into())
             .spawn(move || {
                 let state = LinkWorkerState {
                     cache: DiskLinkPreviewCache::new(cache_dir),
-                    fetcher: worker_fetcher.as_ref(),
+                    fetcher: fetcher.as_ref(),
                     enabled: &worker_enabled,
-                    cancel: &worker_cancel,
+                    shutting_down: &worker_shutting_down,
                     media_epoch: &worker_epoch,
+                    epoch_cancel: &worker_epoch_cancel,
                     control_rx: &control_rx,
                     page_slot: &worker_slot,
                     page_notify_rx: &page_notify_rx,
@@ -141,10 +156,10 @@ impl LinkPreviewWorker {
             page_slot,
             page_notify_tx,
             favicon_tx,
-            fetcher,
             enabled,
-            cancel,
+            shutting_down,
             media_epoch,
+            epoch_cancel,
             thread: Some(thread),
         })
     }
@@ -154,7 +169,7 @@ impl LinkPreviewWorker {
     }
 
     pub(super) fn request_favicon(&self, host: String) {
-        if !self.enabled.load(Ordering::Acquire) || self.cancel.load(Ordering::Acquire) {
+        if !self.enabled.load(Ordering::Acquire) || self.shutting_down.load(Ordering::Acquire) {
             return;
         }
         let epoch = self.media_epoch.load(Ordering::Acquire);
@@ -168,8 +183,23 @@ impl LinkPreviewWorker {
             .unwrap_or_else(PoisonError::into_inner) = job;
     }
 
+    fn advance_epoch_cancel(&self) {
+        let mut guard = self
+            .epoch_cancel
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.tx.close();
+        let next_epoch = guard.epoch.wrapping_add(1);
+        self.media_epoch.store(next_epoch, Ordering::Release);
+        if self.shutting_down.load(Ordering::Acquire) {
+            guard.epoch = next_epoch;
+        } else {
+            *guard = EpochCancel::new(next_epoch);
+        }
+    }
+
     pub(super) fn request_page(&self, url: HttpUrl, host: String) {
-        if !self.enabled.load(Ordering::Acquire) || self.cancel.load(Ordering::Acquire) {
+        if !self.enabled.load(Ordering::Acquire) || self.shutting_down.load(Ordering::Acquire) {
             return;
         }
         let epoch = self.media_epoch.load(Ordering::Acquire);
@@ -180,8 +210,7 @@ impl LinkPreviewWorker {
     pub(super) fn set_enabled(&self, enabled: bool) {
         let prev = self.enabled.swap(enabled, Ordering::AcqRel);
         if prev && !enabled {
-            self.media_epoch.fetch_add(1, Ordering::AcqRel);
-            self.fetcher.cancel_inflight();
+            self.advance_epoch_cancel();
             self.set_page_slot(None);
         } else if !prev && enabled {
             let _ = self.control_tx.send(ControlMsg::ResetAttempts);
@@ -189,16 +218,19 @@ impl LinkPreviewWorker {
     }
 
     pub(super) fn clear_cache(&self) {
-        self.media_epoch.fetch_add(1, Ordering::AcqRel);
-        self.fetcher.cancel_inflight();
+        self.advance_epoch_cancel();
         self.set_page_slot(None);
         let _ = self.control_tx.send(ControlMsg::ClearCache);
     }
 
     pub(super) fn shutdown(&mut self) {
-        self.cancel.store(true, Ordering::Release);
+        self.shutting_down.store(true, Ordering::Release);
         self.enabled.store(false, Ordering::Release);
-        self.fetcher.cancel_inflight();
+        self.epoch_cancel
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .tx
+            .close();
         let _ = self.control_tx.send(ControlMsg::Shutdown);
         if let Some(handle) = self.thread.take()
             && let Err(panic_payload) = handle.join()
@@ -220,8 +252,9 @@ struct LinkWorkerState<'a> {
     cache: DiskLinkPreviewCache,
     fetcher: &'a dyn LinkPreviewFetcher,
     enabled: &'a AtomicBool,
-    cancel: &'a AtomicBool,
+    shutting_down: &'a AtomicBool,
     media_epoch: &'a AtomicU64,
+    epoch_cancel: &'a Mutex<EpochCancel>,
     control_rx: &'a Receiver<ControlMsg>,
     page_slot: &'a Mutex<Option<PageJob>>,
     page_notify_rx: &'a Receiver<()>,
@@ -235,13 +268,27 @@ struct LinkWorkerState<'a> {
 
 impl LinkWorkerState<'_> {
     fn is_cancelled(&self) -> bool {
-        self.cancel.load(Ordering::Acquire) || self.shutdown_flag.load(Ordering::Acquire)
+        self.shutting_down.load(Ordering::Acquire) || self.shutdown_flag.load(Ordering::Acquire)
     }
 
     fn still_valid(&self, job_epoch: u64) -> bool {
         !self.is_cancelled()
             && self.enabled.load(Ordering::Acquire)
             && self.media_epoch.load(Ordering::Acquire) == job_epoch
+    }
+
+    fn cancel_receiver_for_epoch(&self, job_epoch: u64) -> Option<smol::channel::Receiver<()>> {
+        if self.is_cancelled() || !self.enabled.load(Ordering::Acquire) {
+            return None;
+        }
+        let guard = self
+            .epoch_cancel
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.epoch != job_epoch || guard.rx.is_closed() {
+            return None;
+        }
+        Some(guard.rx.clone())
     }
 
     fn emit(&self, event: UiEvent) {
@@ -318,11 +365,19 @@ impl LinkWorkerState<'_> {
             return;
         }
 
-        let Some(data) = self
-            .fetcher
-            .fetch(&url, LinkPreviewScope::HostFaviconOnly, self.cancel)
-        else {
+        let Some(cancel_rx) = self.cancel_receiver_for_epoch(job.epoch) else {
             return;
+        };
+        let data = match self
+            .fetcher
+            .fetch(&url, LinkPreviewScope::HostFaviconOnly, &cancel_rx)
+        {
+            Ok(data) => data,
+            Err(LinkPreviewFetchError::Cancelled) => return,
+            Err(err) => {
+                tracing::debug!("favicon fetch skipped/failed for {}: {err}", job.host);
+                return;
+            }
         };
         if !self.still_valid(job.epoch) {
             return;
@@ -378,8 +433,16 @@ impl LinkWorkerState<'_> {
         if scope == LinkPreviewScope::Blocked {
             return;
         }
-        let Some(data) = self.fetcher.fetch(url, scope, self.cancel) else {
+        let Some(cancel_rx) = self.cancel_receiver_for_epoch(epoch) else {
             return;
+        };
+        let data = match self.fetcher.fetch(url, scope, &cancel_rx) {
+            Ok(data) => data,
+            Err(LinkPreviewFetchError::Cancelled) => return,
+            Err(err) => {
+                tracing::debug!("link preview fetch skipped/failed for {url_key}: {err}");
+                return;
+            }
         };
         if !self.still_valid(epoch) {
             return;
@@ -471,7 +534,7 @@ mod tests {
     use crossbeam_channel::bounded;
     use snapmob_core::{
         domain::{HttpUrl, LinkPreviewData, LinkPreviewScope, RgbaImage},
-        ports::LinkPreviewFetcher,
+        ports::{LinkPreviewCache, LinkPreviewFetchError, LinkPreviewFetcher},
     };
     use snapmob_storage::DiskLinkPreviewCache;
 
@@ -501,23 +564,26 @@ mod tests {
             &self,
             url: &HttpUrl,
             scope: LinkPreviewScope,
-            _cancel: &AtomicBool,
-        ) -> Option<LinkPreviewData> {
+            cancel: &smol::channel::Receiver<()>,
+        ) -> Result<LinkPreviewData, LinkPreviewFetchError> {
+            if cancel.is_closed() {
+                return Err(LinkPreviewFetchError::Cancelled);
+            }
             self.calls.fetch_add(1, Ordering::AcqRel);
             let host = snapmob_core::domain::extract_host_lowercase(url).unwrap_or_default();
             if self.fail_hosts.iter().any(|h| h == &host) {
-                return None;
+                return Err(LinkPreviewFetchError::Transient);
             }
             match scope {
-                LinkPreviewScope::Blocked => None,
-                LinkPreviewScope::HostFaviconOnly => Some(LinkPreviewData {
+                LinkPreviewScope::Blocked => Err(LinkPreviewFetchError::Blocked),
+                LinkPreviewScope::HostFaviconOnly => Ok(LinkPreviewData {
                     host,
                     title: None,
                     description: None,
                     og_image: None,
                     favicon: Some(self.favicon.clone()),
                 }),
-                LinkPreviewScope::FullPage => Some(LinkPreviewData {
+                LinkPreviewScope::FullPage => Ok(LinkPreviewData {
                     host,
                     title: Some(format!("Title for {}", url.as_str())),
                     description: Some("Example Description".to_owned()),
@@ -530,18 +596,21 @@ mod tests {
 
     struct BlockingFetcher {
         started: (Mutex<bool>, Condvar),
-        unblocked: (Mutex<bool>, Condvar),
-        cancel_inflight_calls: AtomicUsize,
+        release_tx: Mutex<Option<smol::channel::Sender<()>>>,
+        release_rx: smol::channel::Receiver<()>,
+        cancelled_calls: AtomicUsize,
         order_log: Mutex<Vec<String>>,
         favicon: RgbaImage,
     }
 
     impl BlockingFetcher {
         fn new() -> Self {
+            let (release_tx, release_rx) = smol::channel::bounded(1);
             Self {
                 started: (Mutex::new(false), Condvar::new()),
-                unblocked: (Mutex::new(false), Condvar::new()),
-                cancel_inflight_calls: AtomicUsize::new(0),
+                release_tx: Mutex::new(Some(release_tx)),
+                release_rx,
+                cancelled_calls: AtomicUsize::new(0),
                 order_log: Mutex::new(Vec::new()),
                 favicon: RgbaImage::new(16, 16, vec![90; 16 * 16 * 4]).expect("16x16"),
             }
@@ -556,9 +625,9 @@ mod tests {
         }
 
         fn release(&self) {
-            let (lock, cvar) = &self.unblocked;
-            *lock.lock().expect("unblocked lock") = true;
-            cvar.notify_all();
+            if let Some(tx) = self.release_tx.lock().expect("release lock").take() {
+                tx.close();
+            }
         }
     }
 
@@ -567,12 +636,12 @@ mod tests {
             &self,
             url: &HttpUrl,
             scope: LinkPreviewScope,
-            cancel: &AtomicBool,
-        ) -> Option<LinkPreviewData> {
+            cancel: &smol::channel::Receiver<()>,
+        ) -> Result<LinkPreviewData, LinkPreviewFetchError> {
             let label = match scope {
                 LinkPreviewScope::FullPage => format!("page:{}", url.as_str()),
                 LinkPreviewScope::HostFaviconOnly => format!("fav:{}", url.as_str()),
-                LinkPreviewScope::Blocked => return None,
+                LinkPreviewScope::Blocked => return Err(LinkPreviewFetchError::Blocked),
             };
             let is_first = {
                 let mut log = self.order_log.lock().expect("log lock");
@@ -585,30 +654,28 @@ mod tests {
                 *slock.lock().expect("started lock") = true;
                 scvar.notify_all();
 
-                let (ulock, ucvar) = &self.unblocked;
-                let mut guard = ulock.lock().expect("unblocked lock");
-                while !*guard && !cancel.load(Ordering::Acquire) {
-                    let (next, _) = ucvar
-                        .wait_timeout(guard, Duration::from_millis(20))
-                        .expect("wait");
-                    guard = next;
-                }
-                if cancel.load(Ordering::Acquire) {
-                    return None;
+                let cancelled = smol::block_on(smol::future::or(
+                    async {
+                        let _ = cancel.recv().await;
+                        true
+                    },
+                    async {
+                        let _ = self.release_rx.recv().await;
+                        false
+                    },
+                ));
+                if cancelled || cancel.is_closed() {
+                    self.cancelled_calls.fetch_add(1, Ordering::AcqRel);
+                    return Err(LinkPreviewFetchError::Cancelled);
                 }
             }
-            Some(LinkPreviewData {
+            Ok(LinkPreviewData {
                 host: snapmob_core::domain::extract_host_lowercase(url).unwrap_or_default(),
                 title: Some("Loaded".to_owned()),
                 description: None,
                 og_image: None,
                 favicon: Some(self.favicon.clone()),
             })
-        }
-
-        fn cancel_inflight(&self) {
-            self.cancel_inflight_calls.fetch_add(1, Ordering::AcqRel);
-            self.release();
         }
     }
 
@@ -783,10 +850,16 @@ mod tests {
         worker.request_favicon("inflight.example".to_owned());
         fetcher.wait_until_started();
 
-        // Disabling mid-flight bumps epoch and aborts -> must neither write disk cache nor emit.
+        // Disabling mid-flight bumps epoch and closes the epoch cancel channel -> must neither write disk cache nor emit.
         worker.set_enabled(false);
         assert_eq!(worker.media_epoch(), 1);
-        assert!(fetcher.cancel_inflight_calls.load(Ordering::Acquire) >= 1);
+        let cancel_deadline = Instant::now() + Duration::from_secs(1);
+        while fetcher.cancelled_calls.load(Ordering::Acquire) == 0
+            && Instant::now() < cancel_deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(fetcher.cancelled_calls.load(Ordering::Acquire) >= 1);
         assert!(events_rx.recv_timeout(Duration::from_millis(100)).is_err());
         let disk = DiskLinkPreviewCache::new(cache_dir.clone());
         assert!(

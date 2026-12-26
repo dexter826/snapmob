@@ -7,7 +7,7 @@ use std::{
 use snapmob_core::{
     config::ConfigStore,
     ports::UpdateFetchError,
-    services::{UpdateCheckOutcome, parse_latest_release_json},
+    services::{UpdateCheckOutcome, resolve_update_check},
 };
 
 use super::{
@@ -61,20 +61,13 @@ impl WorkerState<'_> {
             .name("snapmob-update-check".into())
             .spawn(move || {
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
-                    match fetcher.fetch_latest_release_json(&cancellation) {
-                        Ok(body) => parse_latest_release_json(&body, env!("CARGO_PKG_VERSION")),
-                        Err(UpdateFetchError::RateLimited) => UpdateCheckOutcome::RateLimited,
-                        Err(UpdateFetchError::HttpStatus(status)) => {
-                            tracing::debug!(status, "release endpoint rejected the update check");
-                            UpdateCheckOutcome::ReleaseUnavailable
-                        }
-                        Err(error) => {
-                            if error != UpdateFetchError::Cancelled {
-                                tracing::debug!(%error, "update check failed");
-                            }
-                            UpdateCheckOutcome::Failed
-                        }
+                    let fetch = fetcher.fetch_latest_release_json(&cancellation);
+                    if let Err(error) = &fetch
+                        && *error != UpdateFetchError::Cancelled
+                    {
+                        tracing::debug!(%error, "update check fetch failed");
                     }
+                    resolve_update_check(fetch, env!("CARGO_PKG_VERSION"))
                 }))
                 .unwrap_or_else(|_| {
                     tracing::error!("update check panicked");

@@ -12,7 +12,7 @@ use std::{
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 use snapmob_core::{
     domain::RgbaImage,
-    ports::{PasteContent, PasteEngine, PasteMode, PasteOutcome},
+    ports::{PasteContent, PasteEngine, PasteOutcome},
 };
 use windows::Win32::{
     Foundation::{ERROR_ACCESS_DENIED, HANDLE},
@@ -270,37 +270,20 @@ impl PasteEngine for WinPasteEngine {
     type Error = PlatformError;
     type Target = WindowTarget;
 
-    fn write_clipboard(
-        &self,
-        content: PasteContent<'_>,
-        mode: PasteMode,
-    ) -> Result<(), Self::Error> {
-        if mode == PasteMode::FilePaths && !matches!(content, PasteContent::Files(_)) {
-            return Err(PlatformError::InvalidArgument(
-                "PasteMode::FilePaths is only valid with PasteContent::Files",
-            ));
-        }
-
+    fn write_clipboard(&self, content: PasteContent<'_>) -> Result<(), Self::Error> {
         // Prepare payload buffers before opening the clipboard to minimize lock duration.
-        let prepared = match (content, mode) {
-            (PasteContent::Text(text), PasteMode::Default) => {
+        let prepared = match content {
+            PasteContent::Text(text) => {
                 PreparedPayload::Single(CF_UNICODETEXT, encode_utf16_nul(text))
             }
-            (PasteContent::Image(rgba), PasteMode::Default) => PreparedPayload::Image {
+            PasteContent::Image(rgba) => PreparedPayload::Image {
                 png: encode_png_rgba(rgba)?,
                 dib: rgba_to_dib(rgba)?,
             },
-            (PasteContent::Files(paths), PasteMode::Default) => {
-                PreparedPayload::Single(CF_HDROP, encode_hdrop(paths)?)
-            }
-            (PasteContent::Files(paths), PasteMode::FilePaths) => {
+            PasteContent::Files(paths) => PreparedPayload::Single(CF_HDROP, encode_hdrop(paths)?),
+            PasteContent::FilePaths(paths) => {
                 let text = format_file_paths_crlf(paths)?;
                 PreparedPayload::Single(CF_UNICODETEXT, encode_utf16_nul(&text))
-            }
-            (_, PasteMode::FilePaths) => {
-                return Err(PlatformError::InvalidArgument(
-                    "PasteMode::FilePaths is only valid with PasteContent::Files",
-                ));
             }
         };
 
@@ -538,18 +521,12 @@ mod tests {
     }
 
     #[test]
-    fn test_paste_file_paths_rejects_non_file_content() {
+    fn test_paste_file_paths_rejects_empty_paths() {
         let engine = WinPasteEngine::new(Arc::new(SelfWriteSuppressor::new()));
         let err = engine
-            .write_clipboard(PasteContent::Text("hello"), PasteMode::FilePaths)
-            .expect_err("FilePaths mode with Text must error");
+            .write_clipboard(PasteContent::FilePaths(&[]))
+            .expect_err("FilePaths with empty slice must error");
         assert!(matches!(err, PlatformError::InvalidArgument(_)));
-
-        let img = RgbaImage::new(1, 1, vec![255, 0, 0, 255]).expect("valid 1x1 rgba");
-        let img_err = engine
-            .write_clipboard(PasteContent::Image(&img), PasteMode::FilePaths)
-            .expect_err("FilePaths mode with Image must error");
-        assert!(matches!(img_err, PlatformError::InvalidArgument(_)));
     }
 
     #[test]
