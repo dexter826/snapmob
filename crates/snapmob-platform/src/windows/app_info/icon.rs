@@ -22,7 +22,7 @@ use windows::{
 
 use crate::windows::{
     PlatformError,
-    raii::{OwnedHbitmap, OwnedHicon, OwnedIconInfo, OwnedScreenDc},
+    raii::{OwnedComSta, OwnedHbitmap, OwnedHicon, OwnedIconInfo, OwnedScreenDc},
 };
 
 const ICON_SIDE: u32 = 32;
@@ -65,10 +65,12 @@ pub(super) fn extract_private_icon(exe_path: &Path) -> Option<OwnedHicon> {
 }
 
 pub(super) fn extract_shell_icon(exe_path: &Path) -> Option<OwnedHicon> {
+    let _com = OwnedComSta::acquire().ok()?;
     let wide_path = HSTRING::from(exe_path.as_os_str());
     let mut shfi = SHFILEINFOW::default();
     let struct_size = u32::try_from(size_of::<SHFILEINFOW>()).ok()?;
-    // SAFETY: `wide_path` is valid UTF-16 and `shfi` is properly sized output storage.
+    // SAFETY: `_com` ensures COM is initialized on this thread, `wide_path` is valid UTF-16, and
+    // `shfi` is properly sized output storage.
     let res = unsafe {
         SHGetFileInfoW(
             &wide_path,

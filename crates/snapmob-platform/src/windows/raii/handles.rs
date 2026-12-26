@@ -7,11 +7,15 @@ use windows::{
     Win32::{
         Foundation::{
             CloseHandle, E_INVALIDARG, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError,
-            GlobalFree, HANDLE, HGLOBAL, HLOCAL, HWND, LocalFree, SetLastError,
+            GlobalFree, HANDLE, HGLOBAL, HLOCAL, HWND, LocalFree, RPC_E_CHANGED_MODE, S_FALSE,
+            S_OK, SetLastError,
         },
         Graphics::Gdi::{DeleteObject, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC},
         Security::Cryptography::CRYPT_INTEGER_BLOB,
         System::{
+            Com::{
+                COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+            },
             DataExchange::{CloseClipboard, OpenClipboard, SetClipboardData},
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
             Registry::{HKEY, RegCloseKey},
@@ -399,5 +403,51 @@ impl OwnedIconInfo {
             )
         };
         Ok(Self { color, mask })
+    }
+}
+
+/// RAII guard initializing COM on the current thread as Single-Threaded Apartment (STA).
+///
+/// Paired with `CoUninitialize` in [`Drop`] only when `CoInitializeEx` returned `S_OK` or
+/// `S_FALSE`. If the thread was already initialized with a different apartment model
+/// (`RPC_E_CHANGED_MODE`), acquisition succeeds without taking ownership of `CoUninitialize`.
+pub(in crate::windows) struct OwnedComSta {
+    should_uninit: bool,
+    _not_send_sync: PhantomData<*const ()>,
+}
+
+impl OwnedComSta {
+    pub(in crate::windows) fn acquire() -> Result<Self> {
+        // SAFETY: `pvReserved` is `None` as required by `CoInitializeEx`; STA with legacy OLE 1
+        // DDE disabled is safe to initialize on any thread and is paired with `CoUninitialize`
+        // only when `S_OK` or `S_FALSE` is returned.
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        match hr {
+            S_OK | S_FALSE => Ok(Self {
+                should_uninit: true,
+                _not_send_sync: PhantomData,
+            }),
+            RPC_E_CHANGED_MODE => Ok(Self {
+                should_uninit: false,
+                _not_send_sync: PhantomData,
+            }),
+            err => Err(Error::from_hresult(err)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) const fn will_uninitialize(&self) -> bool {
+        self.should_uninit
+    }
+}
+
+impl Drop for OwnedComSta {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: `CoInitializeEx` returned `S_OK` or `S_FALSE` on this thread and
+            // `OwnedComSta` is `!Send` / `!Sync`, guaranteeing `CoUninitialize` runs once on
+            // the matching apartment thread.
+            unsafe { CoUninitialize() };
+        }
     }
 }

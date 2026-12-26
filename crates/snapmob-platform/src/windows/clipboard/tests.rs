@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
@@ -11,14 +12,40 @@ use snapmob_core::{
 use super::{
     SelfWriteSuppressor, WinClipboardWatcher,
     dib::dib_to_rgba,
-    reader::{RawClipboardCapture, open_clipboard_with_retry_using},
+    reader::{
+        RawClipboardCapture, classify_history_privacy_flag, has_valid_png_signature,
+        open_clipboard_with_retry_using,
+    },
     suppressor::{
-        PRIVACY_CAN_INCLUDE_HISTORY, PRIVACY_EXCLUDE_MONITOR, PRIVACY_VIEWER_IGNORE,
-        PrivacyFormatFlags, is_app_excluded, is_privacy_excluded,
+        HistoryPrivacyFlag, PRIVACY_CAN_INCLUDE_HISTORY, PRIVACY_EXCLUDE_MONITOR,
+        PRIVACY_VIEWER_IGNORE, PrivacyFormatFlags, is_app_excluded, is_privacy_excluded,
     },
     watcher::capture_clipboard_update_with,
 };
 use crate::windows::WinAppInfoProvider;
+
+fn make_source_app(exe: &str, display: &str) -> SourceAppInfo {
+    SourceAppInfo {
+        exe_name: ExeName::parse(exe).expect("valid exe"),
+        display_name: display.to_owned(),
+        exe_path: None,
+        icon_key: None,
+    }
+}
+
+fn make_text_capture(text: &str) -> RawClipboardCapture {
+    RawClipboardCapture {
+        has_hdrop: false,
+        has_png: false,
+        has_dib: false,
+        has_unicode_text: true,
+        has_office_or_rich_text_formats: false,
+        hdrop_paths: Vec::new(),
+        raw_png: None,
+        raw_dib: None,
+        unicode_text: Some(text.to_owned()),
+    }
+}
 
 #[test]
 fn test_self_write_suppressor_ignores_own_sequence_once() {
@@ -31,6 +58,19 @@ fn test_self_write_suppressor_ignores_own_sequence_once() {
     assert!(suppressor.should_ignore(42));
     assert!(!suppressor.should_ignore(42));
     assert!(!suppressor.should_ignore(43));
+}
+
+#[test]
+fn test_self_write_suppressor_queues_rapid_dual_writes_without_overwriting() {
+    let suppressor = SelfWriteSuppressor::new();
+    suppressor.suppress_next(10);
+    suppressor.suppress_next(11);
+    assert!(!suppressor.should_ignore(12));
+    assert!(suppressor.should_ignore(10));
+    assert!(!suppressor.should_ignore(10));
+    assert!(suppressor.should_ignore(11));
+    assert!(!suppressor.should_ignore(11));
+    assert!(!suppressor.should_ignore(12));
 }
 
 #[test]
@@ -84,7 +124,7 @@ fn test_privacy_format_names_and_excluded_apps_filter() {
 
     assert!(!is_privacy_excluded(PrivacyFormatFlags::default()));
     assert!(!is_privacy_excluded(PrivacyFormatFlags {
-        can_include_in_history: Some(1),
+        can_include_in_history: HistoryPrivacyFlag::Allowed,
         ..Default::default()
     }));
     assert!(is_privacy_excluded(PrivacyFormatFlags {
@@ -96,9 +136,31 @@ fn test_privacy_format_names_and_excluded_apps_filter() {
         ..Default::default()
     }));
     assert!(is_privacy_excluded(PrivacyFormatFlags {
-        can_include_in_history: Some(0),
+        can_include_in_history: HistoryPrivacyFlag::ExcludedOrUnreadable,
         ..Default::default()
     }));
+
+    // Fail-closed classification when CanIncludeInClipboardHistory is registered on the clipboard.
+    assert_eq!(
+        classify_history_privacy_flag(false, None),
+        HistoryPrivacyFlag::Absent
+    );
+    assert_eq!(
+        classify_history_privacy_flag(true, Some(1)),
+        HistoryPrivacyFlag::Allowed
+    );
+    assert_eq!(
+        classify_history_privacy_flag(true, Some(0)),
+        HistoryPrivacyFlag::ExcludedOrUnreadable
+    );
+    assert_eq!(
+        classify_history_privacy_flag(true, None),
+        HistoryPrivacyFlag::ExcludedOrUnreadable
+    );
+
+    assert!(has_valid_png_signature(b"\x89PNG\r\n\x1a\nrest"));
+    assert!(!has_valid_png_signature(b"\x89PNG\r\n"));
+    assert!(!has_valid_png_signature(b"not a png"));
 
     let excluded = vec![
         ExeName::parse("1Password.exe").expect("valid exe"),
@@ -202,24 +264,20 @@ fn test_excluded_app_short_circuits_before_opening_clipboard() {
     let pause = AtomicBool::new(false);
     let suppressor = SelfWriteSuppressor::new();
     let excluded = vec![ExeName::parse("1Password.exe").expect("valid exe")];
+    let last_handled = Cell::new(None);
     let mut open_calls = 0usize;
     let result = capture_clipboard_update_with(
         &pause,
         &suppressor,
         &excluded,
+        &last_handled,
         77,
-        || {
-            Some(SourceAppInfo {
-                exe_name: ExeName::parse("1password.exe").expect("valid exe"),
-                display_name: "1Password".to_owned(),
-                exe_path: None,
-                icon_key: None,
-            })
-        },
+        || (Some(make_source_app("1password.exe", "1Password")), None),
         || {
             open_calls += 1;
             Some(())
         },
+        |()| 77,
         |()| unreachable!("privacy flags must not run for excluded app"),
         |()| unreachable!("payload capture must not run for excluded app"),
     );
@@ -230,25 +288,25 @@ fn test_excluded_app_short_circuits_before_opening_clipboard() {
     );
 
     // Also verify strict step ordering for non-excluded apps:
-    // source_app -> open_clipboard -> privacy_flags -> read_capture.
+    // source_app -> open_clipboard -> post_open_seq -> privacy_flags -> read_capture.
     let order = std::cell::RefCell::new(Vec::new());
     let captured = capture_clipboard_update_with(
         &pause,
         &suppressor,
         &excluded,
+        &last_handled,
         78,
         || {
             order.borrow_mut().push("source_app");
-            Some(SourceAppInfo {
-                exe_name: ExeName::parse("notepad.exe").expect("valid exe"),
-                display_name: "Notepad".to_owned(),
-                exe_path: None,
-                icon_key: None,
-            })
+            (Some(make_source_app("notepad.exe", "Notepad")), None)
         },
         || {
             order.borrow_mut().push("open_clipboard");
             Some(())
+        },
+        |()| {
+            order.borrow_mut().push("post_open_seq");
+            78
         },
         |()| {
             order.borrow_mut().push("privacy_flags");
@@ -256,27 +314,163 @@ fn test_excluded_app_short_circuits_before_opening_clipboard() {
         },
         |()| {
             order.borrow_mut().push("read_capture");
-            RawClipboardCapture {
-                has_hdrop: false,
-                has_png: false,
-                has_dib: false,
-                has_unicode_text: true,
-                has_office_or_rich_text_formats: false,
-                hdrop_paths: Vec::new(),
-                raw_png: None,
-                raw_dib: None,
-                unicode_text: Some("hello".to_owned()),
-            }
+            make_text_capture("hello")
         },
     );
     assert!(captured.is_some());
+    assert_eq!(last_handled.get(), Some(78));
     assert_eq!(
         order.into_inner(),
         vec![
             "source_app",
             "open_clipboard",
+            "post_open_seq",
             "privacy_flags",
             "read_capture"
         ]
     );
+
+    // Duplicate WM_CLIPBOARDUPDATE for an already-handled sequence is ignored immediately.
+    let duplicate = capture_clipboard_update_with(
+        &pause,
+        &suppressor,
+        &excluded,
+        &last_handled,
+        78,
+        || unreachable!("duplicate sequence must short-circuit before resolving app"),
+        || -> Option<()> { unreachable!("duplicate sequence must not open clipboard") },
+        |()| unreachable!("duplicate sequence must not read post-open sequence"),
+        |()| unreachable!("duplicate sequence must not read privacy"),
+        |()| unreachable!("duplicate sequence must not read capture"),
+    );
+    assert!(duplicate.is_none());
+}
+
+#[test]
+fn test_dual_window_exclusion_blocks_when_either_owner_or_foreground_is_excluded() {
+    let pause = AtomicBool::new(false);
+    let suppressor = SelfWriteSuppressor::new();
+    let excluded = vec![ExeName::parse("1Password.exe").expect("valid exe")];
+
+    // Case 1: Clipboard owner is excluded even though foreground window is not (e.g., browser
+    // autofill or background password-manager copy).
+    let last_1 = Cell::new(None);
+    let res_owner_excluded = capture_clipboard_update_with(
+        &pause,
+        &suppressor,
+        &excluded,
+        &last_1,
+        101,
+        || {
+            (
+                Some(make_source_app("1password.exe", "1Password")),
+                Some(make_source_app("chrome.exe", "Chrome")),
+            )
+        },
+        || -> Option<()> { unreachable!("excluded owner must short-circuit before OpenClipboard") },
+        |()| 101,
+        |()| unreachable!("must not read privacy"),
+        |()| unreachable!("must not read capture"),
+    );
+    assert!(res_owner_excluded.is_none());
+
+    // Case 2: Foreground window is excluded even though clipboard owner is different.
+    let last_2 = Cell::new(None);
+    let res_fg_excluded = capture_clipboard_update_with(
+        &pause,
+        &suppressor,
+        &excluded,
+        &last_2,
+        102,
+        || {
+            (
+                Some(make_source_app("chrome.exe", "Chrome")),
+                Some(make_source_app("1Password.exe", "1Password")),
+            )
+        },
+        || -> Option<()> {
+            unreachable!("excluded foreground must short-circuit before OpenClipboard")
+        },
+        |()| 102,
+        |()| unreachable!("must not read privacy"),
+        |()| unreachable!("must not read capture"),
+    );
+    assert!(res_fg_excluded.is_none());
+}
+
+#[test]
+fn test_post_open_sequence_mismatch_releases_lock_and_rechecks_new_owner() {
+    struct DropCounter<'a>(&'a Cell<usize>);
+    impl Drop for DropCounter<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    let pause = AtomicBool::new(false);
+    let suppressor = SelfWriteSuppressor::new();
+    let excluded = vec![ExeName::parse("1Password.exe").expect("valid exe")];
+    let last_handled = Cell::new(None);
+    let drops = Cell::new(0usize);
+    let mut resolve_calls = 0usize;
+    let mut open_calls = 0usize;
+
+    // Sequence 200 initially looks like Notepad, but by the time OpenClipboard succeeds,
+    // 1Password has overwritten the clipboard with sequence 201. The watcher must drop the lock,
+    // re-resolve source apps for sequence 201, and reject capture without reading payload.
+    let res = capture_clipboard_update_with(
+        &pause,
+        &suppressor,
+        &excluded,
+        &last_handled,
+        200,
+        || {
+            resolve_calls += 1;
+            if resolve_calls == 1 {
+                (Some(make_source_app("notepad.exe", "Notepad")), None)
+            } else {
+                // Lock from attempt 1 must already have been released before re-resolving.
+                assert_eq!(drops.get(), 1);
+                (Some(make_source_app("1password.exe", "1Password")), None)
+            }
+        },
+        || {
+            open_calls += 1;
+            Some(DropCounter(&drops))
+        },
+        |_| 201,
+        |_| unreachable!("stale sequence must not read privacy or content"),
+        |_| unreachable!("stale sequence must not read clipboard payload"),
+    );
+
+    assert!(res.is_none());
+    assert_eq!(resolve_calls, 2);
+    assert_eq!(open_calls, 1);
+    assert_eq!(drops.get(), 1);
+    assert_eq!(last_handled.get(), Some(201));
+
+    // Also verify bounded retry drops cleanly if the clipboard never stabilizes.
+    let last_mutating = Cell::new(None);
+    let mut next_seq = 300u32;
+    let mut mutating_opens = 0usize;
+    let unstable = capture_clipboard_update_with(
+        &pause,
+        &suppressor,
+        &excluded,
+        &last_mutating,
+        300,
+        || (Some(make_source_app("notepad.exe", "Notepad")), None),
+        || {
+            mutating_opens += 1;
+            Some(())
+        },
+        |()| {
+            next_seq += 1;
+            next_seq
+        },
+        |()| unreachable!("continuously mutating sequence must not read privacy"),
+        |()| unreachable!("continuously mutating sequence must not read capture"),
+    );
+    assert!(unstable.is_none());
+    assert_eq!(mutating_opens, 3);
 }

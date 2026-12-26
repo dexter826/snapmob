@@ -15,7 +15,8 @@ use windows::{
 };
 
 use super::{
-    WinAppInfoProvider, source_app_from_exe_path,
+    WinAppInfoProvider, hash_icon_key, resolve_source_app_candidates_with,
+    source_app_from_exe_path,
     uwp::{
         MAX_MANIFEST_BYTES, parse_appx_logo_from_manifest_xml, resolve_appx_logo_variant_in_dir,
         score_appx_logo_qualifiers,
@@ -203,7 +204,18 @@ fn test_current_process_info_and_icon() {
     );
     assert_ne!(current.display_name.trim(), "");
     assert!(current.exe_path.is_some());
-    assert!(current.icon_key.as_deref().is_some_and(|k| !k.is_empty()));
+    let icon_key = current
+        .icon_key
+        .as_deref()
+        .expect("current process returns hashed icon_key");
+    assert_eq!(icon_key.len(), 64);
+    assert!(
+        icon_key
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    );
+    assert!(!icon_key.contains('\\'));
+    assert!(!icon_key.contains(':'));
 
     // Also test source_app(Some(&WindowTarget)) with a live message-only window owned by this process.
     // SAFETY: Current module handle and built-in STATIC class are valid for a message-only window.
@@ -252,4 +264,95 @@ fn test_current_process_info_and_icon() {
             "extracted icon must contain visible pixels"
         );
     }
+}
+
+#[test]
+fn test_icon_key_is_opaque_lowercase_sha256_hex_without_raw_path() {
+    let sensitive_path = Path::new(r"C:\Users\AliceSecret\AppData\Local\Programs\App.exe");
+    let same_path_diff_case = Path::new(r"c:\users\alicesecret\appdata\local\programs\app.exe");
+    let info = source_app_from_exe_path(sensitive_path.to_path_buf()).expect("valid SourceAppInfo");
+    let icon_key = info.icon_key.as_deref().expect("icon_key populated");
+
+    assert_eq!(icon_key.len(), 64, "SHA-256 hex digest must be 64 chars");
+    assert!(
+        icon_key
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+        "icon_key must be lowercase hex: {icon_key}"
+    );
+    assert!(!icon_key.contains("alicesecret"));
+    assert!(!icon_key.contains("users"));
+    assert!(!icon_key.contains("app.exe"));
+    assert!(!icon_key.contains('\\'));
+    assert_eq!(icon_key, hash_icon_key(same_path_diff_case));
+}
+
+#[test]
+fn test_source_app_candidates_prioritizes_owner_and_deduplicates_same_pid() {
+    use snapmob_core::domain::{ExeName, SourceAppInfo};
+    use windows::Win32::Foundation::HWND;
+
+    let owner = HWND(std::ptr::without_provenance_mut(0x1000));
+    let fg = HWND(std::ptr::without_provenance_mut(0x2000));
+    let null = HWND(std::ptr::null_mut());
+
+    let make_info = |exe: &str| SourceAppInfo {
+        exe_name: ExeName::parse(exe).expect("valid exe"),
+        display_name: exe.to_owned(),
+        exe_path: None,
+        icon_key: None,
+    };
+
+    // Distinct PIDs: owner is returned first (primary), foreground second.
+    let (primary, secondary) = resolve_source_app_candidates_with(
+        Some(owner),
+        Some(fg),
+        |hwnd| Some(if hwnd == owner { 100 } else { 200 }),
+        |_, pid| {
+            Some(if pid == 100 {
+                make_info("1Password.exe")
+            } else {
+                make_info("chrome.exe")
+            })
+        },
+    );
+    assert_eq!(
+        primary.as_ref().map(|i| i.exe_name.as_str()),
+        Some("1Password.exe")
+    );
+    assert_eq!(
+        secondary.as_ref().map(|i| i.exe_name.as_str()),
+        Some("chrome.exe")
+    );
+
+    // Same PID: second PE lookup is skipped once owner resolves.
+    let mut resolve_calls = 0usize;
+    let (primary_same, secondary_same) = resolve_source_app_candidates_with(
+        Some(owner),
+        Some(fg),
+        |_| Some(100),
+        |_, _| {
+            resolve_calls += 1;
+            Some(make_info("notepad.exe"))
+        },
+    );
+    assert_eq!(resolve_calls, 1);
+    assert_eq!(
+        primary_same.as_ref().map(|i| i.exe_name.as_str()),
+        Some("notepad.exe")
+    );
+    assert!(secondary_same.is_none());
+
+    // Null or unresolvable owner falls back cleanly to foreground.
+    let (null_owner, fg_fallback) = resolve_source_app_candidates_with(
+        Some(null),
+        Some(fg),
+        |_| Some(200),
+        |_, _| Some(make_info("chrome.exe")),
+    );
+    assert!(null_owner.is_none());
+    assert_eq!(
+        fg_fallback.as_ref().map(|i| i.exe_name.as_str()),
+        Some("chrome.exe")
+    );
 }

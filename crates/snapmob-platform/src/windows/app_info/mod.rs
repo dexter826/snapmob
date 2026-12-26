@@ -13,6 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use sha2::{Digest, Sha256};
 use snapmob_core::{
     domain::{ExeName, RgbaImage, SourceAppInfo},
     ports::AppInfoProvider,
@@ -66,6 +67,30 @@ impl WinAppInfoProvider {
         };
         Ok(source_app_from_exe_path(exe_path))
     }
+
+    /// Resolves candidate source applications for clipboard capture: the current clipboard owner
+    /// (preferred) and the foreground window (secondary).
+    ///
+    /// When both windows resolve to the same process ID and the owner already resolved, the second
+    /// slot is `None` to avoid duplicate PE version reads.
+    #[must_use]
+    pub(crate) fn source_app_candidates(&self) -> (Option<SourceAppInfo>, Option<SourceAppInfo>) {
+        let _ = self;
+        // SAFETY: `GetClipboardOwner` takes no arguments and returns either null or the owner HWND.
+        let owner_hwnd = unsafe { GetClipboardOwner() }
+            .ok()
+            .filter(|hwnd| !hwnd.0.is_null());
+        // SAFETY: `GetForegroundWindow` takes no arguments and returns either null or an HWND.
+        let foreground_hwnd =
+            Some(unsafe { GetForegroundWindow() }).filter(|hwnd| !hwnd.0.is_null());
+
+        resolve_source_app_candidates_with(
+            owner_hwnd,
+            foreground_hwnd,
+            window_pid,
+            source_app_for_window_pid,
+        )
+    }
 }
 
 impl AppInfoProvider for WinAppInfoProvider {
@@ -76,37 +101,16 @@ impl AppInfoProvider for WinAppInfoProvider {
         &self,
         window: Option<&Self::Target>,
     ) -> Result<Option<SourceAppInfo>, Self::Error> {
-        let Some(hwnd) = window
-            .map(|target| target.as_hwnd())
-            .or_else(discover_source_hwnd)
-        else {
-            return Ok(None);
-        };
-
-        let mut pid: u32 = 0;
-        // SAFETY: Win32 validates `hwnd` and writes the owning process ID to `pid`.
-        let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut pid)) };
-        if pid == 0 {
-            return Ok(None);
+        if let Some(target) = window {
+            let hwnd = target.as_hwnd();
+            let Some(pid) = window_pid(hwnd) else {
+                return Ok(None);
+            };
+            return Ok(source_app_for_window_pid(hwnd, pid));
         }
 
-        let Some(mut exe_path) = query_process_image_path(pid) else {
-            return Ok(None);
-        };
-
-        if exe_path
-            .file_name()
-            .and_then(OsStr::to_str)
-            .is_some_and(|name| name.eq_ignore_ascii_case("ApplicationFrameHost.exe"))
-        {
-            if let Some(real_pid) = find_uwp_child_pid(hwnd, pid) {
-                if let Some(real_path) = query_process_image_path(real_pid) {
-                    exe_path = real_path;
-                }
-            }
-        }
-
-        Ok(source_app_from_exe_path(exe_path))
+        let (owner, foreground) = self.source_app_candidates();
+        Ok(owner.or(foreground))
     }
 
     fn extract_icon_rgba_32(&self, exe_path: &Path) -> Result<Option<RgbaImage>, Self::Error> {
@@ -145,42 +149,56 @@ impl AppInfoProvider for WinAppInfoProvider {
     }
 }
 
-fn is_shell_desktop_class(class_name: &str) -> bool {
-    matches!(
-        class_name,
-        "Shell_TrayWnd"
-            | "Shell_SecondaryTrayWnd"
-            | "Progman"
-            | "WorkerW"
-            | "NotifyIconOverflowWindow"
-            | "TaskListThumbnailWnd"
-    )
+fn window_pid(hwnd: HWND) -> Option<u32> {
+    let mut pid: u32 = 0;
+    // SAFETY: Win32 validates `hwnd` and writes the owning process ID to `pid`.
+    let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut pid)) };
+    (pid != 0).then_some(pid)
 }
 
-fn discover_source_hwnd() -> Option<HWND> {
-    // SAFETY: GetForegroundWindow takes no parameters and returns either null or a window handle.
-    let fg = unsafe { GetForegroundWindow() };
-    if !fg.0.is_null() {
-        let is_shell = window_class_name(fg)
-            .as_deref()
-            .is_some_and(is_shell_desktop_class);
-        if !is_shell {
-            return Some(fg);
+fn source_app_for_window_pid(hwnd: HWND, pid: u32) -> Option<SourceAppInfo> {
+    let mut exe_path = query_process_image_path(pid)?;
+    if exe_path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.eq_ignore_ascii_case("ApplicationFrameHost.exe"))
+    {
+        if let Some(real_pid) = find_uwp_child_pid(hwnd, pid) {
+            if let Some(real_path) = query_process_image_path(real_pid) {
+                exe_path = real_path;
+            }
         }
-        // SAFETY: GetClipboardOwner takes no parameters and returns the clipboard owner HWND if any.
-        if let Some(owner) = unsafe { GetClipboardOwner() }
-            .ok()
-            .filter(|h| !h.0.is_null())
-        {
-            return Some(owner);
-        }
-        return Some(fg);
     }
+    source_app_from_exe_path(exe_path)
+}
 
-    // SAFETY: GetClipboardOwner takes no parameters and returns the clipboard owner HWND if any.
-    unsafe { GetClipboardOwner() }
-        .ok()
-        .filter(|h| !h.0.is_null())
+pub(super) fn resolve_source_app_candidates_with<PidFn, ResolveFn>(
+    owner_hwnd: Option<HWND>,
+    foreground_hwnd: Option<HWND>,
+    mut get_pid: PidFn,
+    mut resolve: ResolveFn,
+) -> (Option<SourceAppInfo>, Option<SourceAppInfo>)
+where
+    PidFn: FnMut(HWND) -> Option<u32>,
+    ResolveFn: FnMut(HWND, u32) -> Option<SourceAppInfo>,
+{
+    let owner_hwnd = owner_hwnd.filter(|hwnd| !hwnd.0.is_null());
+    let foreground_hwnd = foreground_hwnd.filter(|hwnd| !hwnd.0.is_null());
+
+    let owner_pid = owner_hwnd.and_then(&mut get_pid);
+    let owner_info = owner_hwnd.and_then(|hwnd| {
+        let pid = owner_pid?;
+        resolve(hwnd, pid)
+    });
+
+    let foreground_pid = foreground_hwnd.and_then(&mut get_pid);
+    let foreground_info = match (foreground_hwnd, foreground_pid) {
+        (Some(hwnd), Some(pid)) if owner_pid != Some(pid) => resolve(hwnd, pid),
+        (Some(hwnd), Some(pid)) if owner_info.is_none() => resolve(hwnd, pid),
+        _ => None,
+    };
+
+    (owner_info, foreground_info)
 }
 
 pub(super) fn window_class_name(hwnd: HWND) -> Option<String> {
@@ -230,6 +248,11 @@ fn query_process_image_path(pid: u32) -> Option<PathBuf> {
     }
 }
 
+pub(super) fn hash_icon_key(exe_path: &Path) -> String {
+    let normalized = exe_path.to_string_lossy().to_lowercase();
+    hex::encode(Sha256::digest(normalized.as_bytes()))
+}
+
 pub(super) fn source_app_from_exe_path(exe_path: PathBuf) -> Option<SourceAppInfo> {
     let file_name = exe_path.file_name().and_then(OsStr::to_str)?;
     let exe_name = ExeName::parse(file_name).ok()?;
@@ -240,7 +263,7 @@ pub(super) fn source_app_from_exe_path(exe_path: PathBuf) -> Option<SourceAppInf
             .map_or(exe_name.as_str(), |(stem, _)| stem)
             .to_owned()
     });
-    let icon_key = Some(exe_path.to_string_lossy().to_lowercase());
+    let icon_key = Some(hash_icon_key(&exe_path));
     Some(SourceAppInfo {
         exe_name,
         display_name,

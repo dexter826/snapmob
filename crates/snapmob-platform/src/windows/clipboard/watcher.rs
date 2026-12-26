@@ -2,6 +2,7 @@
 #![allow(unsafe_code)]
 
 use std::{
+    cell::Cell,
     panic::catch_unwind,
     sync::{
         Arc,
@@ -15,7 +16,7 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 use parking_lot::RwLock;
 use snapmob_core::{
     domain::{ClipboardSnapshot, ExeName, SourceAppInfo},
-    ports::{AppInfoProvider, ClipboardEvent, ClipboardWatcher},
+    ports::{ClipboardEvent, ClipboardWatcher},
 };
 use windows::{
     Win32::{
@@ -46,6 +47,7 @@ use crate::windows::{
 };
 
 const EVENT_CHANNEL_CAPACITY: usize = 64;
+const MAX_SEQUENCE_RETRIES: usize = 3;
 
 static CLASS_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -56,6 +58,7 @@ struct WatcherState {
     app_info: Arc<WinAppInfoProvider>,
     formats: ClipboardFormatIds,
     events_tx: Sender<ClipboardEvent>,
+    last_handled_sequence: Cell<Option<u32>>,
 }
 
 struct ClipboardWindowResources<'a> {
@@ -165,6 +168,7 @@ fn run_watcher_thread(
         app_info,
         formats: ClipboardFormatIds::register_all(),
         events_tx,
+        last_handled_sequence: Cell::new(None),
     });
 
     let _resources = match create_clipboard_window(&state) {
@@ -260,54 +264,92 @@ unsafe extern "system" fn clipboard_wnd_proc(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "injectable steps keep clipboard-lock ordering deterministically unit-testable"
+    reason = "injectable steps keep clipboard-lock and TOCTOU sequence checks deterministically unit-testable"
 )]
-pub(super) fn capture_clipboard_update_with<G, ResolveApp, OpenCb, ReadPrivacy, ReadCapture>(
+pub(super) fn capture_clipboard_update_with<
+    G,
+    ResolveCandidates,
+    OpenCb,
+    PostOpenSeq,
+    ReadPrivacy,
+    ReadCapture,
+>(
     pause_flag: &AtomicBool,
     suppressor: &SelfWriteSuppressor,
     excluded_apps: &[ExeName],
-    sequence: u32,
-    resolve_source_app: ResolveApp,
-    open_clipboard: OpenCb,
-    read_privacy: ReadPrivacy,
-    read_capture: ReadCapture,
+    last_handled_sequence: &Cell<Option<u32>>,
+    initial_sequence: u32,
+    mut resolve_source_candidates: ResolveCandidates,
+    mut open_clipboard: OpenCb,
+    mut read_post_open_sequence: PostOpenSeq,
+    mut read_privacy: ReadPrivacy,
+    mut read_capture: ReadCapture,
 ) -> Option<(SourceAppInfo, RawClipboardCapture)>
 where
-    ResolveApp: FnOnce() -> Option<SourceAppInfo>,
-    OpenCb: FnOnce() -> Option<G>,
-    ReadPrivacy: FnOnce(&G) -> PrivacyFormatFlags,
-    ReadCapture: FnOnce(&G) -> RawClipboardCapture,
+    ResolveCandidates: FnMut() -> (Option<SourceAppInfo>, Option<SourceAppInfo>),
+    OpenCb: FnMut() -> Option<G>,
+    PostOpenSeq: FnMut(&G) -> u32,
+    ReadPrivacy: FnMut(&G) -> PrivacyFormatFlags,
+    ReadCapture: FnMut(&G) -> RawClipboardCapture,
 {
-    if pause_flag.load(Ordering::Acquire) {
-        return None;
-    }
-    if suppressor.should_ignore(sequence) {
-        return None;
-    }
+    let mut seq = initial_sequence;
 
-    // Resolve source_app (which may read PE version resources from disk) and check excluded_apps
-    // strictly BEFORE acquiring the global Win32 clipboard lock.
-    let source_app = if let Some(info) = resolve_source_app() {
-        if is_app_excluded(&info.exe_name, excluded_apps) {
+    for _attempt in 0..MAX_SEQUENCE_RETRIES {
+        if pause_flag.load(Ordering::Acquire) {
             return None;
         }
-        info
-    } else {
-        unknown_source_app()?
-    };
+        if last_handled_sequence.get() == Some(seq) {
+            return None;
+        }
+        if suppressor.should_ignore(seq) {
+            last_handled_sequence.set(Some(seq));
+            return None;
+        }
 
-    let clipboard = open_clipboard()?;
+        // Resolve both clipboard owner and foreground window (which may read PE version resources
+        // from disk) and check excluded_apps strictly BEFORE acquiring the global clipboard lock.
+        let (owner, foreground) = resolve_source_candidates();
+        let excluded = owner
+            .as_ref()
+            .is_some_and(|info| is_app_excluded(&info.exe_name, excluded_apps))
+            || foreground
+                .as_ref()
+                .is_some_and(|info| is_app_excluded(&info.exe_name, excluded_apps));
+        if excluded {
+            last_handled_sequence.set(Some(seq));
+            return None;
+        }
+        let source_app = owner.or(foreground).or_else(unknown_source_app)?;
 
-    // Check privacy markers strictly BEFORE reading any content payload.
-    let privacy = read_privacy(&clipboard);
-    if is_privacy_excluded(privacy) {
-        return None;
+        let clipboard = open_clipboard()?;
+
+        // Re-check clipboard sequence immediately after acquiring the lock. If another app
+        // (for example, an excluded password manager) overwrote the clipboard while we waited,
+        // drop the lock and re-evaluate suppression + source-app exclusion for the new sequence.
+        let post_open_seq = read_post_open_sequence(&clipboard);
+        if post_open_seq != seq {
+            drop(clipboard);
+            seq = post_open_seq;
+            continue;
+        }
+
+        // Check privacy markers strictly BEFORE reading any content payload.
+        let privacy = read_privacy(&clipboard);
+        if is_privacy_excluded(privacy) {
+            last_handled_sequence.set(Some(seq));
+            return None;
+        }
+
+        let capture = read_capture(&clipboard);
+        // Release the global clipboard lock before decoding PNG/DIB payloads.
+        drop(clipboard);
+        last_handled_sequence.set(Some(seq));
+        return Some((source_app, capture));
     }
 
-    let capture = read_capture(&clipboard);
-    // Release the global clipboard lock before decoding PNG/DIB payloads.
-    drop(clipboard);
-    Some((source_app, capture))
+    // Clipboard kept mutating across all bounded retries; drop cleanly rather than capturing
+    // content paired with stale source-application metadata.
+    None
 }
 
 fn handle_clipboard_update(hwnd: HWND, state: &WatcherState) {
@@ -319,9 +361,14 @@ fn handle_clipboard_update(hwnd: HWND, state: &WatcherState) {
         &state.pause_flag,
         &state.suppressor,
         &excluded_snapshot,
+        &state.last_handled_sequence,
         seq,
-        || state.app_info.source_app(None).ok().flatten(),
+        || state.app_info.source_app_candidates(),
         || open_clipboard_with_retry(Some(hwnd)).ok(),
+        |_clipboard| {
+            // SAFETY: GetClipboardSequenceNumber has no preconditions or pointer arguments.
+            unsafe { GetClipboardSequenceNumber() }
+        },
         |clipboard| read_privacy_flags(state.formats, clipboard),
         |clipboard| read_raw_capture(state.formats, clipboard),
     ) else {

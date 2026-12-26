@@ -81,3 +81,47 @@ fn test_global_lock_guard_binds_lifetime_to_clipboard_guard() {
     let _ = check;
     assert!(std::mem::needs_drop::<GlobalLockGuard<'_>>());
 }
+
+#[test]
+fn owned_com_sta_acquires_nested_and_handles_mta_mode() {
+    use windows::Win32::{
+        Foundation::{S_FALSE, S_OK},
+        System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
+    };
+
+    // Fresh thread starts without COM initialized: first acquire returns S_OK, nested acquire
+    // returns S_FALSE, and both pair cleanly with CoUninitialize on drop.
+    std::thread::spawn(|| {
+        let first = OwnedComSta::acquire().expect("first STA acquire succeeds");
+        assert!(first.will_uninitialize());
+        let second = OwnedComSta::acquire().expect("nested STA acquire succeeds with S_FALSE");
+        assert!(second.will_uninitialize());
+        drop(second);
+        drop(first);
+    })
+    .join()
+    .expect("STA thread finishes without panic");
+
+    // Fresh thread initialized as MTA causes STA acquire to observe RPC_E_CHANGED_MODE and
+    // succeed without taking ownership of CoUninitialize.
+    std::thread::spawn(|| {
+        struct MtaGuard;
+        impl Drop for MtaGuard {
+            fn drop(&mut self) {
+                // SAFETY: Paired with `CoInitializeEx(None, COINIT_MULTITHREADED)` on this thread.
+                unsafe { CoUninitialize() };
+            }
+        }
+
+        // SAFETY: Initializing COM as MTA on a fresh thread with `pvReserved = None`.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        assert!(hr == S_OK || hr == S_FALSE, "MTA init failed: {hr:?}");
+        let _mta = MtaGuard;
+
+        let sta = OwnedComSta::acquire().expect("RPC_E_CHANGED_MODE succeeds gracefully");
+        assert!(!sta.will_uninitialize());
+        drop(sta);
+    })
+    .join()
+    .expect("MTA thread finishes without panic");
+}

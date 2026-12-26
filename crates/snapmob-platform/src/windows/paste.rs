@@ -27,8 +27,9 @@ use windows::Win32::{
     UI::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-            KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
-            VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_V,
+            KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_CONTROL,
+            VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+            VK_V,
         },
         Shell::DROPFILES,
         WindowsAndMessaging::{
@@ -234,19 +235,25 @@ where
     write_result
 }
 
-pub(crate) fn execute_paste_to<IsValid, IsElevated, Focus, WaitMods, SendPaste>(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "injectable Win32 steps keep focus/modifier/input ordering deterministically unit-testable"
+)]
+pub(crate) fn execute_paste_to<IsValid, IsElevated, Focus, WaitMods, StillFocused, SendPaste>(
     target: Option<WindowTarget>,
     is_window_valid: IsValid,
     is_target_elevated_above_self: IsElevated,
     focus_target: Focus,
     wait_modifiers_released: WaitMods,
+    is_still_focused: StillFocused,
     send_ctrl_v: SendPaste,
 ) -> Result<PasteOutcome, PlatformError>
 where
     IsValid: FnOnce(WindowTarget) -> bool,
     IsElevated: FnOnce(WindowTarget) -> bool,
     Focus: FnOnce(WindowTarget) -> bool,
-    WaitMods: FnOnce(),
+    WaitMods: FnOnce() -> bool,
+    StillFocused: FnOnce(WindowTarget) -> bool,
     SendPaste: FnOnce() -> Result<(), PlatformError>,
 {
     let Some(target) = target else {
@@ -261,7 +268,12 @@ where
     if !focus_target(target) {
         return Ok(PasteOutcome::CopiedOnly);
     }
-    wait_modifiers_released();
+    if !wait_modifiers_released() {
+        return Ok(PasteOutcome::CopiedOnly);
+    }
+    if !is_still_focused(target) {
+        return Ok(PasteOutcome::CopiedOnly);
+    }
     send_ctrl_v()?;
     Ok(PasteOutcome::Pasted)
 }
@@ -323,6 +335,7 @@ impl PasteEngine for WinPasteEngine {
             is_target_elevated_above_self,
             restore_foreground_focus,
             wait_for_modifiers_release,
+            is_window_foreground,
             send_ctrl_v,
         )
     }
@@ -411,6 +424,12 @@ fn restore_foreground_focus(target: WindowTarget) -> bool {
     }
 }
 
+fn is_window_foreground(target: WindowTarget) -> bool {
+    // SAFETY: GetForegroundWindow takes no parameters and returns either null or the active HWND.
+    let foreground = unsafe { GetForegroundWindow() };
+    foreground == target.as_hwnd()
+}
+
 fn any_modifier_held() -> bool {
     MODIFIER_VKS.iter().any(|&vk| {
         // SAFETY: GetAsyncKeyState takes a virtual-key code and has no pointer arguments.
@@ -418,35 +437,55 @@ fn any_modifier_held() -> bool {
     })
 }
 
-fn wait_for_modifiers_release() {
+fn wait_for_modifiers_release() -> bool {
     let deadline = Instant::now() + MODIFIER_RELEASE_TIMEOUT;
-    while any_modifier_held() && Instant::now() < deadline {
+    loop {
+        if !any_modifier_held() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
         thread::sleep(POLL_INTERVAL);
+    }
+}
+
+fn keyboard_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    // SAFETY: MapVirtualKeyW takes integer key/map constants and has no pointer arguments.
+    let scan_code = unsafe { MapVirtualKeyW(u32::from(vk.0), MAPVK_VK_TO_VSC) };
+    let w_scan = u16::try_from(scan_code & 0xFFFF).unwrap_or(0);
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: w_scan,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
     }
 }
 
 fn send_ctrl_v() -> Result<(), PlatformError> {
     let inputs = [
-        (VK_CONTROL, KEYBD_EVENT_FLAGS(0)),
-        (VK_V, KEYBD_EVENT_FLAGS(0)),
-        (VK_V, KEYEVENTF_KEYUP),
-        (VK_CONTROL, KEYEVENTF_KEYUP),
-    ]
-    .map(|(vk, flags)| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                dwFlags: flags,
-                ..Default::default()
-            },
-        },
-    });
+        keyboard_input(VK_CONTROL, KEYBD_EVENT_FLAGS(0)),
+        keyboard_input(VK_V, KEYBD_EVENT_FLAGS(0)),
+        keyboard_input(VK_V, KEYEVENTF_KEYUP),
+        keyboard_input(VK_CONTROL, KEYEVENTF_KEYUP),
+    ];
     let input_size = i32::try_from(size_of::<INPUT>())
         .map_err(|_| PlatformError::InvalidArgument("INPUT size overflow"))?;
     // SAFETY: `inputs` contains 4 valid keyboard INPUT records and `input_size` matches `size_of::<INPUT>()`.
     let sent = unsafe { SendInput(&inputs, input_size) };
     if sent != 4 {
+        if (1..=3).contains(&sent) {
+            // Partial SendInput delivery may have pressed VK_CONTROL without releasing it;
+            // best-effort emit a single VK_CONTROL key-up so Control does not stay stuck down.
+            let ctrl_up = [keyboard_input(VK_CONTROL, KEYEVENTF_KEYUP)];
+            // SAFETY: `ctrl_up` contains 1 valid keyboard INPUT record and `input_size` matches `size_of::<INPUT>()`.
+            let _ = unsafe { SendInput(&ctrl_up, input_size) };
+        }
         return Err(PlatformError::PasteSendInputFailed);
     }
     Ok(())
@@ -479,6 +518,7 @@ mod tests {
             |_| unreachable!("elevation check must not run on dead window"),
             |_| unreachable!("focus must not run on dead window"),
             || unreachable!("modifier wait must not run on dead window"),
+            |_| unreachable!("foreground re-check must not run on dead window"),
             || {
                 send_called = true;
                 Ok(())
@@ -494,6 +534,7 @@ mod tests {
             |_| unreachable!("no target"),
             |_| unreachable!("no target"),
             || unreachable!("no target"),
+            |_| unreachable!("no target"),
             || unreachable!("no target"),
         )
         .expect("None target returns CopiedTargetGone");
@@ -510,6 +551,7 @@ mod tests {
             |_| true,
             |_| unreachable!("focus must not run on elevated target"),
             || unreachable!("modifier wait must not run on elevated target"),
+            |_| unreachable!("foreground re-check must not run on elevated target"),
             || {
                 send_called = true;
                 Ok(())
@@ -518,6 +560,98 @@ mod tests {
         .expect("returns CopiedElevatedTarget");
         assert_eq!(outcome, PasteOutcome::CopiedElevatedTarget);
         assert!(!send_called);
+    }
+
+    #[test]
+    fn test_modifier_release_timeout_returns_copied_only_without_sending_ctrl_v() {
+        let target = WindowTarget::new(NonZeroIsize::new(0x1111).expect("nonzero"));
+        let mut send_called = false;
+        let outcome = execute_paste_to(
+            Some(target),
+            |_| true,
+            |_| false,
+            |_| true,
+            || false,
+            |_| unreachable!("foreground re-check must not run after modifier timeout"),
+            || {
+                send_called = true;
+                Ok(())
+            },
+        )
+        .expect("returns CopiedOnly on modifier timeout");
+        assert_eq!(outcome, PasteOutcome::CopiedOnly);
+        assert!(!send_called);
+    }
+
+    #[test]
+    fn test_focus_loss_after_modifier_wait_returns_copied_only_without_sending_ctrl_v() {
+        let target = WindowTarget::new(NonZeroIsize::new(0x2222).expect("nonzero"));
+        let mut send_called = false;
+        let outcome = execute_paste_to(
+            Some(target),
+            |_| true,
+            |_| false,
+            |_| true,
+            || true,
+            |t| {
+                assert_eq!(t, target);
+                false
+            },
+            || {
+                send_called = true;
+                Ok(())
+            },
+        )
+        .expect("returns CopiedOnly when foreground changed during modifier wait");
+        assert_eq!(outcome, PasteOutcome::CopiedOnly);
+        assert!(!send_called);
+    }
+
+    #[test]
+    fn test_execute_paste_to_succeeds_in_strict_order_when_focus_and_modifiers_hold() {
+        let target = WindowTarget::new(NonZeroIsize::new(0x3333).expect("nonzero"));
+        let order = std::cell::RefCell::new(Vec::new());
+        let outcome = execute_paste_to(
+            Some(target),
+            |_| {
+                order.borrow_mut().push("is_valid");
+                true
+            },
+            |_| {
+                order.borrow_mut().push("is_elevated");
+                false
+            },
+            |_| {
+                order.borrow_mut().push("focus");
+                true
+            },
+            || {
+                order.borrow_mut().push("wait_modifiers");
+                true
+            },
+            |t| {
+                assert_eq!(t, target);
+                order.borrow_mut().push("is_still_focused");
+                true
+            },
+            || {
+                order.borrow_mut().push("send_ctrl_v");
+                Ok(())
+            },
+        )
+        .expect("paste succeeds");
+        assert_eq!(outcome, PasteOutcome::Pasted);
+        assert_eq!(
+            order.into_inner(),
+            vec![
+                "is_valid",
+                "is_elevated",
+                "focus",
+                "wait_modifiers",
+                "is_still_focused",
+                "send_ctrl_v",
+            ]
+        );
     }
 
     #[test]

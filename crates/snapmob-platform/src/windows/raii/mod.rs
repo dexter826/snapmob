@@ -5,8 +5,9 @@ mod window;
 mod tests;
 
 pub(super) use handles::{
-    ClipboardGuard, DpapiBuffer, GlobalLockGuard, OwnedEvent, OwnedGlobalMem, OwnedHandle,
-    OwnedHbitmap, OwnedHhook, OwnedHicon, OwnedHkey, OwnedIconInfo, OwnedMutex, OwnedScreenDc,
+    ClipboardGuard, DpapiBuffer, GlobalLockGuard, OwnedComSta, OwnedEvent, OwnedGlobalMem,
+    OwnedHandle, OwnedHbitmap, OwnedHhook, OwnedHicon, OwnedHkey, OwnedIconInfo, OwnedMutex,
+    OwnedScreenDc,
 };
 pub(super) use window::{
     ClipboardListenerGuard, OwnedHotKey, OwnedHwnd, OwnedWindowClass, WindowUserDataGuard,
