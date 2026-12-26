@@ -5,18 +5,25 @@ use std::{
 
 use snapmob_core::{
     domain::{BlobId, HttpUrl},
-    ports::{AppInfoProvider, IconCache},
+    ports::{AppInfoProvider as _, IconCache as _},
 };
 
-use super::{protocol::UiEvent, worker::WorkerState};
-use crate::ui::rgba_to_render_image;
+use super::{
+    protocol::UiEvent,
+    worker::{WorkerBlobStore as _, WorkerPorts, WorkerState},
+};
+use crate::render_image::rgba_to_render_image;
 
-const MAX_THUMBNAIL_BATCH: usize = 16;
+pub(super) const MAX_THUMBNAIL_BATCH: usize = 16;
 const MAX_FAVICON_BATCH: usize = 32;
 
-impl WorkerState<'_> {
+impl<P: WorkerPorts> WorkerState<'_, P> {
     pub(super) fn decode_selected_preview(&self, request_id: u64, blob_id: BlobId) {
-        let Some(service) = self.service.as_ref() else {
+        let Some(service) = self.storage.as_ref() else {
+            self.emit(UiEvent::PreviewFailed {
+                request_id,
+                blob_id,
+            });
             return;
         };
         match service.blobs().decode_preview_cached(&blob_id) {
@@ -59,7 +66,7 @@ impl WorkerState<'_> {
             }
             Ok(None) => {}
             Err(err) => {
-                tracing::debug!("icon cache read failed for {icon_key}: {err}");
+                tracing::debug!(error = %err, "icon cache read failed");
             }
         }
 
@@ -69,7 +76,7 @@ impl WorkerState<'_> {
         match self.app_info.extract_icon_rgba_32(exe_path) {
             Ok(Some(icon)) => {
                 if let Err(err) = self.icons.write(&icon_key, &icon) {
-                    tracing::debug!("icon cache write failed for {icon_key}: {err}");
+                    tracing::debug!(error = %err, "icon cache write failed");
                 }
                 self.emit(UiEvent::IconResolved {
                     icon_key,
@@ -78,13 +85,16 @@ impl WorkerState<'_> {
             }
             Ok(None) => {}
             Err(err) => {
-                tracing::debug!("icon extraction failed for {}: {err}", exe_path.display());
+                tracing::debug!(error = %err, "icon extraction failed");
             }
         }
     }
 
-    pub(super) fn handle_request_image_thumbnails(&self, blob_ids: Vec<BlobId>) {
-        let Some(service) = self.service.as_ref() else {
+    pub(super) fn handle_request_image_thumbnails(&mut self, blob_ids: Vec<BlobId>) {
+        if !self.ensure_storage_open() {
+            return;
+        }
+        let Some(service) = self.storage.as_ref() else {
             return;
         };
         for blob_id in blob_ids.into_iter().take(MAX_THUMBNAIL_BATCH) {

@@ -1,10 +1,11 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io;
+use std::path::PathBuf;
 
 use snapmob_core::domain::{
-    BlobId, ClipId, ClipItem, ClipPayload, ClipboardSnapshot, ContentHash, ExeName, RgbaImage,
-    SourceAppInfo,
+    BlobId, ClipId, ClipItem, ClipPayload, ClipboardSnapshot, ColorValue, ContentHash, ContentType,
+    ExeName, RgbaImage, SourceAppInfo,
 };
 use snapmob_core::ports::{
     BlobStore, BlobWrite, ClipboardEvent, DeleteAllScope, DeletedClip, HistoryRepository,
@@ -20,6 +21,7 @@ struct MemoryHistory {
     items: HashMap<ClipId, ClipItem>,
     next_id: i64,
     insert_failure: Option<bool>,
+    fail_duplicate: bool,
     fail_delete: bool,
     retention_reads: Cell<usize>,
 }
@@ -63,6 +65,9 @@ impl HistoryRepository for MemoryHistory {
         source_app: &SourceAppInfo,
         copied_at_ms: i64,
     ) -> io::Result<Option<ClipItem>> {
+        if self.fail_duplicate {
+            return Err(io::Error::other("duplicate lookup failed"));
+        }
         let item = self
             .items
             .values_mut()
@@ -114,6 +119,7 @@ struct MemoryBlobs {
     images: HashMap<BlobId, RgbaImage>,
     writes: usize,
     encoded_byte_size: Option<u64>,
+    fail_write: bool,
     fail_delete: bool,
 }
 
@@ -121,6 +127,9 @@ impl BlobStore for MemoryBlobs {
     type Error = io::Error;
 
     fn write(&mut self, image: &RgbaImage, max_image_mb: u32) -> io::Result<BlobWrite> {
+        if self.fail_write {
+            return Err(io::Error::other("disk full"));
+        }
         let byte_size = self.encoded_byte_size.unwrap_or(40);
         if byte_size > u64::from(max_image_mb) * 1024 * 1024 {
             return Ok(BlobWrite::TooLarge);
@@ -359,5 +368,209 @@ fn skipped_images_and_retention_failures_are_distinct_from_insertion_errors() {
     );
     assert!(
         matches!(clips.repository().get(item.id).unwrap().unwrap().payload, ClipPayload::Text { text, .. } if text == "  clipboard text\r\n")
+    );
+}
+
+fn snapshot_event(snapshot: ClipboardSnapshot, time: i64) -> ClipboardEvent {
+    ClipboardEvent {
+        snapshot,
+        source_app: SourceAppInfo {
+            exe_name: ExeName::parse("app.exe").unwrap(),
+            display_name: "App".into(),
+            exe_path: None,
+            icon_key: None,
+        },
+        copied_at_ms: time,
+    }
+}
+
+#[test]
+fn ingest_ignores_empty_or_invalid_snapshots_and_handles_missing_ids() {
+    let mut clips = ClipboardService::new(MemoryHistory::default(), MemoryBlobs::default());
+
+    for ignored in [
+        ClipboardSnapshot::default(),
+        ClipboardSnapshot {
+            has_unicode_text: true,
+            unicode_text: Some("  \r\n\t ".into()),
+            ..ClipboardSnapshot::default()
+        },
+        ClipboardSnapshot {
+            has_hdrop: true,
+            hdrop_paths: vec![PathBuf::new(), PathBuf::from("bad\0path")],
+            ..ClipboardSnapshot::default()
+        },
+    ] {
+        assert!(matches!(
+            clips
+                .ingest(snapshot_event(ignored, 1), &KEY, IMAGE_LIMIT_MB)
+                .unwrap(),
+            IngestOutcome::Ignored
+        ));
+    }
+    assert!(clips.repository().items.is_empty());
+
+    let missing = ClipId::new(999).unwrap();
+    assert_eq!(clips.toggle_pin(missing).unwrap(), None);
+    assert_eq!(clips.promote_on_recall(missing, 50).unwrap(), None);
+}
+
+#[test]
+fn ingest_records_link_email_color_and_file_payloads() {
+    let mut clips = ClipboardService::new(MemoryHistory::default(), MemoryBlobs::default());
+
+    let IngestOutcome::Recorded { item: link } = clips
+        .ingest(
+            snapshot_event(
+                ClipboardSnapshot {
+                    has_unicode_text: true,
+                    unicode_text: Some("https://example.com/docs".into()),
+                    ..ClipboardSnapshot::default()
+                },
+                10,
+            ),
+            &KEY,
+            IMAGE_LIMIT_MB,
+        )
+        .unwrap()
+    else {
+        panic!("expected link");
+    };
+    assert_eq!(link.content_type(), ContentType::Link);
+    assert!(matches!(
+        link.payload,
+        ClipPayload::Link { ref url } if url.as_str() == "https://example.com/docs"
+    ));
+
+    let IngestOutcome::Recorded { item: email } = clips
+        .ingest(
+            snapshot_event(
+                ClipboardSnapshot {
+                    has_unicode_text: true,
+                    unicode_text: Some("dev@example.com".into()),
+                    ..ClipboardSnapshot::default()
+                },
+                20,
+            ),
+            &KEY,
+            IMAGE_LIMIT_MB,
+        )
+        .unwrap()
+    else {
+        panic!("expected email");
+    };
+    assert_eq!(email.content_type(), ContentType::Email);
+    assert!(matches!(
+        email.payload,
+        ClipPayload::Email { ref address } if address.as_str() == "dev@example.com"
+    ));
+
+    let IngestOutcome::Recorded { item: color } = clips
+        .ingest(
+            snapshot_event(
+                ClipboardSnapshot {
+                    has_unicode_text: true,
+                    unicode_text: Some("#112233".into()),
+                    ..ClipboardSnapshot::default()
+                },
+                30,
+            ),
+            &KEY,
+            IMAGE_LIMIT_MB,
+        )
+        .unwrap()
+    else {
+        panic!("expected color");
+    };
+    assert_eq!(color.content_type(), ContentType::Color);
+    assert_eq!(
+        color.payload,
+        ClipPayload::Color(ColorValue::parse("#112233").unwrap())
+    );
+
+    let IngestOutcome::Recorded { item: file } = clips
+        .ingest(
+            snapshot_event(
+                ClipboardSnapshot {
+                    has_hdrop: true,
+                    hdrop_paths: vec![PathBuf::from(r"C:\docs\report.pdf")],
+                    ..ClipboardSnapshot::default()
+                },
+                40,
+            ),
+            &KEY,
+            IMAGE_LIMIT_MB,
+        )
+        .unwrap()
+    else {
+        panic!("expected file");
+    };
+    assert_eq!(file.content_type(), ContentType::File);
+    assert_eq!(
+        file.payload,
+        ClipPayload::File {
+            paths: vec![PathBuf::from(r"C:\docs\report.pdf")],
+            total_size: None,
+        }
+    );
+    assert_eq!(clips.blobs().writes, 0);
+}
+
+#[test]
+fn ingest_propagates_history_blob_write_and_rollback_cleanup_errors() {
+    let mut history_err = ClipboardService::new(
+        MemoryHistory {
+            fail_duplicate: true,
+            ..MemoryHistory::default()
+        },
+        MemoryBlobs::default(),
+    );
+    assert!(matches!(
+        history_err.ingest(event(1, "a.exe", 10), &KEY, IMAGE_LIMIT_MB),
+        Err(IngestError::History(_))
+    ));
+    assert_eq!(history_err.blobs().writes, 0);
+
+    let mut blob_err = ClipboardService::new(
+        MemoryHistory::default(),
+        MemoryBlobs {
+            fail_write: true,
+            ..MemoryBlobs::default()
+        },
+    );
+    assert!(matches!(
+        blob_err.ingest(event(1, "a.exe", 10), &KEY, IMAGE_LIMIT_MB),
+        Err(IngestError::BlobWrite(_))
+    ));
+    assert!(blob_err.repository().items.is_empty());
+
+    let mut rollback_err = ClipboardService::new(
+        MemoryHistory {
+            insert_failure: Some(false),
+            ..MemoryHistory::default()
+        },
+        MemoryBlobs {
+            fail_delete: true,
+            ..MemoryBlobs::default()
+        },
+    );
+    let err = rollback_err
+        .ingest(event(1, "a.exe", 10), &KEY, IMAGE_LIMIT_MB)
+        .unwrap_err();
+    match err {
+        IngestError::Insert {
+            error: InsertError::Uncommitted(_),
+            cleanup_failure: Some(failure),
+        } => {
+            assert_eq!(failure.blob_id, BlobId::new("image-1").unwrap());
+        }
+        other => panic!("expected Insert rollback cleanup failure, got {other:?}"),
+    }
+    assert!(rollback_err.repository().items.is_empty());
+    assert!(
+        rollback_err
+            .blobs()
+            .read(&BlobId::new("image-1").unwrap())
+            .is_ok()
     );
 }

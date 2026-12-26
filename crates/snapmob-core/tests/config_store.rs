@@ -2,7 +2,8 @@ use std::fs;
 
 use snapmob_core::CoreError;
 use snapmob_core::config::{
-    BackdropMode, Config, ConfigRecoveryReason, ConfigSource, ConfigStore, ThemeMode,
+    BackdropMode, Config, ConfigRecoveryReason, ConfigSource, ConfigStore, MAX_ALLOWED_IMAGE_MB,
+    MAX_ALLOWED_ITEMS, ThemeMode,
 };
 use snapmob_core::domain::{ExeName, HotkeyChord, HotkeyKey, HotkeyModifier};
 
@@ -30,7 +31,7 @@ fn test_config_atomic_roundtrip_and_defaults() {
     let path = dir.path().join("settings").join("config.toml");
     let initial = ConfigStore::load_or_recover(&path).unwrap();
     assert_eq!(initial.source, ConfigSource::Missing);
-    assert!(!initial.recovered_from_backup());
+    assert!(!initial.was_recovered());
     let mut config = initial.config;
     assert_eq!(
         config.hotkey,
@@ -93,7 +94,7 @@ fn test_corrupted_config_backs_up_and_recovers_defaults() {
     ] {
         fs::write(&path, bytes).unwrap();
         let loaded = ConfigStore::load_or_recover(&path).unwrap();
-        assert!(loaded.recovered_from_backup());
+        assert!(loaded.was_recovered());
         let backup_path = dir.path().join(name);
         assert!(
             matches!(loaded.source, ConfigSource::Recovered { backup_path: actual, reason: ConfigRecoveryReason::Malformed(_) } if actual == backup_path)
@@ -229,7 +230,7 @@ fn legacy_config_without_fetch_link_previews_loads_default_true() {
 
     let loaded = ConfigStore::load_or_recover(&path).unwrap();
     assert_eq!(loaded.source, ConfigSource::Loaded);
-    assert!(!loaded.recovered_from_backup());
+    assert!(!loaded.was_recovered());
     assert!(loaded.config.privacy.fetch_link_previews);
 
     let mut updated = loaded.config;
@@ -269,4 +270,143 @@ fn legacy_config_without_update_fields_loads_defaults() {
         reloaded.config.system.available_update_version.as_deref(),
         Some("2.0.0")
     );
+}
+
+#[test]
+fn save_atomic_refuses_to_overwrite_malformed_unversioned_or_oversized_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let oversized = vec![b' '; 1024 * 1024 + 1];
+
+    let cases: [(&str, &[u8]); 8] = [
+        ("empty", b""),
+        (
+            "missing schema_version",
+            b"[history]\nretention_days = 90\nmax_items = 5000\nmax_image_mb = 25\n",
+        ),
+        ("string schema_version", b"schema_version = \"2\"\n"),
+        ("float schema_version", b"schema_version = 2.0\n"),
+        ("bool schema_version", b"schema_version = true\n"),
+        ("malformed toml", b"broken = ["),
+        ("invalid utf-8", b"\xFF\xFE"),
+        ("oversized > 1 MiB", &oversized),
+    ];
+
+    for (label, original) in cases {
+        fs::write(&path, original).unwrap();
+        let err = ConfigStore::save_atomic(&path, &Config::default()).unwrap_err();
+        assert!(
+            matches!(err, CoreError::ExistingConfigMalformed(_)),
+            "expected ExistingConfigMalformed for {label}, got {err:?}"
+        );
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            original,
+            "original bytes modified for {label}"
+        );
+        assert_eq!(
+            fs::read_dir(dir.path()).unwrap().count(),
+            1,
+            "unexpected extra files for {label}"
+        );
+    }
+}
+
+#[test]
+fn load_or_recover_handles_oversized_files_and_multiple_backup_collisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+
+    // Pre-populate .bak and .bak.1 .. .bak.4 so recovery exercises collision probing cleanly.
+    fs::write(dir.path().join("config.toml.bak"), b"bak-0").unwrap();
+    for idx in 1..=4 {
+        fs::write(
+            dir.path().join(format!("config.toml.bak.{idx}")),
+            format!("bak-{idx}"),
+        )
+        .unwrap();
+    }
+
+    let oversized = vec![b'#'; 1024 * 1024 + 64];
+    fs::write(&path, &oversized).unwrap();
+
+    let loaded = ConfigStore::load_or_recover(&path).unwrap();
+    assert!(loaded.was_recovered());
+    assert_eq!(loaded.config, Config::default());
+    let expected_backup = dir.path().join("config.toml.bak.5");
+    assert!(matches!(
+        loaded.source,
+        ConfigSource::Recovered {
+            ref backup_path,
+            reason: ConfigRecoveryReason::Malformed(_)
+        } if backup_path == &expected_backup
+    ));
+    assert_eq!(fs::read(&expected_backup).unwrap(), oversized);
+    // Original 5 backups + new .bak.5 + recovered config.toml = 7 files (zero leftover temp files).
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 7);
+}
+
+#[test]
+fn config_validate_enforces_history_upper_bounds_and_load_clamps_legacy_values() {
+    assert_eq!(MAX_ALLOWED_ITEMS, 100_000);
+    assert_eq!(MAX_ALLOWED_IMAGE_MB, 500);
+
+    let mut cfg = Config::default();
+    cfg.history.max_items = 1;
+    cfg.history.max_image_mb = 1;
+    assert!(cfg.validate().is_ok());
+
+    cfg.history.max_items = MAX_ALLOWED_ITEMS;
+    cfg.history.max_image_mb = MAX_ALLOWED_IMAGE_MB;
+    assert!(cfg.validate().is_ok());
+
+    cfg.history.max_items = MAX_ALLOWED_ITEMS + 1;
+    assert!(matches!(cfg.validate(), Err(CoreError::InvalidConfig(_))));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    assert!(matches!(
+        ConfigStore::save_atomic(&path, &cfg),
+        Err(CoreError::InvalidConfig(_))
+    ));
+
+    cfg.history.max_items = MAX_ALLOWED_ITEMS;
+    cfg.history.max_image_mb = MAX_ALLOWED_IMAGE_MB + 1;
+    assert!(matches!(cfg.validate(), Err(CoreError::InvalidConfig(_))));
+    assert!(matches!(
+        ConfigStore::save_atomic(&path, &cfg),
+        Err(CoreError::InvalidConfig(_))
+    ));
+
+    cfg.history.max_image_mb = 0;
+    assert!(matches!(cfg.validate(), Err(CoreError::InvalidConfig(_))));
+
+    // Legacy hand-edited values above upper bounds are clamped without resetting the config.
+    let legacy_over_bounds = SPEC_V1
+        .replace("max_items = 5000", "max_items = 250000")
+        .replace("max_image_mb = 25", "max_image_mb = 1000")
+        .replace("launch_at_startup = false", "launch_at_startup = true");
+    fs::write(&path, legacy_over_bounds).unwrap();
+
+    let loaded = ConfigStore::load_or_recover(&path).unwrap();
+    assert_eq!(loaded.source, ConfigSource::Loaded);
+    assert!(!loaded.was_recovered());
+    assert_eq!(loaded.config.history.max_items, MAX_ALLOWED_ITEMS);
+    assert_eq!(loaded.config.history.max_image_mb, MAX_ALLOWED_IMAGE_MB);
+    assert!(loaded.config.system.launch_at_startup);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
+    // Zero max_image_mb is still rejected and recovered rather than clamped.
+    let zero_image_mb = SPEC_V1.replace("max_image_mb = 25", "max_image_mb = 0");
+    fs::write(&path, zero_image_mb).unwrap();
+    let recovered = ConfigStore::load_or_recover(&path).unwrap();
+    assert!(recovered.was_recovered());
+    assert!(matches!(
+        recovered.source,
+        ConfigSource::Recovered {
+            reason: ConfigRecoveryReason::Invalid(_),
+            ..
+        }
+    ));
+    assert_eq!(recovered.config, Config::default());
 }

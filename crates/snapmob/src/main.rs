@@ -6,6 +6,8 @@ mod app;
 #[cfg(windows)]
 mod coordinator;
 #[cfg(windows)]
+mod render_image;
+#[cfg(windows)]
 mod tray;
 #[cfg(windows)]
 mod ui;

@@ -8,7 +8,7 @@ mod theme_watcher;
 #[cfg(test)]
 mod tests;
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use crossbeam_channel::Receiver;
 use raw_window_handle::{RawWindowHandle, WindowHandle};
@@ -102,21 +102,6 @@ pub(super) fn confirm_foreground(focused: bool, hide: impl FnOnce()) -> Result<(
     }
 }
 
-/// Thread-safe overlay focus-loss guard blocking `WA_INACTIVE` auto-hide while an in-app modal or
-/// popover (such as the Settings overlay or Clear History confirmation) is open.
-#[derive(Default)]
-pub(crate) struct OverlayGuard(AtomicBool);
-
-impl OverlayGuard {
-    pub(crate) fn set_open(&self, open: bool) {
-        self.0.store(open, Ordering::Release);
-    }
-
-    pub(crate) fn should_hide_on_deactivate(&self) -> bool {
-        !self.0.load(Ordering::Acquire)
-    }
-}
-
 const fn encode_backdrop(mode: BackdropMode) -> u8 {
     match mode {
         BackdropMode::Solid => 0,
@@ -133,13 +118,12 @@ const fn decode_backdrop(code: u8) -> BackdropMode {
     }
 }
 
-/// Full Task 6 multi-monitor, DPI-aware, DWM backdrop and system-theme [`WindowControllerPort`]
+/// Multi-monitor, DPI-aware, DWM backdrop and system-theme [`WindowControllerPort`]
 /// implementation for the `SnapMOB` popup window.
 pub struct WinWindowController {
     hwnd: HWND,
     logical_size: (i32, i32),
     effective_backdrop: AtomicU8,
-    overlay_guard: OverlayGuard,
     theme_watcher: ThemeWatcher,
 }
 
@@ -176,7 +160,6 @@ impl WinWindowController {
             hwnd,
             logical_size,
             effective_backdrop: AtomicU8::new(encode_backdrop(BackdropMode::Solid)),
-            overlay_guard: OverlayGuard::default(),
             theme_watcher,
         })
     }
@@ -203,18 +186,6 @@ impl WinWindowController {
     #[must_use]
     pub fn effective_backdrop(&self) -> BackdropMode {
         decode_backdrop(self.effective_backdrop.load(Ordering::Acquire))
-    }
-
-    /// Marks an in-app overlay (Settings / confirmation modal) as open or closed to guard
-    /// against `WA_INACTIVE` auto-hide.
-    pub fn set_overlay_open(&self, open: bool) {
-        self.overlay_guard.set_open(open);
-    }
-
-    /// Returns `true` if `WA_INACTIVE` focus loss should auto-hide the popup window.
-    #[must_use]
-    pub fn should_hide_on_deactivate(&self) -> bool {
-        self.overlay_guard.should_hide_on_deactivate()
     }
 
     /// Applies DWM dark/light frame, rounded corners, and system backdrop according to

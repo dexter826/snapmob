@@ -2,6 +2,7 @@
 #![allow(unsafe_code)]
 
 use std::{
+    cell::Cell,
     panic::catch_unwind,
     sync::{
         Arc,
@@ -15,18 +16,17 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 use parking_lot::RwLock;
 use snapmob_core::{
     domain::{ClipboardSnapshot, ExeName, SourceAppInfo},
-    ports::{AppInfoProvider, ClipboardEvent, ClipboardWatcher},
+    ports::{ClipboardEvent, ClipboardWatcher},
 };
 use windows::{
     Win32::{
-        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
-        System::{DataExchange::GetClipboardSequenceNumber, LibraryLoader::GetModuleHandleW},
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        System::DataExchange::GetClipboardSequenceNumber,
         UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, HWND_MESSAGE,
-            WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE,
+            DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, WM_CLIPBOARDUPDATE,
         },
     },
-    core::{HSTRING, w},
+    core::HSTRING,
 };
 
 use super::{
@@ -39,13 +39,11 @@ use super::{
 };
 use crate::windows::{
     PlatformError, WinAppInfoProvider,
-    raii::{
-        ClipboardListenerGuard, OwnedEvent, OwnedHwnd, OwnedWindowClass, WindowUserDataGuard,
-        run_message_loop,
-    },
+    raii::{ClipboardListenerGuard, OwnedEvent, OwnedUserDataWindow, run_message_loop},
 };
 
 const EVENT_CHANNEL_CAPACITY: usize = 64;
+const MAX_SEQUENCE_RETRIES: usize = 3;
 
 static CLASS_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -56,18 +54,15 @@ struct WatcherState {
     app_info: Arc<WinAppInfoProvider>,
     formats: ClipboardFormatIds,
     events_tx: Sender<ClipboardEvent>,
+    last_handled_sequence: Cell<Option<u32>>,
 }
 
 struct ClipboardWindowResources<'a> {
     // Struct fields drop in declaration order:
     // 1. Remove the clipboard format listener while HWND and state are live.
     _listener: ClipboardListenerGuard,
-    // 2. Clear GWLP_USERDATA before HWND destruction or WatcherState drop (`dropck` enforces `'a`).
-    _user_data: WindowUserDataGuard<'a, WatcherState>,
-    // 3. Destroy the HWND before unregistering its window class.
-    _hwnd: OwnedHwnd,
-    // 4. Unregister the window class once no windows remain.
-    _class: OwnedWindowClass,
+    // 2. Clear GWLP_USERDATA, destroy HWND, and unregister window class in guaranteed order.
+    _window: OwnedUserDataWindow<'a, WatcherState>,
 }
 
 /// Win32 `WM_CLIPBOARDUPDATE` watcher backed by a dedicated `HWND_MESSAGE` thread.
@@ -141,10 +136,10 @@ impl ClipboardWatcher for WinClipboardWatcher {
 
 impl Drop for WinClipboardWatcher {
     fn drop(&mut self) {
-        if let Some(worker) = self.worker.take() {
-            if self.stop.signal().is_ok() {
-                let _ = worker.join();
-            }
+        if let Some(worker) = self.worker.take()
+            && self.stop.signal().is_ok()
+        {
+            let _ = worker.join();
         }
     }
 }
@@ -165,6 +160,7 @@ fn run_watcher_thread(
         app_info,
         formats: ClipboardFormatIds::register_all(),
         events_tx,
+        last_handled_sequence: Cell::new(None),
     });
 
     let _resources = match create_clipboard_window(&state) {
@@ -186,46 +182,28 @@ fn run_watcher_thread(
 fn create_clipboard_window(
     state: &WatcherState,
 ) -> Result<ClipboardWindowResources<'_>, PlatformError> {
-    // SAFETY: Passing None returns the HMODULE of the current executable, valid until process exit.
-    let module = unsafe { GetModuleHandleW(None) }?;
-    let instance = HINSTANCE(module.0);
-
     let seq = CLASS_COUNTER.fetch_add(1, Ordering::Relaxed);
     let class_name = HSTRING::from(format!(
         "SnapMOBClipboardWindow.{}.{seq}",
         std::process::id()
     ));
-    let owned_class = OwnedWindowClass::register(class_name, instance, Some(clipboard_wnd_proc))?;
-
-    // SAFETY: Creates a hidden message-only window with the class just registered on this thread.
-    let hwnd = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            owned_class.class_name(),
-            w!("SnapMOBClipboardWindow"),
-            WINDOW_STYLE(0),
-            0,
-            0,
-            0,
-            0,
-            Some(HWND_MESSAGE),
-            None,
-            Some(owned_class.instance()),
-            None,
+    let title = HSTRING::from("SnapMOBClipboardWindow");
+    // SAFETY: `clipboard_wnd_proc` catches all panics, safely forwards messages when
+    // `GWLP_USERDATA` is zero, and only reads `GWLP_USERDATA` as `*const WatcherState` while
+    // `OwnedUserDataWindow<'_, WatcherState>` is alive.
+    let window = unsafe {
+        OwnedUserDataWindow::create_message_window(
+            class_name,
+            &title,
+            Some(clipboard_wnd_proc),
+            state,
         )
     }?;
-    // SAFETY: `hwnd` was just created on this thread and is uniquely owned by `ClipboardWindowResources`.
-    let owned_hwnd = unsafe { OwnedHwnd::new(hwnd) }.ok_or(PlatformError::InvalidWindowHandle)?;
-    // SAFETY: `owned_hwnd` is live on this thread, `_user_data` drops before `_hwnd` in
-    // `ClipboardWindowResources`, and `clipboard_wnd_proc` only reads `GWLP_USERDATA` as `*const WatcherState`.
-    let user_data = unsafe { WindowUserDataGuard::install(owned_hwnd.raw(), state) }?;
-    let listener = ClipboardListenerGuard::register(owned_hwnd.raw())?;
+    let listener = ClipboardListenerGuard::register(window.hwnd())?;
 
     Ok(ClipboardWindowResources {
         _listener: listener,
-        _user_data: user_data,
-        _hwnd: owned_hwnd,
-        _class: owned_class,
+        _window: window,
     })
 }
 
@@ -260,54 +238,92 @@ unsafe extern "system" fn clipboard_wnd_proc(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "injectable steps keep clipboard-lock ordering deterministically unit-testable"
+    reason = "injectable steps keep clipboard-lock and TOCTOU sequence checks deterministically unit-testable"
 )]
-pub(super) fn capture_clipboard_update_with<G, ResolveApp, OpenCb, ReadPrivacy, ReadCapture>(
+pub(super) fn capture_clipboard_update_with<
+    G,
+    ResolveCandidates,
+    OpenCb,
+    PostOpenSeq,
+    ReadPrivacy,
+    ReadCapture,
+>(
     pause_flag: &AtomicBool,
     suppressor: &SelfWriteSuppressor,
     excluded_apps: &[ExeName],
-    sequence: u32,
-    resolve_source_app: ResolveApp,
-    open_clipboard: OpenCb,
-    read_privacy: ReadPrivacy,
-    read_capture: ReadCapture,
+    last_handled_sequence: &Cell<Option<u32>>,
+    initial_sequence: u32,
+    mut resolve_source_candidates: ResolveCandidates,
+    mut open_clipboard: OpenCb,
+    mut read_post_open_sequence: PostOpenSeq,
+    mut read_privacy: ReadPrivacy,
+    mut read_capture: ReadCapture,
 ) -> Option<(SourceAppInfo, RawClipboardCapture)>
 where
-    ResolveApp: FnOnce() -> Option<SourceAppInfo>,
-    OpenCb: FnOnce() -> Option<G>,
-    ReadPrivacy: FnOnce(&G) -> PrivacyFormatFlags,
-    ReadCapture: FnOnce(&G) -> RawClipboardCapture,
+    ResolveCandidates: FnMut() -> (Option<SourceAppInfo>, Option<SourceAppInfo>),
+    OpenCb: FnMut() -> Option<G>,
+    PostOpenSeq: FnMut(&G) -> u32,
+    ReadPrivacy: FnMut(&G) -> PrivacyFormatFlags,
+    ReadCapture: FnMut(&G) -> RawClipboardCapture,
 {
-    if pause_flag.load(Ordering::Acquire) {
-        return None;
-    }
-    if suppressor.should_ignore(sequence) {
-        return None;
-    }
+    let mut seq = initial_sequence;
 
-    // Resolve source_app (which may read PE version resources from disk) and check excluded_apps
-    // strictly BEFORE acquiring the global Win32 clipboard lock.
-    let source_app = if let Some(info) = resolve_source_app() {
-        if is_app_excluded(&info.exe_name, excluded_apps) {
+    for _attempt in 0..MAX_SEQUENCE_RETRIES {
+        if pause_flag.load(Ordering::Acquire) {
             return None;
         }
-        info
-    } else {
-        unknown_source_app()?
-    };
+        if last_handled_sequence.get() == Some(seq) {
+            return None;
+        }
+        if suppressor.should_ignore(seq) {
+            last_handled_sequence.set(Some(seq));
+            return None;
+        }
 
-    let clipboard = open_clipboard()?;
+        // Resolve both clipboard owner and foreground window (which may read PE version resources
+        // from disk) and check excluded_apps strictly BEFORE acquiring the global clipboard lock.
+        let (owner, foreground) = resolve_source_candidates();
+        let excluded = owner
+            .as_ref()
+            .is_some_and(|info| is_app_excluded(&info.exe_name, excluded_apps))
+            || foreground
+                .as_ref()
+                .is_some_and(|info| is_app_excluded(&info.exe_name, excluded_apps));
+        if excluded {
+            last_handled_sequence.set(Some(seq));
+            return None;
+        }
+        let source_app = owner.or(foreground).or_else(unknown_source_app)?;
 
-    // Check privacy markers strictly BEFORE reading any content payload.
-    let privacy = read_privacy(&clipboard);
-    if is_privacy_excluded(privacy) {
-        return None;
+        let clipboard = open_clipboard()?;
+
+        // Re-check clipboard sequence immediately after acquiring the lock. If another app
+        // (for example, an excluded password manager) overwrote the clipboard while we waited,
+        // drop the lock and re-evaluate suppression + source-app exclusion for the new sequence.
+        let post_open_seq = read_post_open_sequence(&clipboard);
+        if post_open_seq != seq {
+            drop(clipboard);
+            seq = post_open_seq;
+            continue;
+        }
+
+        // Check privacy markers strictly BEFORE reading any content payload.
+        let privacy = read_privacy(&clipboard);
+        if is_privacy_excluded(privacy) {
+            last_handled_sequence.set(Some(seq));
+            return None;
+        }
+
+        let capture = read_capture(&clipboard);
+        // Release the global clipboard lock before decoding PNG/DIB payloads.
+        drop(clipboard);
+        last_handled_sequence.set(Some(seq));
+        return Some((source_app, capture));
     }
 
-    let capture = read_capture(&clipboard);
-    // Release the global clipboard lock before decoding PNG/DIB payloads.
-    drop(clipboard);
-    Some((source_app, capture))
+    // Clipboard kept mutating across all bounded retries; drop cleanly rather than capturing
+    // content paired with stale source-application metadata.
+    None
 }
 
 fn handle_clipboard_update(hwnd: HWND, state: &WatcherState) {
@@ -319,9 +335,14 @@ fn handle_clipboard_update(hwnd: HWND, state: &WatcherState) {
         &state.pause_flag,
         &state.suppressor,
         &excluded_snapshot,
+        &state.last_handled_sequence,
         seq,
-        || state.app_info.source_app(None).ok().flatten(),
+        || state.app_info.source_app_candidates(),
         || open_clipboard_with_retry(Some(hwnd)).ok(),
+        |_clipboard| {
+            // SAFETY: GetClipboardSequenceNumber has no preconditions or pointer arguments.
+            unsafe { GetClipboardSequenceNumber() }
+        },
         |clipboard| read_privacy_flags(state.formats, clipboard),
         |clipboard| read_raw_capture(state.formats, clipboard),
     ) else {

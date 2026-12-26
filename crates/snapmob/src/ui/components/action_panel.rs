@@ -1,15 +1,18 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, ClickEvent, Entity, FontWeight, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    Styled, Window, div, prelude::*, px,
+    App, ClickEvent, Entity, FontWeight, IntoElement, MouseDownEvent, ParentElement, Styled,
+    Window, div, prelude::*, px,
 };
 use gpui_component::input::{Input, InputState};
-use snapmob_core::domain::{ClipItem, ContentType};
+use snapmob_core::domain::ContentType;
 
 use crate::ui::{
     assets::{UiIcon, render_icon},
-    components::footer_bar::keycap,
+    components::{
+        footer_bar::keycap,
+        overlay_backdrop::{guard_overlay_card, render_overlay_backdrop},
+    },
     theme::ThemePalette,
 };
 
@@ -69,9 +72,14 @@ impl ActionDescriptor {
     }
 }
 
-/// Builds the context-aware Action Panel command list for `item` per Spec Section 5.5.
+/// Builds the context-aware Action Panel command list synchronously from list metadata
+/// per Spec Section 5.5.
 #[must_use]
-pub fn build_context_actions(item: &ClipItem, active_app_name: &str) -> Vec<ActionDescriptor> {
+pub fn build_context_actions(
+    content_type: ContentType,
+    is_pinned: bool,
+    active_app_name: &str,
+) -> Vec<ActionDescriptor> {
     let paste_label = if active_app_name.trim().is_empty() {
         "Paste".to_owned()
     } else {
@@ -92,7 +100,7 @@ pub fn build_context_actions(item: &ClipItem, active_app_name: &str) -> Vec<Acti
         Some("Ctrl+Enter"),
     ));
 
-    match item.content_type {
+    match content_type {
         ContentType::File => {
             actions.push(ActionDescriptor::standard(
                 ActionKind::PasteFilePaths,
@@ -118,7 +126,7 @@ pub fn build_context_actions(item: &ClipItem, active_app_name: &str) -> Vec<Acti
         ContentType::Text | ContentType::Image | ContentType::Email | ContentType::Color => {}
     }
 
-    let pin_label = if item.is_pinned {
+    let pin_label = if is_pinned {
         "Unpin Entry"
     } else {
         "Pin Entry"
@@ -224,36 +232,60 @@ fn is_word_start(hay: &[char], idx: usize) -> bool {
 }
 
 fn word_boundary_subsequence_score(hay: &[char], pat: &[char]) -> Option<i32> {
-    fn search(
-        hay: &[char],
-        pat: &[char],
-        hay_idx: usize,
-        pat_idx: usize,
-        prev_match: Option<usize>,
-    ) -> Option<i32> {
-        if pat_idx == pat.len() {
-            return Some(0);
-        }
-        let mut best: Option<i32> = None;
-        for idx in hay_idx..hay.len() {
-            if hay[idx] != pat[pat_idx] {
-                continue;
-            }
-            let is_contiguous = prev_match.is_some_and(|prev| idx == prev + 1);
-            let at_word_start = is_word_start(hay, idx);
-            if !is_contiguous && !at_word_start {
-                continue;
-            }
-            if let Some(rest) = search(hay, pat, idx + 1, pat_idx + 1, Some(idx)) {
-                let step = if is_contiguous { 18 } else { 14 };
-                let total = step + rest;
-                best = Some(best.map_or(total, |curr| curr.max(total)));
-            }
-        }
-        best
+    if pat.is_empty() {
+        return Some(0);
+    }
+    if pat.len() > hay.len() {
+        return None;
     }
 
-    search(hay, pat, 0, 0, None)
+    let word_starts: Vec<bool> = (0..hay.len()).map(|i| is_word_start(hay, i)).collect();
+    let mut prev_dp: Vec<Option<i32>> = hay
+        .iter()
+        .enumerate()
+        .map(|(i, &ch)| (ch == pat[0] && word_starts[i]).then_some(14))
+        .collect();
+    if !prev_dp.iter().any(Option::is_some) {
+        return None;
+    }
+    let mut curr_dp: Vec<Option<i32>> = vec![None; hay.len()];
+
+    for &pat_ch in &pat[1..] {
+        curr_dp.fill(None);
+        let mut best_before: Option<i32> = None;
+        let mut any_match = false;
+
+        for i in 0..hay.len() {
+            if hay[i] == pat_ch {
+                let mut best_here: Option<i32> = None;
+                if i > 0
+                    && let Some(prev_score) = prev_dp[i - 1]
+                {
+                    best_here = Some(prev_score.saturating_add(18));
+                }
+                if word_starts[i]
+                    && let Some(prior_score) = best_before
+                {
+                    let boundary = prior_score.saturating_add(14);
+                    best_here = Some(best_here.map_or(boundary, |cur| cur.max(boundary)));
+                }
+                if best_here.is_some() {
+                    any_match = true;
+                    curr_dp[i] = best_here;
+                }
+            }
+            if let Some(prev_score) = prev_dp[i] {
+                best_before = Some(best_before.map_or(prev_score, |cur| cur.max(prev_score)));
+            }
+        }
+
+        if !any_match {
+            return None;
+        }
+        std::mem::swap(&mut prev_dp, &mut curr_dp);
+    }
+
+    prev_dp.into_iter().flatten().max()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -341,63 +373,46 @@ pub fn render_action_panel(
             .into_any_element()
     };
 
-    let dismiss_left = Rc::new(on_dismiss);
-    let dismiss_right = Rc::clone(&dismiss_left);
+    let popover = guard_overlay_card(
+        div()
+            .id("action-panel-popover")
+            .absolute()
+            .bottom(px(42.0))
+            .right(px(12.0))
+            .w(px(300.0))
+            .rounded(px(9.0))
+            .bg(palette.surface_overlay)
+            .border_1()
+            .border_color(palette.border)
+            .shadow_lg()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(list_body)
+            .child(div().h(px(1.0)).w_full().bg(palette.border))
+            .child(
+                div()
+                    .h(px(36.0))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .bg(palette.surface)
+                    .child(div().pl_1().flex().items_center().child(render_icon(
+                        UiIcon::Search,
+                        13.0,
+                        palette.text_muted,
+                    )))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(filter_input).appearance(false).bordered(false)),
+                    ),
+            ),
+    );
 
-    div()
-        .id("action-panel-backdrop")
-        .absolute()
-        .inset_0()
-        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-            dismiss_left(event, window, cx);
-        })
-        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
-            dismiss_right(event, window, cx);
-        })
-        .child(
-            div()
-                .id("action-panel-popover")
-                .absolute()
-                .bottom(px(42.0))
-                .right(px(12.0))
-                .w(px(300.0))
-                .rounded(px(9.0))
-                .bg(palette.surface_overlay)
-                .border_1()
-                .border_color(palette.border)
-                .shadow_lg()
-                .overflow_hidden()
-                .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
-                    cx.stop_propagation();
-                })
-                .on_mouse_down(MouseButton::Right, |_event, _window, cx| {
-                    cx.stop_propagation();
-                })
-                .flex()
-                .flex_col()
-                .child(list_body)
-                .child(div().h(px(1.0)).w_full().bg(palette.border))
-                .child(
-                    div()
-                        .h(px(36.0))
-                        .px_2()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .bg(palette.surface)
-                        .child(div().pl_1().flex().items_center().child(render_icon(
-                            UiIcon::Search,
-                            13.0,
-                            palette.text_muted,
-                        )))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(filter_input).appearance(false).bordered(false)),
-                        ),
-                ),
-        )
+    render_overlay_backdrop("action-panel-backdrop", on_dismiss, popover)
 }
 
 fn render_action_row(
@@ -469,47 +484,50 @@ fn render_action_row(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use snapmob_core::domain::ContentType;
 
-    use snapmob_core::domain::{
-        ClipId, ClipItem, ClipPayload, ContentHash, ContentType, ExeName, HttpUrl, SourceAppInfo,
+    use super::{
+        ActionDescriptor, ActionKind, build_context_actions, build_empty_context_actions,
+        filter_actions, is_word_start, word_boundary_subsequence_score,
     };
+    use crate::ui::assets::UiIcon;
 
-    use super::{ActionKind, build_context_actions, filter_actions};
-
-    fn source_app() -> SourceAppInfo {
-        SourceAppInfo {
-            exe_name: ExeName::parse("wt.exe").expect("valid exe"),
-            display_name: "Windows Terminal".to_owned(),
-            exe_path: None,
-            icon_key: None,
+    fn recursive_reference_score(hay: &[char], pat: &[char]) -> Option<i32> {
+        fn search(
+            hay: &[char],
+            pat: &[char],
+            hay_idx: usize,
+            pat_idx: usize,
+            prev_match: Option<usize>,
+        ) -> Option<i32> {
+            if pat_idx == pat.len() {
+                return Some(0);
+            }
+            let mut best: Option<i32> = None;
+            for idx in hay_idx..hay.len() {
+                if hay[idx] != pat[pat_idx] {
+                    continue;
+                }
+                let is_contiguous = prev_match.is_some_and(|prev| idx == prev + 1);
+                let at_word_start = is_word_start(hay, idx);
+                if !is_contiguous && !at_word_start {
+                    continue;
+                }
+                if let Some(rest) = search(hay, pat, idx + 1, pat_idx + 1, Some(idx)) {
+                    let step = if is_contiguous { 18 } else { 14 };
+                    let total = step + rest;
+                    best = Some(best.map_or(total, |curr| curr.max(total)));
+                }
+            }
+            best
         }
-    }
 
-    fn make_item(content_type: ContentType, payload: ClipPayload, is_pinned: bool) -> ClipItem {
-        ClipItem {
-            id: ClipId::new(1).expect("positive id"),
-            content_hash: ContentHash::new([1u8; 32]),
-            content_type,
-            payload,
-            source_app: source_app(),
-            is_pinned,
-            times_copied: 1,
-            first_copied_at: 1_700_000_000_000,
-            last_copied_at: 1_700_000_000_000,
-        }
+        search(hay, pat, 0, 0, None)
     }
 
     #[test]
-    fn test_context_actions_match_content_type() {
-        let link_item = make_item(
-            ContentType::Link,
-            ClipPayload::Link {
-                url: HttpUrl::parse("https://docs.rs/gpui").expect("valid url"),
-            },
-            false,
-        );
-        let link_actions = build_context_actions(&link_item, "Windows Terminal");
+    fn test_context_actions_match_all_content_types_and_pin_state() {
+        let link_actions = build_context_actions(ContentType::Link, false, "Windows Terminal");
         assert!(
             link_actions
                 .iter()
@@ -528,15 +546,7 @@ mod tests {
         assert_eq!(link_actions[0].label, "Paste to Windows Terminal");
         assert_eq!(link_actions[0].shortcut, Some("Enter"));
 
-        let file_item = make_item(
-            ContentType::File,
-            ClipPayload::File {
-                paths: vec![PathBuf::from(r"C:\Temp\spec.md")],
-                total_size: Some(42),
-            },
-            false,
-        );
-        let file_actions = build_context_actions(&file_item, "VS Code");
+        let file_actions = build_context_actions(ContentType::File, false, "VS Code");
         assert!(file_actions.iter().any(|a| {
             a.kind == ActionKind::PasteFilePaths
                 && a.label == "Paste File Paths"
@@ -551,65 +561,63 @@ mod tests {
                 .any(|a| a.kind == ActionKind::OpenInBrowser)
         );
 
-        let unpinned_text = make_item(
+        for plain_type in [
             ContentType::Text,
-            ClipPayload::Text {
-                text: "hello".to_owned(),
-                char_count: 5,
-                word_count: 1,
-            },
-            false,
-        );
-        let unpinned_actions = build_context_actions(&unpinned_text, "Notepad");
-        assert!(unpinned_actions.iter().any(|a| {
-            a.kind == ActionKind::TogglePin
-                && a.label == "Pin Entry"
-                && a.shortcut == Some("Ctrl+Shift+P")
-        }));
-        assert!(unpinned_actions.iter().any(|a| {
-            a.kind == ActionKind::DeleteEntry
-                && a.label == "Delete Entry"
-                && a.shortcut == Some("Ctrl+Delete")
-        }));
-        assert!(unpinned_actions.iter().any(|a| {
-            a.kind == ActionKind::DeleteAllEntries
-                && a.label == "Delete All Entries"
-                && a.shortcut == Some("Ctrl+Shift+Delete")
-        }));
-        assert!(unpinned_actions.iter().any(|a| {
-            a.kind == ActionKind::OpenSettings
-                && a.label == "Settings..."
-                && a.shortcut == Some("Ctrl+,")
-        }));
+            ContentType::Image,
+            ContentType::Email,
+            ContentType::Color,
+        ] {
+            let unpinned = build_context_actions(plain_type, false, "Notepad");
+            assert_eq!(unpinned.len(), 6, "unexpected count for {plain_type:?}");
+            assert!(!unpinned.iter().any(|a| matches!(
+                a.kind,
+                ActionKind::PasteFilePaths
+                    | ActionKind::RevealInExplorer
+                    | ActionKind::OpenInBrowser
+            )));
+            assert!(unpinned.iter().any(|a| {
+                a.kind == ActionKind::TogglePin
+                    && a.label == "Pin Entry"
+                    && a.shortcut == Some("Ctrl+Shift+P")
+            }));
+            assert!(unpinned.iter().any(|a| {
+                a.kind == ActionKind::DeleteEntry
+                    && a.label == "Delete Entry"
+                    && a.shortcut == Some("Ctrl+Delete")
+            }));
+            assert!(unpinned.iter().any(|a| {
+                a.kind == ActionKind::DeleteAllEntries
+                    && a.label == "Delete All Entries"
+                    && a.shortcut == Some("Ctrl+Shift+Delete")
+            }));
+            assert!(unpinned.iter().any(|a| {
+                a.kind == ActionKind::OpenSettings
+                    && a.label == "Settings..."
+                    && a.shortcut == Some("Ctrl+,")
+            }));
 
-        let pinned_text = make_item(
-            ContentType::Text,
-            ClipPayload::Text {
-                text: "pinned".to_owned(),
-                char_count: 6,
-                word_count: 1,
-            },
-            true,
-        );
-        let pinned_actions = build_context_actions(&pinned_text, "Notepad");
-        assert!(pinned_actions.iter().any(|a| {
-            a.kind == ActionKind::TogglePin
-                && a.label == "Unpin Entry"
-                && a.shortcut == Some("Ctrl+Shift+P")
-        }));
+            let pinned = build_context_actions(plain_type, true, "   ");
+            assert_eq!(pinned[0].label, "Paste");
+            assert!(pinned.iter().any(|a| {
+                a.kind == ActionKind::TogglePin
+                    && a.label == "Unpin Entry"
+                    && a.shortcut == Some("Ctrl+Shift+P")
+            }));
+        }
+
+        let empty_with_items = build_empty_context_actions(true);
+        assert_eq!(empty_with_items.len(), 2);
+        assert_eq!(empty_with_items[0].kind, ActionKind::DeleteAllEntries);
+        assert_eq!(empty_with_items[1].kind, ActionKind::OpenSettings);
+
+        let empty_without_items = build_empty_context_actions(false);
+        assert_eq!(empty_without_items.len(), 1);
+        assert_eq!(empty_without_items[0].kind, ActionKind::OpenSettings);
     }
 
     #[test]
     fn test_action_panel_fuzzy_filter() {
-        let file_item = make_item(
-            ContentType::File,
-            ClipPayload::File {
-                paths: vec![PathBuf::from(r"C:\Temp\spec.md")],
-                total_size: Some(42),
-            },
-            false,
-        );
-        let actions = build_context_actions(&file_item, "Windows Terminal");
+        let actions = build_context_actions(ContentType::File, false, "Windows Terminal");
 
         let pin_matches = filter_actions(&actions, "pin");
         assert!(
@@ -621,16 +629,10 @@ mod tests {
             "expected 'pin' to avoid unrelated actions, got {pin_matches:?}"
         );
 
-        let pinned_item = make_item(
-            ContentType::Text,
-            ClipPayload::Text {
-                text: "pinned".to_owned(),
-                char_count: 6,
-                word_count: 1,
-            },
-            true,
+        let unpin_matches = filter_actions(
+            &build_context_actions(ContentType::Text, true, "Notepad"),
+            "pin",
         );
-        let unpin_matches = filter_actions(&build_context_actions(&pinned_item, "Notepad"), "pin");
         assert!(unpin_matches.iter().any(|a| a.label == "Unpin Entry"));
 
         let expl_matches = filter_actions(&actions, "expl");
@@ -640,5 +642,67 @@ mod tests {
         let acronym_matches = filter_actions(&actions, "revex");
         assert_eq!(acronym_matches.len(), 1);
         assert_eq!(acronym_matches[0].label, "Reveal in Explorer");
+    }
+
+    #[test]
+    fn test_word_boundary_dp_matches_reference_scoring_semantics() {
+        let cases = [
+            ("reveal in explorer", "revex"),
+            ("a b ab", "ab"),
+            ("a-b a b", "a-b"),
+            ("-a -a", "-a"),
+            ("paste to alpha beta gamma", "ptabg"),
+            ("copy to clipboard", "ctc"),
+            ("copy to clipboard", "copc"),
+            ("delete all entries", "dae"),
+            ("delete all entries", "xyz"),
+            ("ba", "a"),
+            ("b a", "a"),
+            ("a b c d", ""),
+            ("short", "toolongpattern"),
+        ];
+
+        for (hay_str, pat_str) in cases {
+            let hay: Vec<char> = hay_str.chars().collect();
+            let pat: Vec<char> = pat_str.chars().collect();
+            assert_eq!(
+                word_boundary_subsequence_score(&hay, &pat),
+                recursive_reference_score(&hay, &pat),
+                "DP diverged from reference on hay={hay_str:?}, pat={pat_str:?}"
+            );
+        }
+
+        // Single-character patterns only match at word starts.
+        assert_eq!(word_boundary_subsequence_score(&['b', 'a'], &['a']), None);
+        assert_eq!(
+            word_boundary_subsequence_score(&['b', ' ', 'a'], &['a']),
+            Some(14)
+        );
+
+        // Contiguous match (+18) strictly beats separated word-start match (+14).
+        let contiguous: Vec<char> = "ab x".chars().collect();
+        let separated: Vec<char> = "a b".chars().collect();
+        let pat: Vec<char> = "ab".chars().collect();
+        assert_eq!(word_boundary_subsequence_score(&contiguous, &pat), Some(32));
+        assert_eq!(word_boundary_subsequence_score(&separated, &pat), Some(28));
+    }
+
+    #[test]
+    fn test_filter_actions_handles_adversarial_repeated_words_in_linear_dp() {
+        let repeated = format!("Paste to {}", vec!["a"; 30].join(" "));
+        let actions = vec![ActionDescriptor::standard(
+            ActionKind::PasteDefault,
+            UiIcon::Paste,
+            repeated,
+            Some("Enter"),
+        )];
+
+        // Trailing mismatch forces full DP sweep; exponential recursion would hang here.
+        let misses = filter_actions(&actions, "aaaaaaaaaaaaaaaz");
+        assert_eq!(misses, Vec::new());
+
+        let hits = filter_actions(&actions, "aaaaaaaaaaaaaaa");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].kind, ActionKind::PasteDefault);
     }
 }

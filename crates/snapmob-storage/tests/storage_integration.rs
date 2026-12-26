@@ -6,18 +6,17 @@ use std::sync::Arc;
 
 use rusqlite::Connection;
 use snapmob_core::domain::{
-    BlobId, ClipItem, ClipPayload, ContentHash, EmailAddress, ExeName, HttpUrl, RgbaImage,
-    SourceAppInfo,
+    BlobId, ClipItem, ClipPayload, ColorValue, ContentHash, EmailAddress, ExeName, HttpUrl,
+    RgbaImage, SourceAppInfo,
 };
-use snapmob_core::ports::DeleteAllScope;
 use snapmob_core::ports::{
-    BlobStore, BlobWrite, HistoryRepository, IconCache, InsertError, NewClip, SecretStore,
-    SecretStoreError, StoredImage,
+    BlobStore, BlobWrite, CachedLinkPage, DeleteAllScope, HistoryRepository, IconCache,
+    InsertError, LinkPreviewCache, NewClip, SecretStore, SecretStoreError, StoredImage, Zeroizing,
 };
 use snapmob_core::services::ClipboardService;
 use snapmob_storage::{
-    CachedLinkPage, CryptoBox, DiskIconCache, DiskLinkPreviewCache, OpenedStorage, StorageError,
-    StorageRecovery, THUMB_SIDE, build_cover_thumbnail, open_or_recover_storage,
+    CryptoBox, DiskIconCache, DiskLinkPreviewCache, OpenedStorage, StorageError, StorageRecovery,
+    THUMB_SIDE, build_cover_thumbnail, open_or_recover_storage,
 };
 use tempfile::TempDir;
 
@@ -41,14 +40,16 @@ impl SecretStore for FakeSecretStore {
             .collect())
     }
 
-    fn unprotect(&self, protected: &[u8]) -> Result<Vec<u8>, SecretStoreError> {
+    fn unprotect(&self, protected: &[u8]) -> Result<Zeroizing<Vec<u8>>, SecretStoreError> {
         if let Some(kind) = self.unprotect_error {
             return Err(SecretStoreError::Backend(Box::new(io::Error::from(kind))));
         }
         let body = protected.strip_prefix(b"fake:").ok_or_else(|| {
             SecretStoreError::UnusableKey(Box::new(io::Error::from(io::ErrorKind::InvalidData)))
         })?;
-        Ok(body.iter().map(|byte| byte ^ 0xa5).collect())
+        Ok(Zeroizing::new(
+            body.iter().map(|byte| byte ^ 0xa5).collect(),
+        ))
     }
 }
 
@@ -108,15 +109,8 @@ fn image_payload(id: &BlobId) -> ClipPayload {
 }
 
 fn assert_item(actual: &ClipItem, expected: &ClipItem) {
-    assert_eq!(actual.id, expected.id);
-    assert_eq!(actual.content_hash, expected.content_hash);
-    assert_eq!(actual.content_type, expected.content_type);
-    assert_eq!(actual.payload, expected.payload);
-    assert_eq!(actual.source_app, expected.source_app);
-    assert_eq!(actual.is_pinned, expected.is_pinned);
-    assert_eq!(actual.times_copied, expected.times_copied);
-    assert_eq!(actual.first_copied_at, expected.first_copied_at);
-    assert_eq!(actual.last_copied_at, expected.last_copied_at);
+    assert_eq!(actual, expected);
+    assert_eq!(actual.content_type(), expected.content_type());
 }
 
 #[test]
@@ -127,11 +121,14 @@ fn test_aead_roundtrip_and_tamper_detection() -> TestResult {
     let crypto = CryptoBox::open_or_init(&path, &protector)?;
     let mut encrypted = crypto.encrypt(b"sample-id", SECRET.as_bytes())?;
     assert_ne!(encrypted, crypto.encrypt(b"sample-id", SECRET.as_bytes())?);
-    assert_eq!(crypto.decrypt(b"sample-id", &encrypted)?, SECRET.as_bytes());
+    assert_eq!(
+        crypto.decrypt(b"sample-id", &encrypted)?.as_slice(),
+        SECRET.as_bytes()
+    );
     let reopened = CryptoBox::open_or_init(&path, &protector)?;
     assert_eq!(crypto.hmac_key(), reopened.hmac_key());
     assert_eq!(
-        reopened.decrypt(b"sample-id", &encrypted)?,
+        reopened.decrypt(b"sample-id", &encrypted)?.as_slice(),
         SECRET.as_bytes()
     );
     assert!(matches!(
@@ -169,10 +166,7 @@ fn test_sqlite_encrypted_payload_and_migrations() -> TestResult {
         ClipPayload::Email {
             address: EmailAddress::parse(" A@example.com ")?,
         },
-        ClipPayload::Color {
-            raw: "\t#00ff00 ".into(),
-            rgba: [0, 255, 0, 255],
-        },
+        ClipPayload::Color(ColorValue::parse("\t#00ff00 ")?),
         image_payload(&BlobId::new("fake-image")?),
         ClipPayload::File {
             paths: vec![native_path(), "second".into()],
@@ -392,6 +386,8 @@ fn an_inconsistent_blob_reference_does_not_produce_a_sweep_set() -> TestResult {
     let shared = store.repo.insert(new_clip(2, image_payload(&actual))?)?;
     let unrelated = store.repo.insert(new_clip(3, text("unrelated"))?)?;
     let conn = Connection::open(root.path().join("history.db"))?;
+
+    // Full startup sweep scan fails when any row's blob_id disagrees with its authenticated payload.
     conn.execute(
         "UPDATE clip_items SET blob_id = 'different-but-valid' WHERE id = ?1",
         [item.id.value()],
@@ -404,16 +400,52 @@ fn an_inconsistent_blob_reference_does_not_produce_a_sweep_set() -> TestResult {
         store.repo.delete(&[unrelated.id])?[0].unreferenced_blob,
         None
     );
-    assert!(store.repo.delete(&[shared.id]).is_err());
     assert!(store.repo.delete(&[item.id]).is_err());
+
+    // Tampering the ciphertext of a row still indexed under `actual` blocks deleting `shared`.
     conn.execute(
-        "UPDATE clip_items SET blob_id = NULL, content_type = 0 WHERE id = ?1",
-        [item.id.value()],
+        "UPDATE clip_items SET blob_id = ?1, payload_ciphertext = X'deadbeef' WHERE id = ?2",
+        rusqlite::params![actual.as_str(), item.id.value()],
     )?;
-    assert!(store.repo.delete(&[shared.id]).is_err());
+    assert!(matches!(
+        store.repo.referenced_blob_ids(),
+        Err(StorageError::CiphertextTampered)
+    ));
+    assert!(matches!(
+        store.repo.delete(&[shared.id]),
+        Err(StorageError::CiphertextTampered)
+    ));
     let retained: i64 = conn.query_row("SELECT count(*) FROM clip_items", [], |row| row.get(0))?;
     assert_eq!(retained, 2);
     assert_eq!(store.blobs.read(&actual)?, pixels);
+    Ok(())
+}
+
+#[test]
+fn indexed_delete_preserves_shared_blob_and_ignores_unrelated_tampered_row() -> TestResult {
+    let root = TempDir::new()?;
+    let mut store = open(root.path())?;
+    let blob = BlobId::new("shared-indexed")?;
+    let first = store.repo.insert(new_clip(1, image_payload(&blob))?)?;
+    let second = store.repo.insert(new_clip(2, image_payload(&blob))?)?;
+    let unrelated = store.repo.insert(new_clip(3, text("unrelated-tamper"))?)?;
+
+    // Corrupt an unrelated text row so a full-table scan would fail, while indexed delete succeeds.
+    let conn = Connection::open(root.path().join("history.db"))?;
+    conn.execute(
+        "UPDATE clip_items SET payload_ciphertext = X'00112233' WHERE id = ?1",
+        [unrelated.id.value()],
+    )?;
+
+    // Deleting `first` still sees valid `second` via clip_items_blob and preserves `blob`.
+    let del_first = store.repo.delete(&[first.id])?;
+    assert_eq!(del_first.len(), 1);
+    assert_eq!(del_first[0].unreferenced_blob, None);
+
+    // Deleting `second` releases `blob` once no valid rows reference it.
+    let del_second = store.repo.delete(&[second.id])?;
+    assert_eq!(del_second.len(), 1);
+    assert_eq!(del_second[0].unreferenced_blob, Some(blob));
     Ok(())
 }
 
@@ -951,18 +983,99 @@ fn previews_evict_by_bytes_and_blob_ciphertext_does_not_move_between_ids() -> Te
 }
 
 #[test]
-fn disk_icon_cache_roundtrips_under_a_safe_path() -> TestResult {
+fn disk_icon_cache_roundtrips_encrypted_with_keyed_names_eviction_and_legacy_purge() -> TestResult {
     let root = TempDir::new()?;
     let dir = root.path().join("icons");
-    let mut cache = DiskIconCache::new(dir.clone());
+    fs::create_dir_all(&dir)?;
+    let legacy_png = dir.join("legacy-plaintext.png");
+    fs::write(&legacy_png, b"\x89PNG\r\n\x1a\nlegacy")?;
+
+    let crypto1 = Arc::new(CryptoBox::open_or_init(
+        &root.path().join("key1.key"),
+        &FakeSecretStore::default(),
+    )?);
+    let crypto2 = Arc::new(CryptoBox::open_or_init(
+        &root.path().join("key2.key"),
+        &FakeSecretStore::default(),
+    )?);
+
+    let mut cache = DiskIconCache::new(dir.clone(), Arc::clone(&crypto1));
+    assert!(
+        !legacy_png.exists(),
+        "legacy plaintext icon PNG must be purged on init"
+    );
+
     let pixels = RgbaImage::new(32, 32, vec![230; 4096])?;
     let key = "../never-a-file-name";
     assert_eq!(cache.read(key)?, None);
     cache.write(key, &pixels)?;
     assert_eq!(cache.read(key)?, Some(pixels.clone()));
-    assert_eq!(DiskIconCache::new(dir.clone()).read(key)?, Some(pixels));
-    assert_eq!(fs::read_dir(dir)?.count(), 1);
+    assert_eq!(
+        DiskIconCache::new(dir.clone(), Arc::clone(&crypto1)).read(key)?,
+        Some(pixels.clone())
+    );
     assert!(!root.path().join("never-a-file-name.png").exists());
+
+    // Stored icon is ciphertext under v2/*.enc with no PNG magic bytes.
+    let v2_dir = dir.join("v2");
+    let enc_files: Vec<_> = fs::read_dir(&v2_dir)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(enc_files.len(), 1);
+    let enc_path = &enc_files[0];
+    assert_eq!(enc_path.extension().and_then(|s| s.to_str()), Some("enc"));
+    let raw_bytes = fs::read(enc_path)?;
+    assert!(
+        !raw_bytes
+            .windows(8)
+            .any(|window| window == b"\x89PNG\r\n\x1a\n"),
+        "cached icon file must not contain plaintext PNG magic"
+    );
+
+    // Different CryptoBox key produces a distinct HMAC filename.
+    let dir2 = root.path().join("icons-key2");
+    let mut cache2 = DiskIconCache::new(dir2.clone(), Arc::clone(&crypto2));
+    cache2.write(key, &pixels)?;
+    let enc_name_1 = enc_path.file_name().ok_or("name1")?;
+    let enc_name_2 = fs::read_dir(dir2.join("v2"))?
+        .next()
+        .ok_or("entry2")??
+        .file_name();
+    assert_ne!(enc_name_1, enc_name_2);
+
+    // Tampered ciphertext is rejected on fresh read.
+    let mut tampered = raw_bytes.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0xff;
+    fs::write(enc_path, tampered)?;
+    assert!(matches!(
+        DiskIconCache::new(dir.clone(), Arc::clone(&crypto1)).read(key),
+        Err(StorageError::CiphertextTampered)
+    ));
+    fs::write(enc_path, raw_bytes)?;
+
+    // Clear removes memory & disk, and write-after-clear roundtrips cleanly.
+    cache.clear()?;
+    assert_eq!(cache.read(key)?, None);
+    assert!(!dir.exists());
+    cache.clear()?;
+    cache.write(key, &pixels)?;
+    assert_eq!(
+        DiskIconCache::new(dir.clone(), Arc::clone(&crypto1)).read(key)?,
+        Some(pixels.clone())
+    );
+
+    // Disk eviction enforces <= 128 encrypted icon files.
+    for idx in 0..135 {
+        cache.write(&format!("app-{idx}.exe"), &pixels)?;
+    }
+    let final_count = fs::read_dir(&v2_dir)?.filter_map(Result::ok).count();
+    assert!(
+        final_count <= 128,
+        "expected <=128 icon files on disk, got {final_count}"
+    );
+    assert!(cache.read("app-134.exe")?.is_some());
     Ok(())
 }
 
@@ -984,8 +1097,10 @@ fn cover_thumbnail_center_crops_and_handles_small_images() -> TestResult {
     assert!(
         thumb
             .rgba()
-            .chunks_exact(4)
-            .all(|px| px == [0, 200, 0, 255])
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| *px == [0, 200, 0, 255])
     );
 
     // 1x1 and 4x4 small images upscale cleanly to 48x48.
@@ -995,8 +1110,10 @@ fn cover_thumbnail_center_crops_and_handles_small_images() -> TestResult {
     assert!(
         up_one
             .rgba()
-            .chunks_exact(4)
-            .all(|px| px == [10, 20, 30, 255])
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| *px == [10, 20, 30, 255])
     );
 
     let small = RgbaImage::new(4, 4, vec![42; 4 * 4 * 4])?;
@@ -1008,8 +1125,10 @@ fn cover_thumbnail_center_crops_and_handles_small_images() -> TestResult {
     assert!(
         up_small
             .rgba()
-            .chunks_exact(4)
-            .all(|px| px == [42, 42, 42, 42])
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| *px == [42, 42, 42, 42])
     );
 
     assert!(matches!(
@@ -1104,10 +1223,14 @@ fn encrypted_thumbnails_support_fresh_write_legacy_fallback_delete_and_sweep() -
 }
 
 #[test]
-fn disk_link_preview_cache_roundtrips_favicons_pages_and_clear() -> TestResult {
+fn disk_link_preview_cache_roundtrips_encrypted_favicons_pages_and_clear() -> TestResult {
     let root = TempDir::new()?;
     let cache_dir = root.path().join("link_previews");
-    let cache = DiskLinkPreviewCache::new(cache_dir.clone());
+    let crypto = Arc::new(CryptoBox::open_or_init(
+        &root.path().join("master.key"),
+        &FakeSecretStore::default(),
+    )?);
+    let cache = DiskLinkPreviewCache::new(cache_dir.clone(), Arc::clone(&crypto));
 
     // Favicon roundtrip (memory + reload from disk + case-insensitive host).
     let icon = RgbaImage::new(32, 32, vec![180; 32 * 32 * 4])?;
@@ -1115,7 +1238,8 @@ fn disk_link_preview_cache_roundtrips_favicons_pages_and_clear() -> TestResult {
     cache.write_favicon("Example.COM", &icon)?;
     assert_eq!(cache.read_favicon("example.com")?, Some(icon.clone()));
     assert_eq!(
-        DiskLinkPreviewCache::new(cache_dir.clone()).read_favicon("example.com")?,
+        DiskLinkPreviewCache::new(cache_dir.clone(), Arc::clone(&crypto))
+            .read_favicon("example.com")?,
         Some(icon)
     );
     let bad_icon = RgbaImage::new(16, 16, vec![1; 16 * 16 * 4])?;
@@ -1124,12 +1248,12 @@ fn disk_link_preview_cache_roundtrips_favicons_pages_and_clear() -> TestResult {
         Err(StorageError::InvalidImage)
     ));
 
-    // Page + OG image roundtrip (memory + fresh reload from disk).
+    // Page + OG image roundtrip stored as ONE encrypted .enc envelope.
     let url = "https://example.com/articles/rust";
     let og_image = RgbaImage::new(320, 180, vec![90; 320 * 180 * 4])?;
     let page = CachedLinkPage {
-        title: Some("Rust Article".to_owned()),
-        description: Some("Systems programming".to_owned()),
+        title: Some("Confidential Rust Article Title".to_owned()),
+        description: Some("Private systems programming description".to_owned()),
         og_image: Some(og_image),
     };
     assert_eq!(cache.read_page(url)?, None);
@@ -1139,21 +1263,23 @@ fn disk_link_preview_cache_roundtrips_favicons_pages_and_clear() -> TestResult {
     assert_eq!(hit_first.as_ref(), &page);
     assert!(Arc::ptr_eq(&hit_first, &hit_second));
     assert_eq!(
-        DiskLinkPreviewCache::new(cache_dir.clone())
+        DiskLinkPreviewCache::new(cache_dir.clone(), Arc::clone(&crypto))
             .read_page(url)?
             .as_deref(),
         Some(&page)
     );
 
-    // Overwriting page without OG image clears stale .png on disk.
+    // Overwriting page without OG image atomically replaces the single .enc file.
+    let pages_dir = cache_dir.join("v2").join("pages");
     let no_img_page = CachedLinkPage {
         title: Some("Updated Title".to_owned()),
         description: None,
         og_image: None,
     };
     cache.write_page(url, &no_img_page)?;
+    assert_eq!(fs::read_dir(&pages_dir)?.filter_map(Result::ok).count(), 1);
     assert_eq!(
-        DiskLinkPreviewCache::new(cache_dir.clone())
+        DiskLinkPreviewCache::new(cache_dir.clone(), Arc::clone(&crypto))
             .read_page(url)?
             .as_deref(),
         Some(&no_img_page)
@@ -1171,12 +1297,124 @@ fn disk_link_preview_cache_roundtrips_favicons_pages_and_clear() -> TestResult {
         Err(StorageError::ImageExceedsLimit)
     ));
 
-    // Clear removes both in-memory entries and disk files.
+    // Clear removes both in-memory entries and encrypted v2 directories.
     cache.clear()?;
     assert_eq!(cache.read_favicon("example.com")?, None);
     assert_eq!(cache.read_page(url)?, None);
+    assert!(!cache_dir.join("v2").join("favicons").exists());
+    assert!(!pages_dir.exists());
+    Ok(())
+}
+
+#[test]
+fn disk_link_preview_cache_encrypts_uses_keyed_names_rejects_tamper_and_purges_legacy() -> TestResult
+{
+    let root = TempDir::new()?;
+    let cache_dir = root.path().join("link_previews");
+    // Seed legacy plaintext directories to verify automatic upgrade purge.
+    fs::create_dir_all(cache_dir.join("favicons"))?;
+    fs::create_dir_all(cache_dir.join("pages"))?;
+    fs::write(cache_dir.join("favicons").join("old.png"), b"\x89PNGold")?;
+    fs::write(
+        cache_dir.join("pages").join("old.json"),
+        b"{\"title\":\"Legacy Secret\"}",
+    )?;
+    fs::write(cache_dir.join("pages").join("old.png"), b"\x89PNGold")?;
+
+    let crypto1 = Arc::new(CryptoBox::open_or_init(
+        &root.path().join("key1.key"),
+        &FakeSecretStore::default(),
+    )?);
+    let crypto2 = Arc::new(CryptoBox::open_or_init(
+        &root.path().join("key2.key"),
+        &FakeSecretStore::default(),
+    )?);
+    let cache = DiskLinkPreviewCache::new(cache_dir.clone(), Arc::clone(&crypto1));
     assert!(!cache_dir.join("favicons").exists());
     assert!(!cache_dir.join("pages").exists());
+
+    let icon = RgbaImage::new(32, 32, vec![180; 32 * 32 * 4])?;
+    let url = "https://example.com/articles/rust";
+    let page = CachedLinkPage {
+        title: Some("Confidential Rust Article Title".to_owned()),
+        description: Some("Private systems programming description".to_owned()),
+        og_image: Some(RgbaImage::new(64, 36, vec![90; 64 * 36 * 4])?),
+    };
+    cache.write_favicon("example.com", &icon)?;
+    cache.write_page(url, &page)?;
+
+    // Inspect raw disk files: ciphertext only, single .enc file per page, no plaintext or PNG magic.
+    let fav_dir = cache_dir.join("v2").join("favicons");
+    let pages_dir = cache_dir.join("v2").join("pages");
+    let fav_files: Vec<_> = fs::read_dir(&fav_dir)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect();
+    let page_files: Vec<_> = fs::read_dir(&pages_dir)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(fav_files.len(), 1);
+    assert_eq!(page_files.len(), 1);
+    assert_eq!(
+        fav_files[0].extension().and_then(|s| s.to_str()),
+        Some("enc")
+    );
+    assert_eq!(
+        page_files[0].extension().and_then(|s| s.to_str()),
+        Some("enc")
+    );
+    let fav_raw = fs::read(&fav_files[0])?;
+    let page_raw = fs::read(&page_files[0])?;
+    for raw in [&fav_raw, &page_raw] {
+        assert!(!raw.windows(8).any(|w| w == b"\x89PNG\r\n\x1a\n"));
+        for secret_text in [
+            "Confidential Rust Article Title",
+            "Private systems programming description",
+            "example.com",
+        ] {
+            assert!(
+                !raw.windows(secret_text.len())
+                    .any(|w| w == secret_text.as_bytes())
+            );
+        }
+    }
+
+    // Different CryptoBox key produces distinct HMAC filenames for both favicon and page.
+    let cache_dir_2 = root.path().join("link_previews_key2");
+    let cache2 = DiskLinkPreviewCache::new(cache_dir_2.clone(), Arc::clone(&crypto2));
+    cache2.write_favicon("example.com", &icon)?;
+    cache2.write_page(url, &page)?;
+    let fav_name_2 = fs::read_dir(cache_dir_2.join("v2").join("favicons"))?
+        .next()
+        .ok_or("fav2")??
+        .file_name();
+    let page_name_2 = fs::read_dir(cache_dir_2.join("v2").join("pages"))?
+        .next()
+        .ok_or("page2")??
+        .file_name();
+    assert_ne!(fav_files[0].file_name().ok_or("fav1")?, fav_name_2);
+    assert_ne!(page_files[0].file_name().ok_or("page1")?, page_name_2);
+
+    // Tampered favicon & tampered page ciphertext are rejected.
+    let mut tampered_fav = fav_raw;
+    let last_fav = tampered_fav.len() - 1;
+    tampered_fav[last_fav] ^= 0xff;
+    fs::write(&fav_files[0], tampered_fav)?;
+    assert!(matches!(
+        DiskLinkPreviewCache::new(cache_dir.clone(), Arc::clone(&crypto1))
+            .read_favicon("example.com"),
+        Err(StorageError::CiphertextTampered)
+    ));
+
+    let mut tampered_page = page_raw;
+    let last_page = tampered_page.len() - 1;
+    tampered_page[last_page] ^= 0xff;
+    fs::write(&page_files[0], tampered_page)?;
+    assert!(matches!(
+        DiskLinkPreviewCache::new(cache_dir, crypto1).read_page(url),
+        Err(StorageError::CiphertextTampered)
+    ));
     Ok(())
 }
 
@@ -1184,7 +1422,11 @@ fn disk_link_preview_cache_roundtrips_favicons_pages_and_clear() -> TestResult {
 fn disk_link_preview_cache_handles_high_entropy_og_png_and_prunes_disk_entries() -> TestResult {
     let root = TempDir::new()?;
     let cache_dir = root.path().join("link_previews");
-    let cache = DiskLinkPreviewCache::new(cache_dir.clone());
+    let crypto = Arc::new(CryptoBox::open_or_init(
+        &root.path().join("master.key"),
+        &FakeSecretStore::default(),
+    )?);
+    let cache = DiskLinkPreviewCache::new(cache_dir.clone(), Arc::clone(&crypto));
 
     // 640x360 high-entropy RGBA8 PNG (>512 KiB encoded, <1 MiB limit) roundtrips cleanly.
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
@@ -1205,7 +1447,7 @@ fn disk_link_preview_cache_handles_high_entropy_og_png_and_prunes_disk_entries()
     };
     cache.write_page(url, &page)?;
     assert_eq!(
-        DiskLinkPreviewCache::new(cache_dir.clone())
+        DiskLinkPreviewCache::new(cache_dir.clone(), Arc::clone(&crypto))
             .read_page(url)?
             .as_deref(),
         Some(&page)
@@ -1216,7 +1458,7 @@ fn disk_link_preview_cache_handles_high_entropy_og_png_and_prunes_disk_entries()
     for idx in 0..265 {
         cache.write_favicon(&format!("host{idx}.example.com"), &icon)?;
     }
-    let favicon_files = fs::read_dir(cache_dir.join("favicons"))?
+    let favicon_files = fs::read_dir(cache_dir.join("v2").join("favicons"))?
         .filter_map(Result::ok)
         .count();
     assert!(
@@ -1225,7 +1467,7 @@ fn disk_link_preview_cache_handles_high_entropy_og_png_and_prunes_disk_entries()
     );
     assert!(cache.read_favicon("host264.example.com")?.is_some());
 
-    // Writing >128 page sets prunes disk directory to <=128 page sets.
+    // Writing >128 pages prunes disk directory to <=128 single-file envelopes.
     cache.clear()?;
     for idx in 0..135 {
         let entry = CachedLinkPage {
@@ -1235,13 +1477,563 @@ fn disk_link_preview_cache_handles_high_entropy_og_png_and_prunes_disk_entries()
         };
         cache.write_page(&format!("https://example.com/p/{idx}"), &entry)?;
     }
-    let page_files = fs::read_dir(cache_dir.join("pages"))?
+    let page_files = fs::read_dir(cache_dir.join("v2").join("pages"))?
         .filter_map(Result::ok)
         .count();
     assert!(
         page_files <= 128,
-        "expected <=128 page metadata files on disk, got {page_files}"
+        "expected <=128 page files on disk, got {page_files}"
     );
     assert!(cache.read_page("https://example.com/p/134")?.is_some());
+    Ok(())
+}
+
+#[test]
+fn disk_link_preview_cache_concurrent_read_write_clear_stress() -> TestResult {
+    let root = TempDir::new()?;
+    let crypto = Arc::new(CryptoBox::open_or_init(
+        &root.path().join("master.key"),
+        &FakeSecretStore::default(),
+    )?);
+    let cache = Arc::new(DiskLinkPreviewCache::new(
+        root.path().join("link_previews"),
+        crypto,
+    ));
+
+    let img_a = RgbaImage::new(16, 16, [10, 20, 30, 255].repeat(256))?;
+    let img_b = RgbaImage::new(16, 16, [200, 150, 100, 255].repeat(256))?;
+    let page_a = CachedLinkPage {
+        title: Some("Version A".to_owned()),
+        description: Some("Desc A".to_owned()),
+        og_image: Some(img_a),
+    };
+    let page_b = CachedLinkPage {
+        title: Some("Version B".to_owned()),
+        description: None,
+        og_image: Some(img_b),
+    };
+    let page_c = CachedLinkPage {
+        title: Some("Version C".to_owned()),
+        description: Some("No image".to_owned()),
+        og_image: None,
+    };
+    let fav_a = RgbaImage::new(32, 32, vec![44; 32 * 32 * 4])?;
+    let fav_b = RgbaImage::new(32, 32, vec![88; 32 * 32 * 4])?;
+
+    let mut handles = Vec::new();
+    for writer_idx in 0..2 {
+        let cache = Arc::clone(&cache);
+        let variants = [page_a.clone(), page_b.clone(), page_c.clone()];
+        let favs = [fav_a.clone(), fav_b.clone()];
+        handles.push(std::thread::spawn(move || -> Result<(), StorageError> {
+            for iter in 0..40 {
+                let page = &variants[(iter + writer_idx) % variants.len()];
+                cache.write_page("https://concurrent.example/item", page)?;
+                cache.write_favicon("concurrent.example", &favs[(iter + writer_idx) % 2])?;
+            }
+            Ok(())
+        }));
+    }
+    for _ in 0..3 {
+        let cache = Arc::clone(&cache);
+        let variants = [page_a.clone(), page_b.clone(), page_c.clone()];
+        let favs = [fav_a.clone(), fav_b.clone()];
+        handles.push(std::thread::spawn(move || -> Result<(), StorageError> {
+            for _ in 0..60 {
+                if let Some(page) = cache.read_page("https://concurrent.example/item")? {
+                    assert!(
+                        variants.iter().any(|v| v == page.as_ref()),
+                        "observed torn page state: {page:?}"
+                    );
+                }
+                if let Some(fav) = cache.read_favicon("concurrent.example")? {
+                    assert!(favs.iter().any(|f| f == &fav));
+                }
+            }
+            Ok(())
+        }));
+    }
+    {
+        let cache = Arc::clone(&cache);
+        handles.push(std::thread::spawn(move || -> Result<(), StorageError> {
+            for _ in 0..10 {
+                cache.clear()?;
+                std::thread::yield_now();
+            }
+            Ok(())
+        }));
+    }
+    for handle in handles {
+        handle.join().map_err(|_| "worker thread panicked")??;
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_history_db_with_existing_blobs_recovers_and_preserves_blobs() -> TestResult {
+    let root = TempDir::new()?;
+    let live = root.path().join("store");
+    let mut store = open(&live)?;
+    let pixels = RgbaImage::new(8, 8, vec![77; 256])?;
+    let blob = write_blob(&mut store, &pixels, 1)?.id;
+    store.repo.insert(new_clip(1, image_payload(&blob))?)?;
+    let blob_name = format!("{}.enc", blob.as_str());
+    let original_blob_bytes = fs::read(live.join("blobs").join(&blob_name))?;
+    drop(store);
+
+    // Delete history.db (and WAL/SHM if present) while keeping intact master.key and blobs/.
+    for name in ["history.db", "history.db-wal", "history.db-shm"] {
+        let path = live.join(name);
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+    }
+    assert!(live.join("master.key").is_file());
+    assert!(live.join("blobs").join(&blob_name).is_file());
+
+    let recovered = open(&live)?;
+    let Some(StorageRecovery::ResetFromBackup { backup_dir }) = recovered.recovery else {
+        return Err("missing history.db beside existing blobs must trigger recovery".into());
+    };
+    assert_eq!(recovered.repo.retention_entries()?, []);
+    assert_eq!(
+        fs::read(backup_dir.join("blobs").join(&blob_name))?,
+        original_blob_bytes
+    );
+    // Startup orphan sweep on active store must never touch the backed-up blobs.
+    recovered
+        .blobs
+        .sweep_orphans(&recovered.repo.referenced_blob_ids()?)?;
+    assert!(backup_dir.join("blobs").join(&blob_name).is_file());
+    Ok(())
+}
+
+#[test]
+fn corrupt_history_db_triggers_recovery_while_unsupported_schema_fails_closed() -> TestResult {
+    // 1. Garbage history.db with intact master.key triggers backup-and-reset recovery.
+    let root = TempDir::new()?;
+    let live = root.path().join("store");
+    let mut store = open(&live)?;
+    let pixels = RgbaImage::new(8, 8, vec![33; 256])?;
+    let blob = write_blob(&mut store, &pixels, 1)?.id;
+    store.repo.insert(new_clip(1, image_payload(&blob))?)?;
+    let blob_name = format!("{}.enc", blob.as_str());
+    let original_blob_bytes = fs::read(live.join("blobs").join(&blob_name))?;
+    drop(store);
+
+    let garbage = vec![0xab; 4096];
+    fs::write(live.join("history.db"), &garbage)?;
+    let recovered = open(&live)?;
+    let Some(StorageRecovery::ResetFromBackup { ref backup_dir }) = recovered.recovery else {
+        return Err("corrupt history.db must trigger ResetFromBackup".into());
+    };
+    assert_eq!(fs::read(backup_dir.join("history.db"))?, garbage);
+    assert_eq!(
+        fs::read(backup_dir.join("blobs").join(&blob_name))?,
+        original_blob_bytes
+    );
+    assert_eq!(recovered.repo.retention_entries()?, []);
+    drop(recovered);
+
+    // 2. Truncated/corrupted SQLite page detected by quick_check(1) also triggers recovery.
+    let root_trunc = TempDir::new()?;
+    let live_trunc = root_trunc.path().join("store");
+    let mut store_trunc = open(&live_trunc)?;
+    for i in 0..15 {
+        store_trunc
+            .repo
+            .insert(new_clip(i, text(&"payload-data-".repeat(200)))?)?;
+    }
+    drop(store_trunc);
+    let mut raw_db = fs::read(live_trunc.join("history.db"))?;
+    assert!(raw_db.len() >= 8192);
+    // Corrupt interior b-tree page while preserving valid 100-byte SQLite header on page 1.
+    for byte in &mut raw_db[4096..8192] {
+        *byte ^= 0xff;
+    }
+    fs::write(live_trunc.join("history.db"), &raw_db)?;
+    let recovered_trunc = open(&live_trunc)?;
+    assert!(matches!(
+        recovered_trunc.recovery,
+        Some(StorageRecovery::ResetFromBackup { .. })
+    ));
+    drop(recovered_trunc);
+
+    // 3. Unsupported schema versions (2 and -1) fail closed without wiping or creating backups.
+    let root_schema = TempDir::new()?;
+    let live_schema = root_schema.path().join("store");
+    let mut store_schema = open(&live_schema)?;
+    let kept = store_schema.repo.insert(new_clip(1, text(SECRET))?)?;
+    drop(store_schema);
+
+    for bad_version in [2_i64, -1_i64] {
+        let conn = Connection::open(live_schema.join("history.db"))?;
+        conn.execute("DELETE FROM schema_migrations", [])?;
+        conn.execute(
+            "INSERT INTO schema_migrations (version) VALUES (?1)",
+            [bad_version],
+        )?;
+        drop(conn);
+        assert!(matches!(
+            open(&live_schema),
+            Err(StorageError::UnsupportedSchema(v)) if v == bad_version
+        ));
+        assert_eq!(fs::read_dir(root_schema.path())?.count(), 1);
+    }
+
+    // Restoring schema version 1 proves the original row is completely intact.
+    let conn = Connection::open(live_schema.join("history.db"))?;
+    conn.execute("DELETE FROM schema_migrations", [])?;
+    conn.execute("INSERT INTO schema_migrations (version) VALUES (1)", [])?;
+    drop(conn);
+    let intact = open(&live_schema)?;
+    assert!(intact.recovery.is_none());
+    assert_item(&intact.repo.get(kept.id)?.ok_or("kept row")?, &kept);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_reparse_point_junction_is_rejected_on_open_and_recovery() -> TestResult {
+    use std::process::Command;
+
+    let root = TempDir::new()?;
+    let target = root.path().join("external_target");
+    fs::create_dir_all(&target)?;
+
+    // Case 1: data_dir itself is an NTFS junction.
+    let junction_store = root.path().join("junction_store");
+    let status = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junction_store)
+        .arg(&target)
+        .status()?;
+    assert!(status.success(), "mklink /J failed");
+    assert!(matches!(
+        open(&junction_store),
+        Err(StorageError::InvalidRecoveryLayout(_))
+    ));
+    assert_eq!(fs::read_dir(&target)?.count(), 0);
+    fs::remove_dir(&junction_store)?;
+
+    // Case 2: subdirectory inside active data_dir is an NTFS junction on normal open.
+    let live = root.path().join("live_store");
+    drop(open(&live)?);
+    fs::remove_dir_all(live.join("blobs"))?;
+    let status = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(live.join("blobs"))
+        .arg(&target)
+        .status()?;
+    assert!(status.success(), "mklink /J for blobs failed");
+    assert!(matches!(
+        open(&live),
+        Err(StorageError::InvalidRecoveryLayout(_))
+    ));
+
+    // Case 3: recovery refuses to archive a data_dir containing a junction subdirectory.
+    fs::write(live.join("master.key"), b"corrupt-key")?;
+    assert!(matches!(
+        open(&live),
+        Err(StorageError::InvalidRecoveryLayout(_))
+    ));
+    assert!(live.exists(), "junction-tainted store must not be moved");
+    fs::remove_dir(live.join("blobs"))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn post_recovery_transient_io_error_is_not_wrapped_as_recovered_store_unavailable() -> TestResult {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let root = TempDir::new()?;
+    let live = root.path().join("store");
+    drop(open(&live)?);
+    fs::write(live.join("master.key"), b"bad-key")?;
+    let recovered = open(&live)?;
+    assert!(matches!(
+        recovered.recovery,
+        Some(StorageRecovery::ResetFromBackup { .. })
+    ));
+    drop(recovered);
+
+    // Lock master.key exclusively: transient sharing violation must NOT become RecoveredStoreUnavailable.
+    let lock = OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(live.join("master.key"))?;
+    assert!(matches!(
+        open(&live),
+        Err(StorageError::Io(err)) if err.raw_os_error() == Some(32)
+    ));
+    drop(lock);
+
+    // Reopening after transient lock clears works cleanly.
+    let reopened = open(&live)?;
+    assert!(reopened.recovery.is_none());
+    Ok(())
+}
+
+#[test]
+fn encrypted_blob_store_concurrent_access_and_tmp_cleanup_stress() -> TestResult {
+    let root = TempDir::new()?;
+    let mut store = open(root.path())?;
+    let blobs_dir = root.path().join("blobs");
+
+    // Seed several blobs plus a stale .snapmob-tmp-* crash file.
+    let img_a = RgbaImage::new(32, 32, [11, 22, 33, 255].repeat(1024))?;
+    let img_b = RgbaImage::new(32, 32, [99, 88, 77, 255].repeat(1024))?;
+    let id_keep = write_blob(&mut store, &img_a, 1)?.id;
+    let id_sweep = write_blob(&mut store, &img_b, 1)?.id;
+    let stale_tmp = blobs_dir.join(".snapmob-tmp-crashed");
+    fs::write(&stale_tmp, b"partial-write")?;
+
+    let blobs = Arc::new(store.blobs);
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let blobs = Arc::clone(&blobs);
+        let id_keep = id_keep.clone();
+        let id_sweep = id_sweep.clone();
+        let img_a = img_a.clone();
+        let img_b = img_b.clone();
+        handles.push(std::thread::spawn(move || -> Result<(), StorageError> {
+            for _ in 0..25 {
+                assert_eq!(*blobs.decode_preview_cached(&id_keep)?, img_a);
+                let thumb = blobs.decode_thumbnail_cached(&id_keep)?;
+                assert_eq!((thumb.width(), thumb.height()), (THUMB_SIDE, THUMB_SIDE));
+                match blobs.decode_preview_cached(&id_sweep) {
+                    Ok(img) => assert_eq!(*img, img_b),
+                    Err(StorageError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(())
+        }));
+    }
+    {
+        let blobs = Arc::clone(&blobs);
+        let referenced: std::collections::HashSet<BlobId> = [id_keep.clone()].into();
+        handles.push(std::thread::spawn(move || -> Result<(), StorageError> {
+            for _ in 0..5 {
+                blobs.shrink_cache_on_hide();
+                let _ = blobs.sweep_orphans(&referenced)?;
+                std::thread::yield_now();
+            }
+            Ok(())
+        }));
+    }
+    for handle in handles {
+        handle.join().map_err(|_| "blob stress thread panicked")??;
+    }
+    assert!(!stale_tmp.exists(), "stale .snapmob-tmp-* must be swept");
+    assert!(
+        blobs_dir
+            .join(format!("{}.enc", id_keep.as_str()))
+            .is_file()
+    );
+    assert!(
+        !blobs_dir
+            .join(format!("{}.enc", id_sweep.as_str()))
+            .exists()
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_blob_remove_always_evicts_and_sweep_continues_past_locked_orphan() -> TestResult {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let root = TempDir::new()?;
+    let mut store = open(root.path())?;
+    let blobs_dir = root.path().join("blobs");
+    let pixels = RgbaImage::new(16, 16, vec![55; 16 * 16 * 4])?;
+    let locked_id = write_blob(&mut store, &pixels, 1)?.id;
+    let unlocked_id = write_blob(&mut store, &pixels, 1)?.id;
+
+    // Warm both preview and thumbnail caches for locked_id.
+    let cached_preview = store.blobs.decode_preview_cached(&locked_id)?;
+    let cached_thumb = store.blobs.decode_thumbnail_cached(&locked_id)?;
+    assert!(Arc::ptr_eq(
+        &cached_preview,
+        &store.blobs.decode_preview_cached(&locked_id)?
+    ));
+    assert!(Arc::ptr_eq(
+        &cached_thumb,
+        &store.blobs.decode_thumbnail_cached(&locked_id)?
+    ));
+
+    // Lock locked_id's main .enc exclusively so removing it fails while its thumb & unlocked_id succeed.
+    let lock = OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(blobs_dir.join(format!("{}.enc", locked_id.as_str())))?;
+    let sweep_result = store.blobs.sweep_orphans(&std::collections::HashSet::new());
+    assert!(sweep_result.is_err());
+    // Both unlocked_id files AND locked_id's thumbnail must have been removed despite the locked .enc!
+    assert!(
+        !blobs_dir
+            .join(format!("{}.enc", unlocked_id.as_str()))
+            .exists()
+    );
+    assert!(
+        !blobs_dir
+            .join(format!("{}.thumb.enc", unlocked_id.as_str()))
+            .exists()
+    );
+    assert!(
+        !blobs_dir
+            .join(format!("{}.thumb.enc", locked_id.as_str()))
+            .exists()
+    );
+    drop(lock);
+
+    // Cache must have been evicted even though remove() returned an error.
+    assert!(!Arc::ptr_eq(
+        &cached_preview,
+        &store.blobs.decode_preview_cached(&locked_id)?
+    ));
+    Ok(())
+}
+
+#[test]
+fn storage_error_display_uses_plain_path_display() {
+    let sample = PathBuf::from(r"C:\Users\example\SnapMOB\store.recovery");
+    let rendered = StorageError::InvalidRecoveryMarker(sample.clone()).to_string();
+    assert!(rendered.contains(&sample.display().to_string()));
+    assert!(
+        !rendered.contains(r"\\"),
+        "expected Display path formatting without Debug escaping, got: {rendered}"
+    );
+
+    let pending = StorageError::RecoveryPending {
+        backup_dir: PathBuf::from(r"C:\backup\store"),
+        staged_dir: PathBuf::from(r"C:\backup\staged"),
+        source: Box::new(StorageError::InvalidRecoveryLayout("test")),
+    }
+    .to_string();
+    assert!(pending.contains(r"C:\backup\store"));
+    assert!(pending.contains(r"C:\backup\staged"));
+    assert!(!pending.contains(r"\\"));
+
+    let unavailable = StorageError::RecoveredStoreUnavailable {
+        backup_dir: PathBuf::from(r"C:\backup\store"),
+        source: Box::new(StorageError::InvalidRecoveryLayout("test")),
+    }
+    .to_string();
+    assert!(unavailable.contains(r"C:\backup\store"));
+    assert!(!unavailable.contains(r"\\"));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_link_cache_legacy_purge_does_not_traverse_parent_junction() -> TestResult {
+    use std::process::Command;
+
+    let root = TempDir::new()?;
+    let target = root.path().join("external_target");
+    fs::create_dir_all(target.join("favicons"))?;
+    fs::create_dir_all(target.join("pages"))?;
+    let fav_keep = target.join("favicons").join("keep.png");
+    let page_keep = target.join("pages").join("keep.json");
+    fs::write(&fav_keep, b"\x89PNGkeep")?;
+    fs::write(&page_keep, b"{\"title\":\"keep\"}")?;
+
+    let junction_cache = root.path().join("junction_link_previews");
+    let status = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junction_cache)
+        .arg(&target)
+        .status()?;
+    assert!(status.success(), "mklink /J failed");
+
+    let crypto = Arc::new(CryptoBox::open_or_init(
+        &root.path().join("master.key"),
+        &FakeSecretStore::default(),
+    )?);
+    let _cache = DiskLinkPreviewCache::new(junction_cache.clone(), crypto);
+
+    assert!(
+        fav_keep.is_file(),
+        "legacy purge must not traverse into a junction parent's favicons/ subdir"
+    );
+    assert!(
+        page_keep.is_file(),
+        "legacy purge must not traverse into a junction parent's pages/ subdir"
+    );
+    fs::remove_dir(&junction_cache)?;
+    Ok(())
+}
+
+#[test]
+fn canonicalized_verbatim_data_dir_opens_and_reopens_cleanly() -> TestResult {
+    let root = TempDir::new()?;
+    let live = root.path().join("store");
+    fs::create_dir_all(&live)?;
+    let canonical = fs::canonicalize(&live)?;
+
+    let mut store = open(&canonical)?;
+    let icon = RgbaImage::new(32, 32, vec![120; 32 * 32 * 4])?;
+    store.icons.write("app.exe", &icon)?;
+    store.link_previews.write_favicon("example.com", &icon)?;
+    store.link_previews.write_page(
+        "https://example.com/verbatim",
+        &CachedLinkPage {
+            title: Some("Verbatim Path".to_owned()),
+            description: None,
+            og_image: None,
+        },
+    )?;
+    drop(store);
+
+    // Reopen through the verbatim \\?\ canonicalized path with icons/v2 and link_previews/v2/* present.
+    let reopened = open(&canonical)?;
+    assert!(reopened.recovery.is_none());
+    assert_eq!(reopened.icons.read("app.exe")?, Some(icon.clone()));
+    assert_eq!(
+        reopened.link_previews.read_favicon("example.com")?,
+        Some(icon)
+    );
+    Ok(())
+}
+
+#[test]
+fn zero_byte_history_db_with_existing_blobs_recovers_and_preserves_blobs() -> TestResult {
+    let root = TempDir::new()?;
+    let live = root.path().join("store");
+    let mut store = open(&live)?;
+    let pixels = RgbaImage::new(8, 8, vec![66; 256])?;
+    let blob = write_blob(&mut store, &pixels, 1)?.id;
+    store.repo.insert(new_clip(1, image_payload(&blob))?)?;
+    let blob_name = format!("{}.enc", blob.as_str());
+    let original_blob_bytes = fs::read(live.join("blobs").join(&blob_name))?;
+    drop(store);
+
+    // Truncate history.db to 0 bytes (removing WAL/SHM) while keeping intact master.key & blobs/.
+    for name in ["history.db-wal", "history.db-shm"] {
+        let path = live.join(name);
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+    }
+    fs::write(live.join("history.db"), b"")?;
+    assert_eq!(fs::metadata(live.join("history.db"))?.len(), 0);
+
+    let recovered = open(&live)?;
+    let Some(StorageRecovery::ResetFromBackup { backup_dir }) = recovered.recovery else {
+        return Err("0-byte history.db beside existing blobs must trigger recovery".into());
+    };
+    assert_eq!(recovered.repo.retention_entries()?, []);
+    assert_eq!(
+        fs::read(backup_dir.join("blobs").join(&blob_name))?,
+        original_blob_bytes
+    );
+    recovered
+        .blobs
+        .sweep_orphans(&recovered.repo.referenced_blob_ids()?)?;
+    assert!(backup_dir.join("blobs").join(&blob_name).is_file());
     Ok(())
 }

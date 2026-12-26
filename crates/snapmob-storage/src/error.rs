@@ -11,6 +11,8 @@ pub enum StorageError {
     CiphertextTampered,
     #[error("the image exceeds the storage limit")]
     ImageExceedsLimit,
+    #[error("the stored file exceeds the size limit")]
+    FileTooLarge,
     #[error("the image is not in the expected RGBA format")]
     InvalidImage,
     #[error("could not protect or unprotect the master key")]
@@ -31,12 +33,14 @@ pub enum StorageError {
     RecordTooLarge,
     #[error("the history connection has an unresolved transaction; reopen storage")]
     UncommittedTransaction,
-    #[error("invalid history recovery marker at {0:?}")]
+    #[error("invalid history recovery marker at {}", .0.display())]
     InvalidRecoveryMarker(PathBuf),
     #[error("invalid history recovery layout: {0}")]
     InvalidRecoveryLayout(&'static str),
     #[error(
-        "history recovery could not finish: {source} (backup: {backup_dir:?}, staging: {staged_dir:?})"
+        "history recovery could not finish: {source} (backup: {}, staging: {})",
+        backup_dir.display(),
+        staged_dir.display()
     )]
     RecoveryPending {
         backup_dir: PathBuf,
@@ -45,7 +49,8 @@ pub enum StorageError {
         source: Box<StorageError>,
     },
     #[error(
-        "the recovered history cannot be opened: {source} (original backup location: {backup_dir:?})"
+        "the recovered history cannot be opened: {source} (original backup location: {})",
+        backup_dir.display()
     )]
     RecoveredStoreUnavailable {
         backup_dir: PathBuf,
@@ -68,6 +73,22 @@ pub enum StorageError {
     Allocation(#[from] TryReserveError),
 }
 
+impl StorageError {
+    /// Returns `true` when the failure is likely transient (I/O, unresolved transaction, or
+    /// SQLite busy/locked contention) and retrying storage reopen/rebuild can recover cleanly.
+    #[must_use]
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::Io(_) | Self::UncommittedTransaction => true,
+            Self::Sqlite(err) => matches!(
+                err.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+            ),
+            _ => false,
+        }
+    }
+}
+
 impl From<rusqlite::Error> for StorageError {
     fn from(error: rusqlite::Error) -> Self {
         if error.sqlite_error_code() == Some(rusqlite::ErrorCode::TooBig) {
@@ -75,5 +96,35 @@ impl From<rusqlite::Error> for StorageError {
         } else {
             Self::Sqlite(error)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::StorageError;
+
+    #[test]
+    fn is_transient_classifies_retryable_vs_permanent_errors() {
+        assert!(StorageError::Io(io::Error::other("busy")).is_transient());
+        assert!(StorageError::UncommittedTransaction.is_transient());
+        assert!(
+            StorageError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                None,
+            ))
+            .is_transient()
+        );
+        assert!(
+            StorageError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_LOCKED),
+                None,
+            ))
+            .is_transient()
+        );
+        assert!(!StorageError::InvalidRow.is_transient());
+        assert!(!StorageError::CiphertextTampered.is_transient());
+        assert!(!StorageError::UnsupportedSchema(99).is_transient());
     }
 }

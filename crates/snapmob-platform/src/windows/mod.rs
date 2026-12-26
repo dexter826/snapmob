@@ -2,6 +2,7 @@ mod app_info;
 mod clipboard;
 mod dpapi;
 mod hotkey;
+mod http_client;
 mod link_preview;
 mod paste;
 mod raii;

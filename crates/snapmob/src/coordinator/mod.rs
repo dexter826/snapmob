@@ -23,8 +23,9 @@ use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 #[cfg(test)]
 pub use protocol::ADMIN_PASTE_NOTICE;
 pub use protocol::{
-    AppStateSnapshot, CoordinatorInit, LinkPreviewRender, NotificationKind, UiCommand, UiEvent,
-    UiNotification, notification_for_paste_outcome, now_unix_ms, should_surface_paste_notice,
+    AppStateSnapshot, ClipListEntry, ConfigPatch, CoordinatorInit, LinkPreviewRender, ListRow,
+    NotificationKind, PasteMode, UiCommand, UiEvent, UiNotification,
+    notification_for_paste_outcome, now_unix_ms, should_surface_paste_notice,
 };
 
 const EVENT_CHANNEL_CAPACITY: usize = 128;
@@ -53,7 +54,6 @@ impl AppCoordinator {
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let paused = Arc::clone(&init.paused);
         let worker_shutdown_flag = Arc::clone(&shutdown_flag);
-        let worker_cmd_tx = cmd_tx.clone();
 
         let worker = thread::Builder::new()
             .name("snapmob-worker".into())
@@ -61,7 +61,6 @@ impl AppCoordinator {
                 worker::run_worker_thread(
                     init,
                     &cmd_rx,
-                    &worker_cmd_tx,
                     &events_tx,
                     &shutdown_rx,
                     &worker_shutdown_flag,

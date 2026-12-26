@@ -3,7 +3,8 @@ use std::time::{Duration, Instant};
 
 use chrono::{Local, NaiveDate, TimeZone};
 use snapmob_core::domain::{
-    ClipId, ClipItem, ClipPayload, ContentHash, ContentType, ExeName, SourceAppInfo, TypeFilter,
+    BlobId, ClipId, ClipItem, ClipPayload, ColorValue, ContentHash, EmailAddress, ExeName, HttpUrl,
+    SourceAppInfo, TypeFilter,
 };
 use snapmob_core::ports::RetentionEntry;
 use snapmob_core::services::{RetentionPolicy, SearchIndex, SearchSectionKind, fold_vietnamese};
@@ -28,7 +29,6 @@ fn item(value: i64, text: String, timestamp: i64, pinned: bool) -> ClipItem {
     ClipItem {
         id: id(value),
         content_hash: ContentHash::new([0; 32]),
-        content_type: ContentType::Text,
         payload: ClipPayload::Text {
             char_count: text.chars().count(),
             word_count: text.split_whitespace().count(),
@@ -134,7 +134,6 @@ fn search_indexes_paths_and_basenames_and_respects_utf8_budget() {
         Vec::<i64>::new()
     );
     let mut file = item(2, String::new(), timestamp(16), false);
-    file.content_type = ContentType::File;
     file.payload = ClipPayload::File {
         paths: vec![PathBuf::from("parent/Thư mục/Đơn.txt")],
         total_size: None,
@@ -405,5 +404,190 @@ fn test_retention_exempts_pinned_items() {
         }
         .evaluate(&items[..1], now),
         []
+    );
+}
+
+fn payload_item(value: i64, payload: ClipPayload, ts: i64) -> ClipItem {
+    ClipItem {
+        id: id(value),
+        content_hash: ContentHash::new([0; 32]),
+        payload,
+        source_app: SourceAppInfo {
+            exe_name: ExeName::parse("app.exe").unwrap(),
+            display_name: "App".into(),
+            exe_path: None,
+            icon_key: None,
+        },
+        is_pinned: false,
+        times_copied: 1,
+        first_copied_at: ts,
+        last_copied_at: ts,
+    }
+}
+
+#[test]
+fn search_index_snippets_trim_leading_whitespace_and_cover_all_payload_types() {
+    let mut index = SearchIndex::default();
+    let leading_ws = format!("{}\n\t  first real line   \nsecond line", " ".repeat(200));
+    index.upsert(&item(1, leading_ws, timestamp(16), false));
+    assert_eq!(index.row(id(1)).unwrap().snippet, "first real line");
+
+    index.upsert(&item(7, "   \n\t  ".into(), timestamp(16), false));
+    assert_eq!(index.row(id(7)).unwrap().snippet, "");
+
+    index.upsert(&payload_item(
+        2,
+        ClipPayload::Link {
+            url: HttpUrl::parse("  https://example.com/guide  ").unwrap(),
+        },
+        timestamp(16),
+    ));
+    index.upsert(&payload_item(
+        3,
+        ClipPayload::Email {
+            address: EmailAddress::parse("  user@example.com  ").unwrap(),
+        },
+        timestamp(15),
+    ));
+    index.upsert(&payload_item(
+        4,
+        ClipPayload::Color(ColorValue::parse("  #ff00aa  ").unwrap()),
+        timestamp(14),
+    ));
+    index.upsert(&payload_item(
+        5,
+        ClipPayload::File {
+            paths: vec![PathBuf::from(r"C:\folder\notes.txt")],
+            total_size: Some(42),
+        },
+        timestamp(6),
+    ));
+    index.upsert(&payload_item(
+        6,
+        ClipPayload::Image {
+            blob_id: BlobId::new("img-1").unwrap(),
+            width: 1920,
+            height: 1080,
+            byte_size: 4096,
+        },
+        timestamp(1),
+    ));
+
+    assert_eq!(
+        index.row(id(2)).unwrap().snippet,
+        "https://example.com/guide"
+    );
+    assert_eq!(index.row(id(3)).unwrap().snippet, "user@example.com");
+    assert_eq!(index.row(id(4)).unwrap().snippet, "#ff00aa");
+    assert_eq!(index.row(id(5)).unwrap().snippet, "notes.txt");
+    assert_eq!(index.row(id(6)).unwrap().snippet, "1920 × 1080");
+}
+
+#[test]
+fn search_index_len_is_empty_and_recent_vs_earlier_date_grouping() {
+    let mut index = SearchIndex::default();
+    assert!(index.is_empty());
+    assert_eq!(index.len(), 0);
+
+    index.upsert(&item(1, "today-a".into(), timestamp(16), false));
+    assert!(!index.is_empty());
+    assert_eq!(index.len(), 1);
+    // Re-upserting the same ID updates in place without growing len.
+    index.upsert(&item(1, "today-updated".into(), timestamp(16), false));
+    assert_eq!(index.len(), 1);
+
+    index.upsert(&item(2, "today-b".into(), timestamp(16) + 10, false));
+    index.upsert(&item(3, "yesterday".into(), timestamp(15), false));
+    index.upsert(&item(4, "this-week".into(), timestamp(14), false));
+    index.upsert(&item(5, "ten-days-ago".into(), timestamp(6), false));
+    index.upsert(&item(6, "fifteen-days-ago".into(), timestamp(1), false));
+    assert_eq!(index.len(), 6);
+
+    let sections: Vec<_> = index
+        .query("", TypeFilter::All, date())
+        .into_iter()
+        .map(|s| (s.kind, s.ids))
+        .collect();
+    assert_eq!(
+        sections,
+        [
+            (SearchSectionKind::Today, vec![id(2), id(1)]),
+            (SearchSectionKind::Yesterday, vec![id(3)]),
+            (SearchSectionKind::ThisWeek, vec![id(4)]),
+            (SearchSectionKind::Earlier, vec![id(5), id(6)]),
+        ]
+    );
+
+    index.remove(id(999));
+    assert_eq!(index.len(), 6);
+    index.remove(id(2));
+    assert_eq!(index.len(), 5);
+    index.clear();
+    assert!(index.is_empty());
+    assert_eq!(index.len(), 0);
+}
+
+#[test]
+fn retention_handles_timestamp_underflow_and_equal_timestamp_tie_breaking() {
+    // Timestamp underflow: `now_ms < retention_days * DAY_MS` must saturate rather than wrap.
+    let early_items = [
+        RetentionEntry {
+            id: id(1),
+            last_copied_at: 0,
+            is_pinned: false,
+        },
+        RetentionEntry {
+            id: id(2),
+            last_copied_at: 500,
+            is_pinned: false,
+        },
+    ];
+    assert_eq!(
+        RetentionPolicy {
+            retention_days: 90,
+            max_items: 10,
+        }
+        .evaluate(&early_items, 1_000),
+        []
+    );
+    assert_eq!(
+        RetentionPolicy {
+            retention_days: 90,
+            max_items: 10,
+        }
+        .evaluate(&early_items, i64::MIN + 10),
+        []
+    );
+
+    // Equal timestamps break ties by ClipId: higher ClipId is kept, lower ClipId evicted first.
+    let tied = [
+        RetentionEntry {
+            id: id(30),
+            last_copied_at: 5_000,
+            is_pinned: false,
+        },
+        RetentionEntry {
+            id: id(10),
+            last_copied_at: 5_000,
+            is_pinned: false,
+        },
+        RetentionEntry {
+            id: id(40),
+            last_copied_at: 5_000,
+            is_pinned: false,
+        },
+        RetentionEntry {
+            id: id(20),
+            last_copied_at: 5_000,
+            is_pinned: false,
+        },
+    ];
+    assert_eq!(
+        RetentionPolicy {
+            retention_days: 90,
+            max_items: 2,
+        }
+        .evaluate(&tied, 5_000),
+        [id(10), id(20)]
     );
 }

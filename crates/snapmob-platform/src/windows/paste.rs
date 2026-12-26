@@ -12,7 +12,7 @@ use std::{
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 use snapmob_core::{
     domain::RgbaImage,
-    ports::{PasteContent, PasteEngine, PasteMode, PasteOutcome},
+    ports::{PasteContent, PasteEngine, PasteOutcome},
 };
 use windows::Win32::{
     Foundation::{ERROR_ACCESS_DENIED, HANDLE},
@@ -27,8 +27,9 @@ use windows::Win32::{
     UI::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-            KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
-            VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_V,
+            KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_CONTROL,
+            VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+            VK_V,
         },
         Shell::DROPFILES,
         WindowsAndMessaging::{
@@ -137,7 +138,7 @@ fn encode_hdrop(paths: &[PathBuf]) -> Result<Vec<u8>, PlatformError> {
     wide_units.push(0);
 
     let header_size = u32::try_from(size_of::<DROPFILES>())
-        .map_err(|_| PlatformError::InvalidArgument("DROPFILES header overflow"))?;
+        .map_err(|_| PlatformError::Internal("DROPFILES header overflow"))?;
     let mut bytes = Vec::with_capacity(size_of::<DROPFILES>() + wide_units.len() * 2);
     bytes.extend_from_slice(&header_size.to_le_bytes()); // pFiles
     bytes.extend_from_slice(&0i32.to_le_bytes()); // pt.x
@@ -195,7 +196,7 @@ pub(crate) fn rgba_to_dib(image: &RgbaImage) -> Result<Vec<u8>, PlatformError> {
     let src = image.rgba();
     for src_y in (0..height_usize).rev() {
         let row = &src[src_y * row_bytes..(src_y + 1) * row_bytes];
-        for px in row.chunks_exact(4) {
+        for px in row.as_chunks::<4>().0 {
             bytes.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
         }
     }
@@ -234,19 +235,25 @@ where
     write_result
 }
 
-pub(crate) fn execute_paste_to<IsValid, IsElevated, Focus, WaitMods, SendPaste>(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "injectable Win32 steps keep focus/modifier/input ordering deterministically unit-testable"
+)]
+pub(crate) fn execute_paste_to<IsValid, IsElevated, Focus, WaitMods, StillFocused, SendPaste>(
     target: Option<WindowTarget>,
     is_window_valid: IsValid,
     is_target_elevated_above_self: IsElevated,
     focus_target: Focus,
     wait_modifiers_released: WaitMods,
+    is_still_focused: StillFocused,
     send_ctrl_v: SendPaste,
 ) -> Result<PasteOutcome, PlatformError>
 where
     IsValid: FnOnce(WindowTarget) -> bool,
     IsElevated: FnOnce(WindowTarget) -> bool,
     Focus: FnOnce(WindowTarget) -> bool,
-    WaitMods: FnOnce(),
+    WaitMods: FnOnce() -> bool,
+    StillFocused: FnOnce(WindowTarget) -> bool,
     SendPaste: FnOnce() -> Result<(), PlatformError>,
 {
     let Some(target) = target else {
@@ -261,7 +268,12 @@ where
     if !focus_target(target) {
         return Ok(PasteOutcome::CopiedOnly);
     }
-    wait_modifiers_released();
+    if !wait_modifiers_released() {
+        return Ok(PasteOutcome::CopiedOnly);
+    }
+    if !is_still_focused(target) {
+        return Ok(PasteOutcome::CopiedOnly);
+    }
     send_ctrl_v()?;
     Ok(PasteOutcome::Pasted)
 }
@@ -270,37 +282,20 @@ impl PasteEngine for WinPasteEngine {
     type Error = PlatformError;
     type Target = WindowTarget;
 
-    fn write_clipboard(
-        &self,
-        content: PasteContent<'_>,
-        mode: PasteMode,
-    ) -> Result<(), Self::Error> {
-        if mode == PasteMode::FilePaths && !matches!(content, PasteContent::Files(_)) {
-            return Err(PlatformError::InvalidArgument(
-                "PasteMode::FilePaths is only valid with PasteContent::Files",
-            ));
-        }
-
+    fn write_clipboard(&self, content: PasteContent<'_>) -> Result<(), Self::Error> {
         // Prepare payload buffers before opening the clipboard to minimize lock duration.
-        let prepared = match (content, mode) {
-            (PasteContent::Text(text), PasteMode::Default) => {
+        let prepared = match content {
+            PasteContent::Text(text) => {
                 PreparedPayload::Single(CF_UNICODETEXT, encode_utf16_nul(text))
             }
-            (PasteContent::Image(rgba), PasteMode::Default) => PreparedPayload::Image {
+            PasteContent::Image(rgba) => PreparedPayload::Image {
                 png: encode_png_rgba(rgba)?,
                 dib: rgba_to_dib(rgba)?,
             },
-            (PasteContent::Files(paths), PasteMode::Default) => {
-                PreparedPayload::Single(CF_HDROP, encode_hdrop(paths)?)
-            }
-            (PasteContent::Files(paths), PasteMode::FilePaths) => {
+            PasteContent::Files(paths) => PreparedPayload::Single(CF_HDROP, encode_hdrop(paths)?),
+            PasteContent::FilePaths(paths) => {
                 let text = format_file_paths_crlf(paths)?;
                 PreparedPayload::Single(CF_UNICODETEXT, encode_utf16_nul(&text))
-            }
-            (_, PasteMode::FilePaths) => {
-                return Err(PlatformError::InvalidArgument(
-                    "PasteMode::FilePaths is only valid with PasteContent::Files",
-                ));
             }
         };
 
@@ -340,6 +335,7 @@ impl PasteEngine for WinPasteEngine {
             is_target_elevated_above_self,
             restore_foreground_focus,
             wait_for_modifiers_release,
+            is_window_foreground,
             send_ctrl_v,
         )
     }
@@ -355,14 +351,14 @@ fn is_process_token_elevated(process: HANDLE) -> Result<bool, PlatformError> {
     // SAFETY: `process` is a valid process handle and `raw_token` is valid output storage.
     unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut raw_token) }?;
     // SAFETY: `raw_token` was just opened by `OpenProcessToken` and is uniquely owned here.
-    let token = unsafe { OwnedHandle::from_raw(raw_token) }.ok_or(
-        PlatformError::InvalidArgument("OpenProcessToken returned invalid handle"),
-    )?;
+    let token = unsafe { OwnedHandle::from_raw(raw_token) }.ok_or(PlatformError::Internal(
+        "OpenProcessToken returned invalid handle",
+    ))?;
 
     let mut elevation = TOKEN_ELEVATION::default();
     let mut returned_len: u32 = 0;
     let info_size = u32::try_from(size_of::<TOKEN_ELEVATION>())
-        .map_err(|_| PlatformError::InvalidArgument("TOKEN_ELEVATION size overflow"))?;
+        .map_err(|_| PlatformError::Internal("TOKEN_ELEVATION size overflow"))?;
     // SAFETY: `token` is open with TOKEN_QUERY and `elevation` has `info_size` writable bytes.
     unsafe {
         GetTokenInformation(
@@ -428,6 +424,12 @@ fn restore_foreground_focus(target: WindowTarget) -> bool {
     }
 }
 
+fn is_window_foreground(target: WindowTarget) -> bool {
+    // SAFETY: GetForegroundWindow takes no parameters and returns either null or the active HWND.
+    let foreground = unsafe { GetForegroundWindow() };
+    foreground == target.as_hwnd()
+}
+
 fn any_modifier_held() -> bool {
     MODIFIER_VKS.iter().any(|&vk| {
         // SAFETY: GetAsyncKeyState takes a virtual-key code and has no pointer arguments.
@@ -435,35 +437,55 @@ fn any_modifier_held() -> bool {
     })
 }
 
-fn wait_for_modifiers_release() {
+fn wait_for_modifiers_release() -> bool {
     let deadline = Instant::now() + MODIFIER_RELEASE_TIMEOUT;
-    while any_modifier_held() && Instant::now() < deadline {
+    loop {
+        if !any_modifier_held() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
         thread::sleep(POLL_INTERVAL);
+    }
+}
+
+fn keyboard_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    // SAFETY: MapVirtualKeyW takes integer key/map constants and has no pointer arguments.
+    let scan_code = unsafe { MapVirtualKeyW(u32::from(vk.0), MAPVK_VK_TO_VSC) };
+    let w_scan = u16::try_from(scan_code & 0xFFFF).unwrap_or(0);
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: w_scan,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
     }
 }
 
 fn send_ctrl_v() -> Result<(), PlatformError> {
     let inputs = [
-        (VK_CONTROL, KEYBD_EVENT_FLAGS(0)),
-        (VK_V, KEYBD_EVENT_FLAGS(0)),
-        (VK_V, KEYEVENTF_KEYUP),
-        (VK_CONTROL, KEYEVENTF_KEYUP),
-    ]
-    .map(|(vk, flags)| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                dwFlags: flags,
-                ..Default::default()
-            },
-        },
-    });
+        keyboard_input(VK_CONTROL, KEYBD_EVENT_FLAGS(0)),
+        keyboard_input(VK_V, KEYBD_EVENT_FLAGS(0)),
+        keyboard_input(VK_V, KEYEVENTF_KEYUP),
+        keyboard_input(VK_CONTROL, KEYEVENTF_KEYUP),
+    ];
     let input_size = i32::try_from(size_of::<INPUT>())
-        .map_err(|_| PlatformError::InvalidArgument("INPUT size overflow"))?;
+        .map_err(|_| PlatformError::Internal("INPUT size overflow"))?;
     // SAFETY: `inputs` contains 4 valid keyboard INPUT records and `input_size` matches `size_of::<INPUT>()`.
     let sent = unsafe { SendInput(&inputs, input_size) };
     if sent != 4 {
+        if (1..=3).contains(&sent) {
+            // Partial SendInput delivery may have pressed VK_CONTROL without releasing it;
+            // best-effort emit a single VK_CONTROL key-up so Control does not stay stuck down.
+            let ctrl_up = [keyboard_input(VK_CONTROL, KEYEVENTF_KEYUP)];
+            // SAFETY: `ctrl_up` contains 1 valid keyboard INPUT record and `input_size` matches `size_of::<INPUT>()`.
+            let _ = unsafe { SendInput(&ctrl_up, input_size) };
+        }
         return Err(PlatformError::PasteSendInputFailed);
     }
     Ok(())
@@ -496,6 +518,7 @@ mod tests {
             |_| unreachable!("elevation check must not run on dead window"),
             |_| unreachable!("focus must not run on dead window"),
             || unreachable!("modifier wait must not run on dead window"),
+            |_| unreachable!("foreground re-check must not run on dead window"),
             || {
                 send_called = true;
                 Ok(())
@@ -511,6 +534,7 @@ mod tests {
             |_| unreachable!("no target"),
             |_| unreachable!("no target"),
             || unreachable!("no target"),
+            |_| unreachable!("no target"),
             || unreachable!("no target"),
         )
         .expect("None target returns CopiedTargetGone");
@@ -527,6 +551,7 @@ mod tests {
             |_| true,
             |_| unreachable!("focus must not run on elevated target"),
             || unreachable!("modifier wait must not run on elevated target"),
+            |_| unreachable!("foreground re-check must not run on elevated target"),
             || {
                 send_called = true;
                 Ok(())
@@ -538,18 +563,104 @@ mod tests {
     }
 
     #[test]
-    fn test_paste_file_paths_rejects_non_file_content() {
+    fn test_modifier_release_timeout_returns_copied_only_without_sending_ctrl_v() {
+        let target = WindowTarget::new(NonZeroIsize::new(0x1111).expect("nonzero"));
+        let mut send_called = false;
+        let outcome = execute_paste_to(
+            Some(target),
+            |_| true,
+            |_| false,
+            |_| true,
+            || false,
+            |_| unreachable!("foreground re-check must not run after modifier timeout"),
+            || {
+                send_called = true;
+                Ok(())
+            },
+        )
+        .expect("returns CopiedOnly on modifier timeout");
+        assert_eq!(outcome, PasteOutcome::CopiedOnly);
+        assert!(!send_called);
+    }
+
+    #[test]
+    fn test_focus_loss_after_modifier_wait_returns_copied_only_without_sending_ctrl_v() {
+        let target = WindowTarget::new(NonZeroIsize::new(0x2222).expect("nonzero"));
+        let mut send_called = false;
+        let outcome = execute_paste_to(
+            Some(target),
+            |_| true,
+            |_| false,
+            |_| true,
+            || true,
+            |t| {
+                assert_eq!(t, target);
+                false
+            },
+            || {
+                send_called = true;
+                Ok(())
+            },
+        )
+        .expect("returns CopiedOnly when foreground changed during modifier wait");
+        assert_eq!(outcome, PasteOutcome::CopiedOnly);
+        assert!(!send_called);
+    }
+
+    #[test]
+    fn test_execute_paste_to_succeeds_in_strict_order_when_focus_and_modifiers_hold() {
+        let target = WindowTarget::new(NonZeroIsize::new(0x3333).expect("nonzero"));
+        let order = std::cell::RefCell::new(Vec::new());
+        let outcome = execute_paste_to(
+            Some(target),
+            |_| {
+                order.borrow_mut().push("is_valid");
+                true
+            },
+            |_| {
+                order.borrow_mut().push("is_elevated");
+                false
+            },
+            |_| {
+                order.borrow_mut().push("focus");
+                true
+            },
+            || {
+                order.borrow_mut().push("wait_modifiers");
+                true
+            },
+            |t| {
+                assert_eq!(t, target);
+                order.borrow_mut().push("is_still_focused");
+                true
+            },
+            || {
+                order.borrow_mut().push("send_ctrl_v");
+                Ok(())
+            },
+        )
+        .expect("paste succeeds");
+        assert_eq!(outcome, PasteOutcome::Pasted);
+        assert_eq!(
+            order.into_inner(),
+            vec![
+                "is_valid",
+                "is_elevated",
+                "focus",
+                "wait_modifiers",
+                "is_still_focused",
+                "send_ctrl_v",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_paste_file_paths_rejects_empty_paths() {
         let engine = WinPasteEngine::new(Arc::new(SelfWriteSuppressor::new()));
         let err = engine
-            .write_clipboard(PasteContent::Text("hello"), PasteMode::FilePaths)
-            .expect_err("FilePaths mode with Text must error");
+            .write_clipboard(PasteContent::FilePaths(&[]))
+            .expect_err("FilePaths with empty slice must error");
         assert!(matches!(err, PlatformError::InvalidArgument(_)));
-
-        let img = RgbaImage::new(1, 1, vec![255, 0, 0, 255]).expect("valid 1x1 rgba");
-        let img_err = engine
-            .write_clipboard(PasteContent::Image(&img), PasteMode::FilePaths)
-            .expect_err("FilePaths mode with Image must error");
-        assert!(matches!(img_err, PlatformError::InvalidArgument(_)));
     }
 
     #[test]

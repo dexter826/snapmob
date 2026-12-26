@@ -1,9 +1,10 @@
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use crossbeam_channel::Receiver;
 use thiserror::Error;
+pub use zeroize::Zeroizing;
 
 use crate::config::AppearanceConfig;
 use crate::domain::{
@@ -76,11 +77,9 @@ pub struct NewClip {
 impl NewClip {
     #[must_use]
     pub fn with_id(self, id: ClipId) -> ClipItem {
-        let content_type = self.payload.content_type();
         ClipItem {
             id,
             content_hash: self.content_hash,
-            content_type,
             payload: self.payload,
             source_app: self.source_app,
             is_pinned: false,
@@ -160,6 +159,48 @@ pub trait IconCache {
     /// # Errors
     /// Returns an adapter error if the icon cannot be saved.
     fn write(&mut self, key: &str, icon: &RgbaImage) -> Result<(), Self::Error>;
+    /// Remove all cached icons from memory and persistent storage.
+    ///
+    /// # Errors
+    /// Returns an adapter error if cached icon storage cannot be cleared.
+    fn clear(&mut self) -> Result<(), Self::Error>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedLinkPage {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub og_image: Option<RgbaImage>,
+}
+
+pub trait LinkPreviewCache: Send + Sync {
+    type Error: Error + Send + Sync + 'static;
+
+    /// Read a cached 32x32 host favicon from memory or persistent storage.
+    ///
+    /// # Errors
+    /// Returns an adapter error if a cached favicon exists but cannot be read or decoded.
+    fn read_favicon(&self, host: &str) -> Result<Option<RgbaImage>, Self::Error>;
+    /// Persist a 32x32 host favicon and update the in-memory cache.
+    ///
+    /// # Errors
+    /// Returns an adapter error if the favicon cannot be validated, encoded, or stored.
+    fn write_favicon(&self, host: &str, icon: &RgbaImage) -> Result<(), Self::Error>;
+    /// Read cached page metadata and optional Open Graph preview image.
+    ///
+    /// # Errors
+    /// Returns an adapter error if cached page data cannot be read or decoded.
+    fn read_page(&self, url: &str) -> Result<Option<Arc<CachedLinkPage>>, Self::Error>;
+    /// Persist page metadata and optional Open Graph preview image.
+    ///
+    /// # Errors
+    /// Returns an adapter error if page data cannot be validated, encoded, or stored.
+    fn write_page(&self, url: &str, page: &CachedLinkPage) -> Result<(), Self::Error>;
+    /// Clear all cached favicons and pages from memory and persistent storage.
+    ///
+    /// # Errors
+    /// Returns an adapter error if cached data cannot be cleared.
+    fn clear(&self) -> Result<(), Self::Error>;
 }
 
 #[derive(Debug, Error)]
@@ -176,7 +217,7 @@ pub trait SecretStore {
     fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, SecretStoreError>;
     /// # Errors
     /// Returns a platform error if the secret cannot be unprotected.
-    fn unprotect(&self, protected: &[u8]) -> Result<Vec<u8>, SecretStoreError>;
+    fn unprotect(&self, protected: &[u8]) -> Result<Zeroizing<Vec<u8>>, SecretStoreError>;
 }
 
 #[derive(Debug)]
@@ -214,12 +255,6 @@ pub trait HotkeyManager {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PasteMode {
-    Default,
-    FilePaths,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PasteOutcome {
     Pasted,
     CopiedOnly,
@@ -231,21 +266,18 @@ pub enum PasteContent<'a> {
     Text(&'a str),
     Image(&'a RgbaImage),
     Files(&'a [PathBuf]),
+    FilePaths(&'a [PathBuf]),
 }
 
 pub trait PasteEngine {
     type Error: Error + Send + Sync + 'static;
     type Target;
 
-    /// Write and suppress the self-capture; `FilePaths` is only valid with `Files`.
+    /// Write and suppress the self-capture.
     ///
     /// # Errors
-    /// Returns a platform error if the mode is invalid or the write fails.
-    fn write_clipboard(
-        &self,
-        content: PasteContent<'_>,
-        mode: PasteMode,
-    ) -> Result<(), Self::Error>;
+    /// Returns a platform error if the write fails.
+    fn write_clipboard(&self, content: PasteContent<'_>) -> Result<(), Self::Error>;
     /// Attempt to paste after a successful write; fallbacks leave the written clipboard intact.
     ///
     /// # Errors
@@ -312,15 +344,30 @@ pub trait ShellLauncher {
     fn reveal_in_explorer(&self, path: &Path) -> Result<(), Self::Error>;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum LinkPreviewFetchError {
+    #[error("link preview fetch cancelled")]
+    Cancelled,
+    #[error("link preview URL blocked by policy")]
+    Blocked,
+    #[error("link preview fetch failed")]
+    Transient,
+    #[error("no preview metadata available")]
+    NoMetadata,
+}
+
 pub trait LinkPreviewFetcher: Send + Sync {
+    /// Closing the cancellation channel cancels the network request.
+    ///
+    /// # Errors
+    /// Returns a typed error distinguishing cancellation, policy blocks,
+    /// transient failures, and pages with no extractable metadata.
     fn fetch(
         &self,
         url: &HttpUrl,
         scope: LinkPreviewScope,
-        cancel: &AtomicBool,
-    ) -> Option<LinkPreviewData>;
-
-    fn cancel_inflight(&self) {}
+        cancel: &async_channel::Receiver<()>,
+    ) -> Result<LinkPreviewData, LinkPreviewFetchError>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

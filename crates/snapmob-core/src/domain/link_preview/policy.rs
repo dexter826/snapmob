@@ -44,22 +44,110 @@ const SENSITIVE_SUBSTRINGS: &[&str] = &[
     "invitelink",
 ];
 
-/// Extract a normalized lowercase ASCII host (without userinfo, port, or trailing dot).
-#[must_use]
-pub fn extract_host_lowercase(url: &HttpUrl) -> Option<String> {
-    let raw = url.as_str();
-    if raw.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
-        return None;
+enum ParsedHost {
+    Domain(String),
+    Ipv4(Ipv4Addr),
+    Ipv6(Ipv6Addr),
+}
+
+struct ParsedHttpUrl {
+    url: url::Url,
+    host: ParsedHost,
+    has_userinfo: bool,
+}
+
+impl ParsedHttpUrl {
+    fn parse(raw: &str) -> Option<Self> {
+        if raw.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+            return None;
+        }
+        let url = url::Url::parse(raw).ok()?;
+        if !matches!(url.scheme(), "https" | "http") {
+            return None;
+        }
+        let host = match url.host()? {
+            url::Host::Domain(domain) => ParsedHost::Domain(normalize_domain(domain)?),
+            url::Host::Ipv4(v4) => ParsedHost::Ipv4(v4),
+            url::Host::Ipv6(v6) => ParsedHost::Ipv6(v6),
+        };
+        let has_userinfo =
+            !url.username().is_empty() || url.password().is_some() || authority_contains_at(raw);
+        Some(Self {
+            url,
+            host,
+            has_userinfo,
+        })
     }
-    // Use `url::Url` to normalize IDNA punycode and shorthand IPv4 literals (e.g. `127.1`).
-    let parsed = url::Url::parse(raw).ok()?;
-    if !matches!(parsed.scheme(), "https" | "http") {
-        return None;
+
+    fn host_lowercase(&self) -> String {
+        match &self.host {
+            ParsedHost::Domain(domain) => domain.clone(),
+            ParsedHost::Ipv4(v4) => v4.to_string(),
+            ParsedHost::Ipv6(v6) => format!("[{v6}]"),
+        }
     }
-    let host = parsed.host_str()?;
-    let trimmed = host.trim_end_matches('.');
+
+    fn allowed_preview_domain(&self) -> Option<&str> {
+        match &self.host {
+            ParsedHost::Domain(domain) if !is_blocked_domain(domain) => Some(domain.as_str()),
+            ParsedHost::Domain(_) | ParsedHost::Ipv4(_) | ParsedHost::Ipv6(_) => None,
+        }
+    }
+
+    fn https_parts(&self) -> Option<HttpsUrlParts> {
+        if self.url.scheme() != "https" || self.has_userinfo {
+            return None;
+        }
+        let port = self.url.port_or_known_default()?;
+        if port == 0 {
+            return None;
+        }
+        let host = self.allowed_preview_domain()?.to_owned();
+        let path = self.url.path();
+        let path_and_query = match self.url.query() {
+            Some(query) => format!("{path}?{query}"),
+            None => path.to_owned(),
+        };
+        Some(HttpsUrlParts {
+            host,
+            port,
+            path_and_query,
+        })
+    }
+
+    fn preview_scope(&self) -> LinkPreviewScope {
+        if self.url.scheme() != "https" {
+            return LinkPreviewScope::Blocked;
+        }
+        if self
+            .url
+            .port_or_known_default()
+            .is_none_or(|port| port == 0)
+        {
+            return LinkPreviewScope::Blocked;
+        }
+        if self.allowed_preview_domain().is_none() {
+            return LinkPreviewScope::Blocked;
+        }
+        if self.has_userinfo {
+            return LinkPreviewScope::HostFaviconOnly;
+        }
+        if has_sensitive_path(self.url.path()) || self.url.query().is_some_and(has_sensitive_query)
+        {
+            return LinkPreviewScope::HostFaviconOnly;
+        }
+        LinkPreviewScope::FullPage
+    }
+}
+
+fn normalize_domain(raw: &str) -> Option<String> {
+    let trimmed = raw.strip_suffix('.').unwrap_or(raw);
     if trimmed.is_empty()
         || !trimmed.is_ascii()
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('.')
+        || trimmed.contains("..")
+        || trimmed.contains(['[', ']', ':'])
         || trimmed
             .chars()
             .any(|ch| ch.is_whitespace() || ch.is_control())
@@ -69,101 +157,84 @@ pub fn extract_host_lowercase(url: &HttpUrl) -> Option<String> {
     Some(trimmed.to_ascii_lowercase())
 }
 
+fn strip_leading_scheme_relative(raw: &str) -> Option<&str> {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && matches!(bytes[0], b'/' | b'\\') && matches!(bytes[1], b'/' | b'\\') {
+        Some(raw[2..].trim_start_matches(['/', '\\']))
+    } else {
+        None
+    }
+}
+
+fn authority_contains_at(raw: &str) -> bool {
+    let rest = if let Some(after) = strip_leading_scheme_relative(raw) {
+        after
+    } else if let Some((scheme, after_colon)) = raw.split_once(':') {
+        if scheme.is_empty()
+            || !scheme
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+        {
+            return false;
+        }
+        let trimmed = after_colon.trim_start_matches(['/', '\\']);
+        if trimmed.len() == after_colon.len() {
+            return false;
+        }
+        trimmed
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+    authority.contains('@')
+}
+
+fn is_numeric_label(label: &str) -> bool {
+    if label.is_empty() || label.bytes().all(|byte| byte.is_ascii_digit()) {
+        return true;
+    }
+    label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+        .is_some_and(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+pub(super) fn is_blocked_domain(domain: &str) -> bool {
+    if !domain.contains('.')
+        || domain == "home.arpa"
+        || domain.ends_with(".home.arpa")
+        || domain.parse::<IpAddr>().is_ok()
+    {
+        return true;
+    }
+    let Some(tld) = domain.rsplit('.').next() else {
+        return true;
+    };
+    matches!(
+        tld,
+        "localhost" | "local" | "internal" | "lan" | "arpa" | "localdomain"
+    ) || is_numeric_label(tld)
+}
+
+/// Extract a normalized lowercase ASCII host (without userinfo, port, or a single trailing dot).
+#[must_use]
+pub fn extract_host_lowercase(url: &HttpUrl) -> Option<String> {
+    ParsedHttpUrl::parse(url.as_str()).map(|parsed| parsed.host_lowercase())
+}
+
 /// Parse an `https://` URL into normalized ASCII host, port, and RFC 3986 percent-encoded
-/// path-and-query (without `#fragment`), rejecting non-`https`, userinfo `@`, empty/IPv6-literal
-/// hosts, and port `0`.
+/// path-and-query (without `#fragment`), rejecting non-`https`, userinfo `@`, IP literals,
+/// malformed or blocked domains, and port `0`.
 #[must_use]
 pub fn parse_https_url_parts(url: &HttpUrl) -> Option<HttpsUrlParts> {
-    let raw = url.as_str();
-    if raw.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
-        return None;
-    }
-    let (_, rest) = raw.split_once("://")?;
-    let raw_authority = rest.split(['/', '?', '#']).next()?;
-    if raw_authority.is_empty() || raw_authority.contains('@') {
-        return None;
-    }
-
-    let parsed = url::Url::parse(raw).ok()?;
-    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
-        return None;
-    }
-    let port = parsed.port_or_known_default()?;
-    if port == 0 {
-        return None;
-    }
-    let host = parsed.host_str()?.trim_end_matches('.');
-    if host.is_empty()
-        || !host.is_ascii()
-        || host.contains(['[', ']', ':'])
-        || host.chars().any(|ch| ch.is_whitespace() || ch.is_control())
-    {
-        return None;
-    }
-
-    let path = parsed.path();
-    let path_and_query = match parsed.query() {
-        Some(query) => format!("{path}?{query}"),
-        None => path.to_owned(),
-    };
-
-    Some(HttpsUrlParts {
-        host: host.to_ascii_lowercase(),
-        port,
-        path_and_query,
-    })
+    ParsedHttpUrl::parse(url.as_str()).and_then(|parsed| parsed.https_parts())
 }
 
 /// Classify what level of remote preview fetching is permitted for a URL.
 #[must_use]
 pub fn classify_link_preview_scope(url: &HttpUrl) -> LinkPreviewScope {
-    let raw = url.as_str();
-    let Some((scheme, rest)) = raw.split_once("://") else {
-        return LinkPreviewScope::Blocked;
-    };
-    if !scheme.eq_ignore_ascii_case("https") {
-        return LinkPreviewScope::Blocked;
-    }
-    let Some(host) = extract_host_lowercase(url) else {
-        return LinkPreviewScope::Blocked;
-    };
-    if is_blocked_host(&host) {
-        return LinkPreviewScope::Blocked;
-    }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.contains('@') {
-        return LinkPreviewScope::HostFaviconOnly;
-    }
-    let path_and_query = &rest[authority.len()..];
-    let without_fragment = path_and_query
-        .split_once('#')
-        .map_or(path_and_query, |(before, _)| before);
-    let (path, query) = without_fragment
-        .split_once('?')
-        .map_or((without_fragment, ""), |(path, query)| (path, query));
-    if has_sensitive_path(path) || has_sensitive_query(query) {
-        return LinkPreviewScope::HostFaviconOnly;
-    }
-    LinkPreviewScope::FullPage
-}
-
-fn is_blocked_host(host: &str) -> bool {
-    let unbracketed = host
-        .strip_prefix('[')
-        .and_then(|inner| inner.strip_suffix(']'))
-        .unwrap_or(host);
-    let blocked_tld = matches!(
-        host.rsplit('.').next(),
-        Some("localhost" | "local" | "internal" | "lan")
-    );
-    host.starts_with('[')
-        || host.ends_with(']')
-        || unbracketed.parse::<IpAddr>().is_ok()
-        || blocked_tld
-        || host.ends_with(".home.arpa")
-        || !host.contains('.')
-        || host.starts_with('.')
-        || host.contains("..")
+    ParsedHttpUrl::parse(url.as_str())
+        .map_or(LinkPreviewScope::Blocked, |parsed| parsed.preview_scope())
 }
 
 fn hex_nibble(byte: u8) -> Option<u8> {
@@ -175,14 +246,19 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
-fn percent_decode_lossy(input: &str) -> String {
+fn percent_decode_lossy(input: &str, plus_as_space: bool) -> String {
     let bytes = input.as_bytes();
-    if !bytes.contains(&b'%') {
+    if !(bytes.contains(&b'%') || (plus_as_space && bytes.contains(&b'+'))) {
         return input.to_owned();
     }
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
+        if plus_as_space && bytes[index] == b'+' {
+            out.push(b' ');
+            index += 1;
+            continue;
+        }
         if bytes[index] == b'%'
             && index + 2 < bytes.len()
             && let (Some(hi), Some(lo)) =
@@ -202,9 +278,9 @@ fn has_sensitive_query(query: &str) -> bool {
     if query.is_empty() {
         return false;
     }
-    for pair in query.split('&') {
+    for pair in query.split(['&', ';']) {
         let key = pair.split_once('=').map_or(pair, |(key, _)| key);
-        let decoded_key = percent_decode_lossy(key);
+        let decoded_key = percent_decode_lossy(key, true);
         if is_sensitive_identifier(&decoded_key) {
             return true;
         }
@@ -217,7 +293,7 @@ fn has_sensitive_path(path: &str) -> bool {
         if segment.is_empty() {
             continue;
         }
-        let decoded = percent_decode_lossy(segment);
+        let decoded = percent_decode_lossy(segment, false);
         for part in decoded.split('/') {
             if !part.is_empty() && is_sensitive_identifier(part) {
                 return true;
@@ -228,7 +304,10 @@ fn has_sensitive_path(path: &str) -> bool {
 }
 
 fn is_sensitive_identifier(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
     if SENSITIVE_EXACT_KEYWORDS.contains(&lower.as_str()) {
         return true;
     }
@@ -239,8 +318,8 @@ fn is_sensitive_identifier(raw: &str) -> bool {
         return true;
     }
     lower
-        .split(['-', '_', '.'])
-        .any(|part| SENSITIVE_EXACT_KEYWORDS.contains(&part))
+        .split(|ch: char| !ch.is_alphanumeric())
+        .any(|part| !part.is_empty() && SENSITIVE_EXACT_KEYWORDS.contains(&part))
 }
 
 /// Return `true` only for globally routable public IP addresses.
@@ -298,20 +377,27 @@ fn is_public_ipv6(v6: Ipv6Addr) -> bool {
     !(documentation || benchmarking || teredo || orchid || orchid_v2 || six_to_four || rfc9637_doc)
 }
 
-/// Resolve a candidate URL against `base_url`, accepting only non-blocked `https://` URLs.
+/// Resolve a candidate URL against `base_url`, accepting only non-blocked, credential-free
+/// `https://` URLs with a valid non-zero port and allowed domain.
 #[must_use]
 pub fn resolve_https_url(base_url: &str, candidate: &str) -> Option<HttpUrl> {
     let candidate = candidate.trim();
-    if candidate.is_empty() {
+    if candidate.is_empty()
+        || candidate.chars().any(char::is_control)
+        || authority_contains_at(candidate)
+    {
         return None;
     }
-    let base = url::Url::parse(base_url.trim()).ok()?;
+    let mut base = url::Url::parse(base_url.trim()).ok()?;
+    let _ = base.set_username("");
+    let _ = base.set_password(None);
     let resolved = base.join(candidate).ok()?;
     if resolved.scheme() != "https" {
         return None;
     }
     let http_url = HttpUrl::parse(resolved.as_str()).ok()?;
-    if classify_link_preview_scope(&http_url) == LinkPreviewScope::Blocked {
+    let parsed = ParsedHttpUrl::parse(http_url.as_str())?;
+    if parsed.https_parts().is_none() || parsed.preview_scope() == LinkPreviewScope::Blocked {
         return None;
     }
     Some(http_url)

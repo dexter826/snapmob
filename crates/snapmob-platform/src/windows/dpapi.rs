@@ -1,7 +1,7 @@
 // Win32 DPAPI CryptProtectData / CryptUnprotectData FFI is isolated in this private module.
 #![allow(unsafe_code)]
 
-use snapmob_core::ports::{SecretStore, SecretStoreError};
+use snapmob_core::ports::{SecretStore, SecretStoreError, Zeroizing};
 use windows::{
     Win32::{
         Foundation::{
@@ -40,7 +40,11 @@ impl SecretStore for WinDpapiSecretStore {
         };
         let input = CRYPT_INTEGER_BLOB {
             cbData: len,
-            pbData: plaintext.as_ptr().cast_mut(),
+            pbData: if plaintext.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                plaintext.as_ptr().cast_mut()
+            },
         };
         let mut output = CRYPT_INTEGER_BLOB::default();
         // SAFETY: `input` borrows `plaintext` for the duration of the call (DPAPI does not mutate it),
@@ -63,7 +67,7 @@ impl SecretStore for WinDpapiSecretStore {
         Ok(guarded.as_slice().to_vec())
     }
 
-    fn unprotect(&self, protected: &[u8]) -> Result<Vec<u8>, SecretStoreError> {
+    fn unprotect(&self, protected: &[u8]) -> Result<Zeroizing<Vec<u8>>, SecretStoreError> {
         if protected.is_empty() {
             return Err(SecretStoreError::UnusableKey(Box::new(
                 PlatformError::InvalidArgument("DPAPI protected payload is empty"),
@@ -98,7 +102,7 @@ impl SecretStore for WinDpapiSecretStore {
         // SAFETY: CryptUnprotectData succeeded and transferred ownership of `output.pbData` (LocalAlloc).
         // Dropping `guarded` zeroizes decrypted plaintext memory before calling LocalFree.
         let guarded = unsafe { DpapiBuffer::from_blob(output) };
-        Ok(guarded.as_slice().to_vec())
+        Ok(Zeroizing::new(guarded.as_slice().to_vec()))
     }
 }
 
@@ -172,6 +176,13 @@ mod tests {
             .unprotect(&protected)
             .expect("DPAPI unprotect succeeds");
         assert_eq!(recovered.as_slice(), plaintext);
+
+        // Empty plaintext passes pbData = null (never a dangling non-null slice pointer);
+        // Win32 CryptProtectData rejects the null buffer cleanly rather than accepting a dangling pointer.
+        let empty_err = store
+            .protect(&[])
+            .expect_err("DPAPI protect with empty slice (pbData = null) returns error");
+        assert!(matches!(empty_err, SecretStoreError::Backend(_)));
 
         // Tampering at header, middle, end, or truncating must all classify as UnusableKey.
         let mut tampered_header = protected.clone();

@@ -5,18 +5,21 @@ use std::marker::PhantomData;
 
 use windows::{
     Win32::{
-        Foundation::{ERROR_SUCCESS, GetLastError, HINSTANCE, HWND, SetLastError, WAIT_EVENT},
+        Foundation::{
+            E_HANDLE, ERROR_SUCCESS, GetLastError, HINSTANCE, HWND, SetLastError, WAIT_EVENT,
+        },
         System::{
             DataExchange::{AddClipboardFormatListener, RemoveClipboardFormatListener},
+            LibraryLoader::GetModuleHandleW,
             Threading::INFINITE,
         },
         UI::{
             Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey},
             WindowsAndMessaging::{
-                DestroyWindow, DispatchMessageW, GWLP_USERDATA, MSG, MWMO_INPUTAVAILABLE,
-                MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
-                RegisterClassExW, SetWindowLongPtrW, TranslateMessage, UnregisterClassW, WM_QUIT,
-                WNDCLASSEXW, WNDPROC,
+                CreateWindowExW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, HWND_MESSAGE, MSG,
+                MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
+                QS_ALLINPUT, RegisterClassExW, SetWindowLongPtrW, TranslateMessage,
+                UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_QUIT, WNDCLASSEXW, WNDPROC,
             },
         },
     },
@@ -90,7 +93,14 @@ pub(in crate::windows) struct OwnedWindowClass {
 }
 
 impl OwnedWindowClass {
-    pub(in crate::windows) fn register(
+    /// # Safety
+    /// If `wnd_proc` is `Some`, it must be a valid Win32 window procedure conforming to the
+    /// `WNDPROC` ABI that never unwinds across FFI, remains valid for the entire lifetime of the
+    /// registered class, and safely handles all messages delivered to windows of this class
+    /// (including before `GWLP_USERDATA` is set or after it is cleared). `instance` must be a
+    /// valid module handle for this process, and every window created with this class must be
+    /// destroyed before the returned `OwnedWindowClass` drops.
+    pub(in crate::windows) unsafe fn register(
         class_name: HSTRING,
         instance: HINSTANCE,
         wnd_proc: WNDPROC,
@@ -167,6 +177,81 @@ impl<T> Drop for WindowUserDataGuard<'_, T> {
     fn drop(&mut self) {
         // SAFETY: Clears GWLP_USERDATA on the window's owning thread before state or HWND drops.
         let _ = unsafe { SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0) };
+    }
+}
+
+/// RAII owner for a Win32 message-only window with `GWLP_USERDATA` bound to `&'a T` and a
+/// dedicated registered window class.
+///
+/// Field declaration order enforces strict Win32 teardown ordering:
+/// 1. Clear `GWLP_USERDATA` (`WindowUserDataGuard<'a, T>`) while both `HWND` and `&'a T` are
+///    live (`dropck` enforces that `T` strictly outlives this guard's drop).
+/// 2. Destroy the `HWND` (`OwnedHwnd`) before unregistering its window class.
+/// 3. Unregister the window class (`OwnedWindowClass`) once no windows remain.
+pub(in crate::windows) struct OwnedUserDataWindow<'a, T> {
+    _user_data: WindowUserDataGuard<'a, T>,
+    hwnd: OwnedHwnd,
+    _class: OwnedWindowClass,
+}
+
+impl<'a, T> OwnedUserDataWindow<'a, T> {
+    /// Registers `class_name`, creates a hidden `HWND_MESSAGE` window titled `window_title`, and
+    /// binds `GWLP_USERDATA` to `state`.
+    ///
+    /// # Safety
+    /// `wnd_proc` must be a valid Win32 window procedure that never unwinds across FFI, remains
+    /// valid until this guard drops, handles messages safely when `GWLP_USERDATA` is zero (during
+    /// creation and destruction), and only interprets non-zero `GWLP_USERDATA` as `*const T`
+    /// while this guard is alive.
+    pub(in crate::windows) unsafe fn create_message_window(
+        class_name: HSTRING,
+        window_title: &HSTRING,
+        wnd_proc: WNDPROC,
+        state: &'a T,
+    ) -> Result<Self> {
+        // SAFETY: Passing None returns the HMODULE of the current executable, valid until exit.
+        let module = unsafe { GetModuleHandleW(None) }?;
+        let instance = HINSTANCE(module.0);
+
+        // SAFETY: Caller guarantees `wnd_proc` satisfies `OwnedWindowClass::register`'s ABI,
+        // unwind, and lifetime requirements; `OwnedUserDataWindow` (and reverse local drop order
+        // on early error) destroys `hwnd` before `_class` drops.
+        let owned_class = unsafe { OwnedWindowClass::register(class_name, instance, wnd_proc) }?;
+
+        // SAFETY: Creates a hidden message-only window with the class just registered on this thread.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                owned_class.class_name(),
+                window_title,
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                Some(owned_class.instance()),
+                None,
+            )
+        }?;
+        // SAFETY: `hwnd` was just created on this thread and is uniquely owned by `OwnedUserDataWindow`.
+        let owned_hwnd =
+            unsafe { OwnedHwnd::new(hwnd) }.ok_or_else(|| Error::from_hresult(E_HANDLE))?;
+        // SAFETY: `owned_hwnd` is live on this thread, `_user_data` drops before `hwnd` in
+        // `OwnedUserDataWindow`, and caller guarantees `wnd_proc` only reads `GWLP_USERDATA` as
+        // `*const T` while this guard is alive.
+        let user_data = unsafe { WindowUserDataGuard::install(owned_hwnd.raw(), state) }?;
+
+        Ok(Self {
+            _user_data: user_data,
+            hwnd: owned_hwnd,
+            _class: owned_class,
+        })
+    }
+
+    pub(in crate::windows) const fn hwnd(&self) -> HWND {
+        self.hwnd.raw()
     }
 }
 

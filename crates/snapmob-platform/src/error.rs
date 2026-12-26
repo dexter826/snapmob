@@ -6,8 +6,10 @@ pub enum PlatformError {
     HotkeyThread(#[source] std::io::Error),
     #[error("a hotkey is already registered")]
     HotkeyAlreadyRegistered,
-    #[error("the hotkey thread stopped during startup")]
+    #[error("the hotkey thread stopped")]
     HotkeyThreadStopped,
+    #[error("timed out waiting for the hotkey thread to rebind")]
+    HotkeyRebindTimeout,
     #[error("expected a Win32 window handle")]
     InvalidWindowHandle,
     #[error("Windows did not give SnapMOB keyboard focus")]
@@ -28,6 +30,8 @@ pub enum PlatformError {
     PasteSendInputFailed,
     #[error("invalid platform argument: {0}")]
     InvalidArgument(&'static str),
+    #[error("internal platform error: {0}")]
+    Internal(&'static str),
     #[error("Windows shell launch failed with code {code}")]
     ShellLaunchFailed { code: isize },
     #[error("could not decode or validate icon image")]

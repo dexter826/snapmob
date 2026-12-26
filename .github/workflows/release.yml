@@ -6,69 +6,109 @@ on:
       - "v*"
   workflow_dispatch:
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
-  release-msi:
-    name: Build and Publish Windows x64 MSI
+  build:
+    name: Build Windows x64 MSI
     runs-on: windows-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      msi_filename: ${{ steps.meta.outputs.msi_filename }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Verify tag matches workspace version
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
-        run: |
-          $tagVersion = "${{ github.ref_name }}".TrimStart('v')
-          $cargoToml = Get-Content -Raw Cargo.toml
-          if ($cargoToml -notmatch "(?m)^version\s*=\s*`"$([regex]::Escape($tagVersion))`"") {
-            Write-Error "Tag version ($tagVersion) does not match Cargo.toml workspace version."
-            exit 1
-          }
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Configure MSVC x64 developer environment
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
         with:
           arch: x64
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
           targets: x86_64-pc-windows-msvc
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Verify release tag matches workspace version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo xtask verify-release-tag "$env:TAG_NAME"
 
       - name: Install WiX Toolset v5 and extensions
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           dotnet tool install --global wix --version 5.0.2
+          if ($LASTEXITCODE -ne 0) { throw "dotnet tool install wix failed with exit code $LASTEXITCODE" }
           $toolsPath = Join-Path $env:USERPROFILE ".dotnet\tools"
           Add-Content -Path $env:GITHUB_PATH -Value $toolsPath
           $env:PATH = "$toolsPath;$env:PATH"
           wix extension add -g WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2
+          if ($LASTEXITCODE -ne 0) { throw "wix extension add failed with exit code $LASTEXITCODE" }
           wix --version
+          if ($LASTEXITCODE -ne 0) { throw "wix --version failed with exit code $LASTEXITCODE" }
 
-      - name: Build verified per-user MSI
-        shell: pwsh
-        run: cargo xtask msi
-
-      - name: Generate SHA-256 checksums
+      - name: Build verified per-user MSI and SHA-256 checksums
+        id: meta
         shell: pwsh
         run: |
-          $msi = Get-ChildItem -Path target/msi -Filter "SnapMOB-*-x64.msi" | Select-Object -First 1
-          if (-not $msi) { Write-Error "Built MSI not found under target/msi"; exit 1 }
-          $hash = (Get-FileHash -Path $msi.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $($msi.Name)" | Set-Content -Path target/msi/SHA256SUMS.txt -Encoding ascii
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo xtask msi
+          $version = (cargo xtask print-version).Trim()
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Unexpected workspace version from xtask: '$version'"
+          }
+          $msiFilename = "SnapMOB-$version-x64.msi"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$version"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "msi_filename=$msiFilename"
+
+      - name: Upload MSI build artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: snapmob-windows-x64-msi
+          if-no-files-found: error
+          path: |
+            target/msi/${{ steps.meta.outputs.msi_filename }}
+            target/msi/SHA256SUMS.txt
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download MSI build artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: snapmob-windows-x64-msi
+          path: release-artifacts
+
+      - name: Verify MSI SHA-256 checksum
+        shell: bash
+        run: cd release-artifacts && sha256sum -c SHA256SUMS.txt
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           generate_release_notes: true
           files: |
-            target/msi/SnapMOB-*-x64.msi
-            target/msi/SHA256SUMS.txt
+            release-artifacts/${{ needs.build.outputs.msi_filename }}
+            release-artifacts/SHA256SUMS.txt

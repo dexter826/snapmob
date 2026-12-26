@@ -102,9 +102,25 @@ impl HttpUrl {
     /// # Errors
     /// Returns [`CoreError::InvalidHttpUrl`] unless the trimmed input is an HTTP(S) URL.
     pub fn parse(raw: &str) -> Result<Self, CoreError> {
-        let text = raw.trim();
-        let (scheme, rest) = text.split_once("://").ok_or(CoreError::InvalidHttpUrl)?;
-        if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        let text = raw.trim_start();
+        let prefix_len = if text
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+        {
+            7
+        } else if text
+            .as_bytes()
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+        {
+            8
+        } else {
+            return Err(CoreError::InvalidHttpUrl);
+        };
+        let text = text.trim_end();
+        let rest = &text[prefix_len..];
+        if rest.is_empty()
             || rest.starts_with(['/', '\\', '?', '#'])
             || rest.contains(|ch: char| ch.is_whitespace() || ch.is_control() || ch == '\\')
         {
@@ -123,6 +139,30 @@ impl HttpUrl {
     #[must_use]
     pub fn raw(&self) -> &str {
         &self.0
+    }
+
+    /// Returns an RFC 3986 percent-encoded ASCII URL safe to pass to an OS shell launcher.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::InvalidHttpUrl`] if the URL contains shell/argument-sensitive
+    /// characters (`"`, `<`, `>`, `` ` ``, `\`, control characters, or whitespace) or does not
+    /// parse as an `http`/`https` URL with a host.
+    pub fn to_launch_url(&self) -> Result<String, CoreError> {
+        let text = self.as_str();
+        if text.is_empty()
+            || text.contains(|ch: char| {
+                ch.is_control()
+                    || ch.is_whitespace()
+                    || matches!(ch, '\0' | '\\' | '"' | '<' | '>' | '`')
+            })
+        {
+            return Err(CoreError::InvalidHttpUrl);
+        }
+        let parsed = url::Url::parse(text).map_err(|_| CoreError::InvalidHttpUrl)?;
+        if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+            return Err(CoreError::InvalidHttpUrl);
+        }
+        Ok(parsed.into())
     }
 }
 
@@ -400,6 +440,19 @@ impl HotkeyChord {
     }
 
     #[must_use]
+    pub fn default_win_v() -> Self {
+        Self {
+            modifiers: vec![HotkeyModifier::Win],
+            key: HotkeyKey(String::from("V")),
+        }
+    }
+
+    #[must_use]
+    pub fn is_default_win_v(&self) -> bool {
+        self.modifiers.as_slice() == [HotkeyModifier::Win] && self.key.as_str() == "V"
+    }
+
+    #[must_use]
     pub fn modifiers(&self) -> &[HotkeyModifier] {
         &self.modifiers
     }
@@ -415,10 +468,16 @@ pub struct ExeName(String);
 
 impl ExeName {
     /// # Errors
-    /// Returns [`CoreError::InvalidExeName`] unless the input is an `.exe` basename.
+    /// Returns [`CoreError::InvalidExeName`] unless the input is a valid `.exe` basename.
     pub fn parse(name: &str) -> Result<Self, CoreError> {
+        if name != name.trim() {
+            return Err(CoreError::InvalidExeName);
+        }
         let (stem, extension) = name.rsplit_once('.').ok_or(CoreError::InvalidExeName)?;
-        if stem.trim().is_empty()
+        if stem.is_empty()
+            || stem.ends_with(|ch: char| ch == '.' || ch.is_whitespace())
+            || stem.chars().all(|ch| ch == '.')
+            || is_windows_reserved_device_name(stem)
             || !extension.eq_ignore_ascii_case("exe")
             || name.contains(|ch: char| ch.is_control() || r#"\/:*?"<>|"#.contains(ch))
         {
@@ -431,6 +490,31 @@ impl ExeName {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Case-insensitive Unicode equality matching Windows executable names.
+    #[must_use]
+    pub fn matches(&self, other: &Self) -> bool {
+        let lhs = self.as_str();
+        let rhs = other.as_str();
+        if lhs.is_ascii() && rhs.is_ascii() {
+            lhs.eq_ignore_ascii_case(rhs)
+        } else {
+            lhs.to_lowercase() == rhs.to_lowercase()
+        }
+    }
+}
+
+fn is_windows_reserved_device_name(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or(stem).trim_end();
+    base.eq_ignore_ascii_case("con")
+        || base.eq_ignore_ascii_case("prn")
+        || base.eq_ignore_ascii_case("aux")
+        || base.eq_ignore_ascii_case("nul")
+        || matches!(
+            base.as_bytes(),
+            [b'c' | b'C', b'o' | b'O', b'm' | b'M', b'1'..=b'9']
+                | [b'l' | b'L', b'p' | b'P', b't' | b'T', b'1'..=b'9']
+        )
 }
 
 #[cfg(test)]
@@ -469,31 +553,85 @@ mod tests {
             ExeName::parse("Ứng dụng.EXE").unwrap().as_str(),
             "Ứng dụng.EXE"
         );
+        for valid in ["1Password.exe", "com10.exe", "console.exe", "my.app.exe"] {
+            assert_eq!(ExeName::parse(valid).unwrap().as_str(), valid);
+        }
         for name in [
             "",
             ".exe",
+            "..exe",
+            "...exe",
+            "app..exe",
+            "app .exe",
+            " 1Password.exe",
+            "1Password.exe ",
+            "\tapp.exe",
             "name",
             "app.exe ",
             r"C:\app.exe",
             "app:stream.exe",
             "app\n.exe",
+            "con.exe",
+            "CON.EXE",
+            "prn.exe",
+            "aux.exe",
+            "nul.exe",
+            "com1.exe",
+            "COM9.exe",
+            "lpt1.exe",
+            "Lpt9.exe",
+            "con.extra.exe",
+            "con .exe",
+            "con .extra.exe",
         ] {
             assert!(ExeName::parse(name).is_err(), "{name:?}");
         }
+
+        assert!(
+            ExeName::parse("1Password.exe")
+                .unwrap()
+                .matches(&ExeName::parse("1password.exe").unwrap())
+        );
+        assert!(
+            ExeName::parse("Ứng dụng.EXE")
+                .unwrap()
+                .matches(&ExeName::parse("ứng dụng.exe").unwrap())
+        );
+        assert!(
+            !ExeName::parse("1Password.exe")
+                .unwrap()
+                .matches(&ExeName::parse("Bitwarden.exe").unwrap())
+        );
     }
 
     #[test]
     fn validates_supported_hotkey_chords() {
         let key = HotkeyKey::parse("v").unwrap();
         let win_v = HotkeyChord::new(vec![HotkeyModifier::Win], key.clone()).unwrap();
+        assert_eq!(win_v, HotkeyChord::default_win_v());
+        assert!(win_v.is_default_win_v());
+        assert!(HotkeyChord::default_win_v().is_default_win_v());
+        assert!(
+            !HotkeyChord::new(vec![HotkeyModifier::Ctrl], key.clone())
+                .unwrap()
+                .is_default_win_v()
+        );
+        assert!(
+            !HotkeyChord::new(vec![HotkeyModifier::Win], HotkeyKey::parse("C").unwrap())
+                .unwrap()
+                .is_default_win_v()
+        );
         assert_eq!(win_v.modifiers(), &[HotkeyModifier::Win]);
         assert_eq!(win_v.key().as_str(), "V");
         assert!(HotkeyChord::new(vec![], key.clone()).is_err());
         assert!(
             HotkeyChord::new(vec![HotkeyModifier::Win, HotkeyModifier::Win], key.clone()).is_err()
         );
+        let win_ctrl_v =
+            HotkeyChord::new(vec![HotkeyModifier::Win, HotkeyModifier::Ctrl], key.clone()).unwrap();
+        assert!(!win_ctrl_v.is_default_win_v());
         assert_eq!(
-            HotkeyChord::new(vec![HotkeyModifier::Win, HotkeyModifier::Ctrl], key.clone()).unwrap(),
+            win_ctrl_v,
             HotkeyChord::new(vec![HotkeyModifier::Ctrl, HotkeyModifier::Win], key).unwrap(),
         );
         for name in ["F1", "F24", "PageDown", "0"] {
@@ -506,13 +644,29 @@ mod tests {
 
     #[test]
     fn rejects_non_http_or_malformed_links_and_nonstandalone_mailboxes() {
+        for valid in [
+            "http://example.com",
+            "HTTP://example.com/a",
+            "HtTpS://example.com/path",
+            "  https://example.com  ",
+        ] {
+            assert!(HttpUrl::parse(valid).is_ok(), "{valid:?}");
+        }
+        let plain_with_late_url = format!("{}https://example.com", "plain text ".repeat(50_000));
         for input in [
+            "",
+            "a",
+            "Đắk Lắk",
+            "http:",
+            "https:",
+            "http://",
             "ftp://example.com",
             "https://",
             "https://[::x]",
             "https://host:99999",
             "http://\\host",
             "https://ex\0ample.com",
+            plain_with_late_url.as_str(),
         ] {
             assert!(HttpUrl::parse(input).is_err(), "{input:?}");
         }
@@ -524,6 +678,39 @@ mod tests {
             "a@example.com,b@example.com",
         ] {
             assert!(EmailAddress::parse(input).is_err(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn http_url_to_launch_url_normalizes_and_rejects_shell_sensitive_chars() {
+        let non_ascii = HttpUrl::parse("  https://example.com/tài-liệu?q=đắk#mục  ").unwrap();
+        let launch = non_ascii.to_launch_url().unwrap();
+        assert!(launch.is_ascii());
+        assert_eq!(
+            launch,
+            "https://example.com/t%C3%A0i-li%E1%BB%87u?q=%C4%91%E1%BA%AFk#m%E1%BB%A5c"
+        );
+        // Display text retains the original trimmed Unicode URL.
+        assert_eq!(non_ascii.as_str(), "https://example.com/tài-liệu?q=đắk#mục");
+
+        let idn = HttpUrl::parse("http://bücher.example/café").unwrap();
+        assert_eq!(
+            idn.to_launch_url().unwrap(),
+            "http://xn--bcher-kva.example/caf%C3%A9"
+        );
+
+        for dangerous in [
+            r#"https://example.com/path"arg"#,
+            "https://example.com/<script>",
+            "https://example.com/a>b",
+            "https://example.com/`whoami`",
+            r#"https://example.com/?q="quoted""#,
+        ] {
+            let parsed = HttpUrl::parse(dangerous).unwrap();
+            assert!(
+                parsed.to_launch_url().is_err(),
+                "expected to_launch_url to reject {dangerous:?}"
+            );
         }
     }
 }

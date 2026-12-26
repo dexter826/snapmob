@@ -1,4 +1,4 @@
-use crate::domain::HttpUrl;
+use crate::{domain::HttpUrl, ports::UpdateFetchError};
 
 const RELEASE_PAGE: &str = "https://github.com/dexter826/snapmob/releases/tag/";
 
@@ -38,7 +38,10 @@ pub fn parse_version_tag(tag: &str) -> Option<(u32, u32, u32)> {
 }
 
 fn parse_segment(segment: &str) -> Option<u32> {
-    if segment.is_empty() || !segment.bytes().all(|byte| byte.is_ascii_digit()) {
+    if segment.is_empty()
+        || (segment.len() > 1 && segment.starts_with('0'))
+        || !segment.bytes().all(|byte| byte.is_ascii_digit())
+    {
         return None;
     }
     segment.parse().ok()
@@ -57,6 +60,15 @@ fn parse_latest_release_json_inner(
     current_version: &str,
 ) -> Option<UpdateCheckOutcome> {
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    if value
+        .get("draft")
+        .is_some_and(|field| field.as_bool() != Some(false))
+        || value
+            .get("prerelease")
+            .is_some_and(|field| field.as_bool() != Some(false))
+    {
+        return None;
+    }
     let tag = value.get("tag_name")?.as_str()?;
     let url_text = value.get("html_url")?.as_str()?;
     let tag_version = parse_version_tag(tag.strip_prefix('v')?)?;
@@ -73,6 +85,26 @@ fn parse_latest_release_json_inner(
         }))
     } else {
         Some(UpdateCheckOutcome::UpToDate)
+    }
+}
+
+/// Maps a release fetch result into a domain [`UpdateCheckOutcome`].
+#[must_use]
+pub fn resolve_update_check(
+    fetch: Result<String, UpdateFetchError>,
+    current_version: &str,
+) -> UpdateCheckOutcome {
+    match fetch {
+        Ok(body) => parse_latest_release_json(&body, current_version),
+        Err(UpdateFetchError::RateLimited) => UpdateCheckOutcome::RateLimited,
+        Err(UpdateFetchError::HttpStatus(404)) => UpdateCheckOutcome::ReleaseUnavailable,
+        Err(
+            UpdateFetchError::Cancelled
+            | UpdateFetchError::TimedOut
+            | UpdateFetchError::Transport
+            | UpdateFetchError::HttpStatus(_)
+            | UpdateFetchError::InvalidResponse,
+        ) => UpdateCheckOutcome::Failed,
     }
 }
 

@@ -2,7 +2,7 @@ use snapmob_core::domain::RgbaImage;
 
 use crate::{
     StorageError,
-    blobs::{MAX_IMAGE_SIDE, MAX_PIXELS_BYTES, rgba_size},
+    image_codec::{MAX_IMAGE_SIDE, MAX_PIXELS_BYTES, rgba_size},
 };
 
 /// Center-crop to the largest square and resize to `side x side` RGBA8 pixels.
@@ -206,4 +206,125 @@ fn clamp_u8(value: f64) -> u8 {
     )]
     let byte = value.round().clamp(0.0, 255.0) as u8;
     byte
+}
+
+#[cfg(test)]
+mod tests {
+    use snapmob_core::domain::RgbaImage;
+
+    use super::build_cover_thumbnail;
+
+    #[test]
+    fn portrait_crop_extracts_vertical_center_square() {
+        // 100x200 portrait: top/bottom 50px bands are red, center 100x100 square is green.
+        let mut portrait = Vec::with_capacity(100 * 200 * 4);
+        for y in 0..200 {
+            let px = if (50..150).contains(&y) {
+                [0, 200, 0, 255]
+            } else {
+                [200, 0, 0, 255]
+            };
+            for _x in 0..100 {
+                portrait.extend_from_slice(&px);
+            }
+        }
+        let thumb = build_cover_thumbnail(&RgbaImage::new(100, 200, portrait).expect("rgba"), 48)
+            .expect("portrait thumb");
+        assert_eq!((thumb.width(), thumb.height()), (48, 48));
+        assert!(
+            thumb
+                .rgba()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| *px == [0, 200, 0, 255])
+        );
+    }
+
+    #[test]
+    fn premultiplied_alpha_blending_prevents_zero_alpha_color_bleed() {
+        // 4x4 checkerboard: transparent red [255, 0, 0, 0] mixed with semi-transparent teal [0, 200, 100, 128].
+        let mut pixels = Vec::with_capacity(4 * 4 * 4);
+        for y in 0..4 {
+            for x in 0..4 {
+                if (x + y) % 2 == 0 {
+                    pixels.extend_from_slice(&[255, 0, 0, 0]);
+                } else {
+                    pixels.extend_from_slice(&[0, 200, 100, 128]);
+                }
+            }
+        }
+        let img = RgbaImage::new(4, 4, pixels).expect("4x4");
+
+        // Downscale 4x4 -> 2x2 (area filter): zero-alpha red must NOT bleed into RGB!
+        let down = build_cover_thumbnail(&img, 2).expect("downscale");
+        for px in down.rgba().as_chunks::<4>().0 {
+            assert_eq!(*px, [0, 200, 100, 64]);
+        }
+
+        // Upscale 4x4 -> 16x16 (bilinear filter): zero-alpha red must NOT bleed into RGB!
+        let up = build_cover_thumbnail(&img, 16).expect("upscale");
+        for px in up.rgba().as_chunks::<4>().0 {
+            assert_eq!(px[0], 0, "zero-alpha red must not bleed into upscaled RGB");
+            if px[3] > 0 {
+                assert_eq!(px[1], 200);
+                assert_eq!(px[2], 100);
+            } else {
+                assert_eq!(*px, [0, 0, 0, 0]);
+            }
+        }
+
+        // Fully transparent image produces all zero bytes in both downscale and upscale paths.
+        let clear = RgbaImage::new(4, 4, [255, 128, 64, 0].repeat(16)).expect("clear");
+        assert!(
+            build_cover_thumbnail(&clear, 2)
+                .expect("down clear")
+                .rgba()
+                .iter()
+                .all(|&b| b == 0)
+        );
+        assert!(
+            build_cover_thumbnail(&clear, 16)
+                .expect("up clear")
+                .rgba()
+                .iter()
+                .all(|&b| b == 0)
+        );
+    }
+
+    #[test]
+    fn non_uniform_upscale_interpolates_corners_and_interior() {
+        // 2x2 distinct corners: black, red, green, yellow.
+        let src = RgbaImage::new(
+            2,
+            2,
+            vec![
+                0, 0, 0, 255, // (0, 0)
+                200, 0, 0, 255, // (1, 0)
+                0, 200, 0, 255, // (0, 1)
+                200, 200, 0, 255, // (1, 1)
+            ],
+        )
+        .expect("2x2");
+        let up = build_cover_thumbnail(&src, 16).expect("upscale 2x2 to 16x16");
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let idx = (y * 16 + x) * 4;
+            [
+                up.rgba()[idx],
+                up.rgba()[idx + 1],
+                up.rgba()[idx + 2],
+                up.rgba()[idx + 3],
+            ]
+        };
+        assert_eq!(px(0, 0), [0, 0, 0, 255]);
+        assert_eq!(px(15, 0), [200, 0, 0, 255]);
+        assert_eq!(px(0, 15), [0, 200, 0, 255]);
+        assert_eq!(px(15, 15), [200, 200, 0, 255]);
+        // Center pixels should be interpolated near (100, 100, 0, 255).
+        let center = px(7, 7);
+        assert!((80..=120).contains(&center[0]));
+        assert!((80..=120).contains(&center[1]));
+        assert_eq!(center[2], 0);
+        assert_eq!(center[3], 255);
+    }
 }

@@ -9,12 +9,6 @@ use snapmob_core::{
 
 use crate::ui::theme::ThemePalette;
 
-/// Returns the default `Win+V` global shortcut chord.
-#[must_use]
-pub fn default_win_v_chord() -> HotkeyChord {
-    snapmob_core::config::Config::default().hotkey
-}
-
 /// Formats a [`HotkeyChord`] into a readable Windows shortcut string (e.g., `"Win+V"`).
 #[must_use]
 pub fn format_hotkey_chord(chord: &HotkeyChord) -> String {
@@ -118,7 +112,7 @@ pub fn render_hotkey_recorder(
     on_toggle_record: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_reset_default: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let is_default = *chord == default_win_v_chord();
+    let is_default = chord.is_default_win_v();
 
     div()
         .flex()
@@ -308,5 +302,48 @@ mod tests {
 
         let bare = keystroke_to_hotkey_chord("v", Modifiers::default());
         assert!(bare.is_err(), "bare key without modifier must be rejected");
+    }
+
+    #[test]
+    fn test_hotkey_recorder_rejects_modifier_only_and_invalid_function_keys() {
+        let ctrl_mods = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+
+        for mod_key in [
+            "control", "ctrl", "shift", "alt", "platform", "super", "win", "meta",
+        ] {
+            assert!(
+                keystroke_to_hotkey_chord(mod_key, ctrl_mods).is_err(),
+                "modifier-only key '{mod_key}' must be rejected"
+            );
+        }
+
+        for invalid_fn in ["f0", "f25", "F0", "F25"] {
+            assert!(
+                keystroke_to_hotkey_chord(invalid_fn, ctrl_mods).is_err(),
+                "out-of-range function key '{invalid_fn}' must be rejected"
+            );
+        }
+
+        for (gpui_key, expected_display) in [
+            ("f1", "Ctrl+F1"),
+            ("f24", "Ctrl+F24"),
+            ("pageup", "Ctrl+PageUp"),
+            ("pagedown", "Ctrl+PageDown"),
+            ("home", "Ctrl+Home"),
+            ("end", "Ctrl+End"),
+            ("delete", "Ctrl+Delete"),
+            ("insert", "Ctrl+Insert"),
+            ("up", "Ctrl+Up"),
+            ("down", "Ctrl+Down"),
+            ("left", "Ctrl+Left"),
+            ("right", "Ctrl+Right"),
+        ] {
+            let chord = keystroke_to_hotkey_chord(gpui_key, ctrl_mods)
+                .unwrap_or_else(|err| panic!("expected '{gpui_key}' to be accepted: {err}"));
+            assert_eq!(format_hotkey_chord(&chord), expected_display);
+        }
     }
 }

@@ -6,16 +6,22 @@ use std::{ffi::c_void, marker::PhantomData};
 use windows::{
     Win32::{
         Foundation::{
-            CloseHandle, E_INVALIDARG, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError,
-            GlobalFree, HANDLE, HGLOBAL, HLOCAL, HWND, LocalFree, SetLastError,
+            CloseHandle, E_INVALIDARG, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
+            ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GetLastError, GlobalFree, HANDLE, HGLOBAL, HLOCAL,
+            HWND, LocalFree, RPC_E_CHANGED_MODE, S_FALSE, S_OK, SetLastError,
         },
         Graphics::Gdi::{DeleteObject, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC},
         Security::Cryptography::CRYPT_INTEGER_BLOB,
         System::{
+            Com::{
+                COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+            },
             DataExchange::{CloseClipboard, OpenClipboard, SetClipboardData},
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
             Registry::{HKEY, RegCloseKey},
-            Threading::{CreateEventW, CreateMutexW, SetEvent},
+            Threading::{
+                CreateEventW, CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent,
+            },
         },
         UI::WindowsAndMessaging::{
             DestroyIcon, GetIconInfo, HHOOK, HICON, ICONINFO, UnhookWindowsHookEx,
@@ -53,13 +59,19 @@ impl Drop for OwnedHandle {
     }
 }
 
-/// RAII owner for a manual-reset Win32 event handle created with `EVENT_MODIFY_STATE` access.
+/// RAII owner for a Win32 event handle created with `EVENT_MODIFY_STATE` access.
 pub(in crate::windows) struct OwnedEvent(OwnedHandle);
 
 impl OwnedEvent {
     pub(in crate::windows) fn create_manual_reset() -> Result<Self> {
         // SAFETY: No attributes or name are needed for the unnamed manual-reset shutdown event.
         let handle = unsafe { CreateEventW(None, true, false, None) }?;
+        Ok(Self(OwnedHandle(handle)))
+    }
+
+    pub(in crate::windows) fn create_auto_reset() -> Result<Self> {
+        // SAFETY: No attributes or name are needed for the unnamed auto-reset notification event.
+        let handle = unsafe { CreateEventW(None, false, false, None) }?;
         Ok(Self(OwnedHandle(handle)))
     }
 
@@ -155,27 +167,35 @@ impl<'a> GlobalLockGuard<'a> {
         handle: HGLOBAL,
         _clipboard: &'a ClipboardGuard,
     ) -> Result<Self> {
-        // SAFETY: Caller guarantees `handle` is a live HGLOBAL tied to `_clipboard`.
-        let size = unsafe { GlobalSize(handle) };
-        // SAFETY: Caller guarantees `handle` is a live HGLOBAL; Drop unlocks it once.
+        // SAFETY: Caller guarantees `handle` is a live HGLOBAL tied to `_clipboard`;
+        // locking first pins the movable block before querying its size, and `guard` unlocks it on drop.
         let ptr = unsafe { GlobalLock(handle) };
         if ptr.is_null() {
             return Err(Error::from_win32());
         }
-        Ok(Self {
+        let mut guard = Self {
             handle,
             ptr,
-            size,
+            size: 0,
             _owner: PhantomData,
             _not_send_sync: PhantomData,
-        })
+        };
+        // SAFETY: `handle` is locked and live while `guard` and `_clipboard` remain alive.
+        let size = unsafe { GlobalSize(handle) };
+        if size > isize::MAX.unsigned_abs() {
+            // Dropping `guard` immediately calls `GlobalUnlock(handle)`.
+            return Err(Error::from_hresult(E_INVALIDARG));
+        }
+        guard.size = size;
+        Ok(guard)
     }
 
     pub(in crate::windows) fn as_bytes(&self) -> &[u8] {
         if self.size == 0 {
             return &[];
         }
-        // SAFETY: `self.ptr` is non-null and locked for `self.size` readable bytes until Drop.
+        // SAFETY: `self.ptr` is non-null, locked for `self.size` readable bytes until Drop,
+        // and `lock` verified `self.size <= isize::MAX.unsigned_abs()`.
         unsafe { std::slice::from_raw_parts(self.ptr.cast::<u8>(), self.size) }
     }
 }
@@ -305,6 +325,22 @@ impl OwnedMutex {
         }
         Ok(Some(Self { _handle: owned }))
     }
+
+    /// Checks whether a named mutex currently exists without creating or acquiring it.
+    pub(in crate::windows) fn exists(name: &HSTRING) -> Result<bool> {
+        // SAFETY: `name` is a valid null-terminated UTF-16 string; opening with SYNCHRONIZE
+        // queries existence without creating a new kernel object or acquiring mutex ownership.
+        match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, name) } {
+            Ok(handle) => {
+                // SAFETY: `handle` was just opened by `OpenMutexW` and is closed immediately on drop.
+                let _owned = unsafe { OwnedHandle::from_raw(handle) };
+                Ok(true)
+            }
+            Err(err) if err.code() == ERROR_FILE_NOT_FOUND.to_hresult() => Ok(false),
+            Err(err) if err.code() == ERROR_ACCESS_DENIED.to_hresult() => Ok(true),
+            Err(err) => Err(err),
+        }
+    }
 }
 
 /// RAII owner for an opened Win32 registry key handle.
@@ -399,5 +435,51 @@ impl OwnedIconInfo {
             )
         };
         Ok(Self { color, mask })
+    }
+}
+
+/// RAII guard initializing COM on the current thread as Single-Threaded Apartment (STA).
+///
+/// Paired with `CoUninitialize` in [`Drop`] only when `CoInitializeEx` returned `S_OK` or
+/// `S_FALSE`. If the thread was already initialized with a different apartment model
+/// (`RPC_E_CHANGED_MODE`), acquisition succeeds without taking ownership of `CoUninitialize`.
+pub(in crate::windows) struct OwnedComSta {
+    should_uninit: bool,
+    _not_send_sync: PhantomData<*const ()>,
+}
+
+impl OwnedComSta {
+    pub(in crate::windows) fn acquire() -> Result<Self> {
+        // SAFETY: `pvReserved` is `None` as required by `CoInitializeEx`; STA with legacy OLE 1
+        // DDE disabled is safe to initialize on any thread and is paired with `CoUninitialize`
+        // only when `S_OK` or `S_FALSE` is returned.
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        match hr {
+            S_OK | S_FALSE => Ok(Self {
+                should_uninit: true,
+                _not_send_sync: PhantomData,
+            }),
+            RPC_E_CHANGED_MODE => Ok(Self {
+                should_uninit: false,
+                _not_send_sync: PhantomData,
+            }),
+            err => Err(Error::from_hresult(err)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) const fn will_uninitialize(&self) -> bool {
+        self.should_uninit
+    }
+}
+
+impl Drop for OwnedComSta {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: `CoInitializeEx` returned `S_OK` or `S_FALSE` on this thread and
+            // `OwnedComSta` is `!Send` / `!Sync`, guaranteeing `CoUninitialize` runs once on
+            // the matching apartment thread.
+            unsafe { CoUninitialize() };
+        }
     }
 }

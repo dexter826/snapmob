@@ -22,7 +22,7 @@ use windows::{
 
 use crate::windows::{
     PlatformError,
-    raii::{OwnedHbitmap, OwnedHicon, OwnedIconInfo, OwnedScreenDc},
+    raii::{OwnedComSta, OwnedHbitmap, OwnedHicon, OwnedIconInfo, OwnedScreenDc},
 };
 
 const ICON_SIDE: u32 = 32;
@@ -65,10 +65,12 @@ pub(super) fn extract_private_icon(exe_path: &Path) -> Option<OwnedHicon> {
 }
 
 pub(super) fn extract_shell_icon(exe_path: &Path) -> Option<OwnedHicon> {
+    let _com = OwnedComSta::acquire().ok()?;
     let wide_path = HSTRING::from(exe_path.as_os_str());
     let mut shfi = SHFILEINFOW::default();
     let struct_size = u32::try_from(size_of::<SHFILEINFOW>()).ok()?;
-    // SAFETY: `wide_path` is valid UTF-16 and `shfi` is properly sized output storage.
+    // SAFETY: `_com` ensures COM is initialized on this thread, `wide_path` is valid UTF-16, and
+    // `shfi` is properly sized output storage.
     let res = unsafe {
         SHGetFileInfoW(
             &wide_path,
@@ -112,9 +114,9 @@ fn extract_color_icon_rgba(
     let (width, height) = bitmap_dimensions(hbm_color)?;
     let mut bgra = read_dib_top_down(dc, hbm_color, width, height)?;
 
-    let has_alpha = bgra.chunks_exact(4).any(|px| px[3] != 0);
+    let has_alpha = bgra.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
     if has_alpha {
-        for px in bgra.chunks_exact_mut(4) {
+        for px in bgra.as_chunks_mut::<4>().0 {
             if px[3] == 0 {
                 px.copy_from_slice(&[0, 0, 0, 0]);
             } else {
@@ -128,7 +130,7 @@ fn extract_color_icon_rgba(
         Some(mask) => read_dib_top_down(dc, mask, width, height).ok(),
         None => None,
     };
-    for (idx, px) in bgra.chunks_exact_mut(4).enumerate() {
+    for (idx, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         px.swap(0, 2);
         let transparent = mask_bgra
             .as_ref()
@@ -163,7 +165,12 @@ fn extract_mono_icon_rgba(
     }
     let (and_plane, xor_plane) = full.split_at(half_bytes);
     let mut rgba = Vec::with_capacity(half_bytes);
-    for (and_px, xor_px) in and_plane.chunks_exact(4).zip(xor_plane.chunks_exact(4)) {
+    for (and_px, xor_px) in and_plane
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(xor_plane.as_chunks::<4>().0)
+    {
         let and_one = and_px[0] != 0;
         let xor_one = xor_px[0] != 0;
         let out = match (and_one, xor_one) {

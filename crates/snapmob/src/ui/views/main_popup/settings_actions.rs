@@ -1,19 +1,19 @@
 use gpui::{Context, Window};
-use snapmob_core::config::Config;
+use snapmob_core::{
+    config::{MAX_ALLOWED_IMAGE_MB, MAX_ALLOWED_ITEMS},
+    domain::HotkeyChord,
+};
 
 use super::MainPopupView;
 use crate::{
-    coordinator::UiCommand,
+    coordinator::{ConfigPatch, UiCommand},
     ui::{
-        components::{confirm_dialog::ConfirmDialogKind, hotkey_recorder::default_win_v_chord},
+        components::confirm_dialog::ConfirmDialogKind,
         views::settings::{
-            SettingsAction, UpdateCheckStatus, append_excluded_app, parse_positive_setting,
+            SettingsAction, UpdateCheckStatus, parse_positive_setting, validate_new_excluded_app,
         },
     },
 };
-
-const MAX_ALLOWED_ITEMS: u32 = 100_000;
-const MAX_ALLOWED_IMAGE_MB: u32 = 500;
 
 #[derive(Clone, Copy)]
 pub(super) enum NumericSettingField {
@@ -31,36 +31,52 @@ impl MainPopupView {
         match action {
             SettingsAction::Back => self.close_overlay(window, cx),
             SettingsAction::SetRetentionDays(days) => {
-                self.update_config(cx, |cfg| cfg.history.retention_days = days);
+                self.patch_config(
+                    ConfigPatch::SetRetentionDays((days != 0).then_some(days)),
+                    cx,
+                );
             }
             SettingsAction::SetMaxItems(max_items) => {
-                self.settings_state.max_items_error = None;
-                self.update_config(cx, |cfg| cfg.history.max_items = max_items);
+                if max_items == self.config.history.max_items {
+                    self.settings_state
+                        .sync_max_items_input(max_items, window, cx);
+                } else {
+                    self.settings_state.max_items_error = None;
+                }
+                self.patch_config(ConfigPatch::SetMaxItems(max_items), cx);
             }
             SettingsAction::SetMaxImageMb(max_image_mb) => {
-                self.settings_state.max_image_mb_error = None;
-                self.update_config(cx, |cfg| cfg.history.max_image_mb = max_image_mb);
+                if max_image_mb == self.config.history.max_image_mb {
+                    self.settings_state
+                        .sync_max_image_mb_input(max_image_mb, window, cx);
+                } else {
+                    self.settings_state.max_image_mb_error = None;
+                }
+                self.patch_config(ConfigPatch::SetMaxImageMb(max_image_mb), cx);
             }
             SettingsAction::SetThemeMode(theme) => {
-                self.update_config(cx, |cfg| cfg.appearance.theme = theme);
+                self.patch_config(ConfigPatch::SetThemeMode(theme), cx);
             }
             SettingsAction::SetBackdropMode(backdrop) => {
-                self.update_config(cx, |cfg| cfg.appearance.backdrop = backdrop);
+                self.patch_config(ConfigPatch::SetBackdropMode(backdrop), cx);
             }
             SettingsAction::ToggleLaunchAtStartup => {
-                self.update_config(cx, |cfg| {
-                    cfg.system.launch_at_startup = !cfg.system.launch_at_startup;
-                });
+                self.patch_config(
+                    ConfigPatch::SetLaunchAtStartup(!self.config.system.launch_at_startup),
+                    cx,
+                );
             }
             SettingsAction::ToggleFetchLinkPreviews => {
-                self.update_config(cx, |cfg| {
-                    cfg.privacy.fetch_link_previews = !cfg.privacy.fetch_link_previews;
-                });
+                self.patch_config(
+                    ConfigPatch::SetFetchLinkPreviews(!self.config.privacy.fetch_link_previews),
+                    cx,
+                );
             }
             SettingsAction::ToggleCheckForUpdates => {
-                (self.send_command)(UiCommand::SetAutomaticUpdateChecks(
-                    !self.config.system.check_for_updates,
-                ));
+                self.patch_config(
+                    ConfigPatch::SetCheckForUpdates(!self.config.system.check_for_updates),
+                    cx,
+                );
             }
             SettingsAction::CheckForUpdates => {
                 self.settings_state.updates.status = UpdateCheckStatus::Checking { manual: true };
@@ -85,16 +101,12 @@ impl MainPopupView {
             SettingsAction::ResetHotkey => {
                 self.settings_state.is_recording_hotkey = false;
                 self.settings_state.hotkey_error = None;
-                self.update_config(cx, |cfg| cfg.hotkey = default_win_v_chord());
+                self.patch_config(ConfigPatch::SetHotkey(HotkeyChord::default_win_v()), cx);
             }
             SettingsAction::AddExcludedApp => self.submit_excluded_app(window, cx),
-            SettingsAction::RemoveExcludedApp(idx) => {
-                if idx < self.config.privacy.excluded_apps.len() {
-                    self.settings_state.excluded_app_error = None;
-                    self.update_config(cx, |cfg| {
-                        cfg.privacy.excluded_apps.remove(idx);
-                    });
-                }
+            SettingsAction::RemoveExcludedApp(exe) => {
+                self.settings_state.excluded_app_error = None;
+                self.patch_config(ConfigPatch::RemoveExcludedApp(exe), cx);
             }
             SettingsAction::ApplyMaxItems => {
                 self.submit_numeric_setting(NumericSettingField::MaxItems, cx);
@@ -115,13 +127,13 @@ impl MainPopupView {
             .read(cx)
             .value()
             .to_string();
-        match append_excluded_app(&self.config.privacy.excluded_apps, &raw) {
-            Ok(updated_apps) => {
+        match validate_new_excluded_app(&self.config.privacy.excluded_apps, &raw) {
+            Ok(app) => {
                 self.settings_state.excluded_app_error = None;
                 self.settings_state
                     .excluded_app_input
                     .update(cx, |state, cx| state.set_value("", window, cx));
-                self.update_config(cx, |cfg| cfg.privacy.excluded_apps = updated_apps);
+                self.patch_config(ConfigPatch::AddExcludedApp(app), cx);
             }
             Err(message) => {
                 self.settings_state.excluded_app_error = Some(message);
@@ -152,11 +164,11 @@ impl MainPopupView {
             Ok(value) => match field {
                 NumericSettingField::MaxItems => {
                     self.settings_state.max_items_error = None;
-                    self.update_config(cx, |cfg| cfg.history.max_items = value);
+                    self.patch_config(ConfigPatch::SetMaxItems(value), cx);
                 }
                 NumericSettingField::MaxImageMb => {
                     self.settings_state.max_image_mb_error = None;
-                    self.update_config(cx, |cfg| cfg.history.max_image_mb = value);
+                    self.patch_config(ConfigPatch::SetMaxImageMb(value), cx);
                 }
             },
             Err(message) => {
@@ -173,14 +185,8 @@ impl MainPopupView {
         }
     }
 
-    pub(super) fn update_config(
-        &mut self,
-        cx: &mut Context<Self>,
-        mutate: impl FnOnce(&mut Config),
-    ) {
-        let mut next = self.config.clone();
-        mutate(&mut next);
-        (self.send_command)(UiCommand::UpdateConfig(next));
+    pub(super) fn patch_config(&self, patch: ConfigPatch, cx: &mut Context<Self>) {
+        (self.send_command)(UiCommand::PatchConfig(patch));
         cx.notify();
     }
 }

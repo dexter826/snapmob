@@ -2,12 +2,12 @@
 name = "snapmob"
 version.workspace = true
 edition.workspace = true
-rust-version = "1.88" # GPUI 0.2.2 uses let chains in its Windows build script.
+rust-version.workspace = true
 license.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 anyhow.workspace = true
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+chrono.workspace = true
 crossbeam-channel.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
@@ -20,8 +20,11 @@ snapmob-storage = { path = "../snapmob-storage" }
 smol.workspace = true
 tracing.workspace = true
 
-[target.'cfg(windows)'.build-dependencies]
+[build-dependencies]
 winresource.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

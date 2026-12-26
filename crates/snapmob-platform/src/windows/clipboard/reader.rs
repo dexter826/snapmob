@@ -17,8 +17,8 @@ use windows::{
 use super::{
     dib::{MAX_PNG_BYTES, MIB},
     suppressor::{
-        PRIVACY_CAN_INCLUDE_HISTORY, PRIVACY_EXCLUDE_MONITOR, PRIVACY_VIEWER_IGNORE,
-        PrivacyFormatFlags,
+        HistoryPrivacyFlag, PRIVACY_CAN_INCLUDE_HISTORY, PRIVACY_EXCLUDE_MONITOR,
+        PRIVACY_VIEWER_IGNORE, PrivacyFormatFlags,
     },
 };
 use crate::windows::{
@@ -45,6 +45,7 @@ const OPEN_CLIPBOARD_RETRY_DELAY: Duration = Duration::from_millis(15);
 const MAX_DIB_BYTES: usize = 136 * MIB;
 const MAX_TEXT_BYTES: usize = 32 * MIB;
 const MAX_HDROP_FILES: u32 = 10_000;
+const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'];
 
 pub(super) fn open_clipboard_with_retry_using<T, E, F, S>(
     max_attempts: usize,
@@ -131,17 +132,30 @@ fn format_available(format: u32) -> bool {
     unsafe { IsClipboardFormatAvailable(format) }.is_ok()
 }
 
+pub(super) fn classify_history_privacy_flag(
+    format_present: bool,
+    dword_value: Option<u32>,
+) -> HistoryPrivacyFlag {
+    if !format_present {
+        return HistoryPrivacyFlag::Absent;
+    }
+    match dword_value {
+        Some(value) if value != 0 => HistoryPrivacyFlag::Allowed,
+        _ => HistoryPrivacyFlag::ExcludedOrUnreadable,
+    }
+}
+
 pub(super) fn read_privacy_flags(
     formats: ClipboardFormatIds,
     clipboard: &ClipboardGuard,
 ) -> PrivacyFormatFlags {
     let exclude_from_monitor = format_available(formats.exclude_monitor);
     let viewer_ignore = format_available(formats.viewer_ignore);
-    let can_include_in_history = if format_available(formats.can_include_history) {
-        read_clipboard_dword(formats.can_include_history, clipboard)
-    } else {
-        None
-    };
+    let history_present = format_available(formats.can_include_history);
+    let history_value = history_present
+        .then(|| read_clipboard_dword(formats.can_include_history, clipboard))
+        .flatten();
+    let can_include_in_history = classify_history_privacy_flag(history_present, history_value);
     PrivacyFormatFlags {
         exclude_from_monitor,
         viewer_ignore,
@@ -158,6 +172,10 @@ fn read_clipboard_dword(format: u32, clipboard: &ClipboardGuard) -> Option<u32> 
     } else {
         None
     }
+}
+
+pub(super) fn has_valid_png_signature(bytes: &[u8]) -> bool {
+    bytes.starts_with(&PNG_SIGNATURE)
 }
 
 pub(super) fn read_raw_capture(
@@ -227,7 +245,10 @@ pub(super) fn read_raw_capture(
         None
     };
 
-    let raw_dib = if has_dib {
+    // Skip copying up to 136 MiB of CF_DIBV5/CF_DIB under the global clipboard lock when a valid
+    // PNG stream is already present; DIB fallback still runs if PNG is absent or lacks signature.
+    let skip_dib_copy = raw_png.as_deref().is_some_and(has_valid_png_signature);
+    let raw_dib = if has_dib && !skip_dib_copy {
         if has_dibv5 {
             read_clipboard_bytes(CF_DIBV5, MAX_DIB_BYTES, clipboard).or_else(|| {
                 has_dib_plain
@@ -286,8 +307,8 @@ fn read_unicode_text(clipboard: &ClipboardGuard) -> Option<String> {
         return None;
     }
     let mut units = Vec::with_capacity((bytes.len() / 2).min(4096));
-    for chunk in bytes.chunks_exact(2) {
-        let unit = u16::from_le_bytes([chunk[0], chunk[1]]);
+    for &chunk in bytes.as_chunks::<2>().0 {
+        let unit = u16::from_le_bytes(chunk);
         if unit == 0 {
             break;
         }

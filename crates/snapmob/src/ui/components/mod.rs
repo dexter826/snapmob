@@ -5,6 +5,7 @@ pub mod confirm_dialog;
 pub mod footer_bar;
 pub mod hotkey_recorder;
 pub mod metadata_pane;
+pub mod overlay_backdrop;
 pub mod preview_pane;
 pub mod search_bar;
 pub mod type_filter_popover;

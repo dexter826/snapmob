@@ -1,23 +1,32 @@
 use std::{
-    collections::HashMap,
     fs::{self, File},
     io,
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::Arc,
-    time::SystemTime,
 };
 
 use lru::LruCache;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use snapmob_core::domain::RgbaImage;
+use snapmob_core::{
+    domain::RgbaImage,
+    ports::{CachedLinkPage, LinkPreviewCache},
+};
+use zeroize::Zeroizing;
 
 use crate::{
-    StorageError,
-    blobs::{decode_png, encode_png, read_bounded_file},
-    write_atomic,
+    CryptoBox, StorageError,
+    cache_prune::prune_enc_dir,
+    crypto::{
+        ENCRYPTION_OVERHEAD, MAC_DOMAIN_LINK_FAVICON, MAC_DOMAIN_LINK_PAGE, link_favicon_aad,
+        link_page_aad,
+    },
+    fs_util::{
+        BoundedZeroizingWriter, local_metadata, read_bounded_file, remove_dir_if_present,
+        write_atomic,
+    },
+    image_codec::{decode_png, encode_png},
 };
 
 const FAVICON_SIDE: u32 = 32;
@@ -27,256 +36,324 @@ const FAVICON_CACHE_ENTRIES: NonZeroUsize = NonZeroUsize::new(128).expect("nonze
 const MAX_DISK_FAVICON_FILES: usize = 256;
 const MAX_DISK_FAVICON_BYTES: u64 = 4 * 1024 * 1024;
 
+const PAGE_ENVELOPE_VERSION: u8 = 1;
+const PAGE_ENVELOPE_HEADER_BYTES: usize = 1 + 4 + 4;
 const MAX_PAGE_JSON_BYTES: usize = 4 * 1024;
 const MAX_OG_WIDTH: u32 = 640;
 const MAX_OG_HEIGHT: u32 = 360;
 const MAX_OG_BYTES: usize = 1024 * 1024;
 const MAX_OG_PIXELS_BYTES: usize = (MAX_OG_WIDTH as usize) * (MAX_OG_HEIGHT as usize) * 4;
+const MAX_PAGE_ENVELOPE_BYTES: usize =
+    PAGE_ENVELOPE_HEADER_BYTES + MAX_PAGE_JSON_BYTES + MAX_OG_BYTES;
 const PAGE_CACHE_ENTRIES: NonZeroUsize = NonZeroUsize::new(64).expect("nonzero cache capacity");
-const MAX_DISK_PAGE_SETS: usize = 128;
+const MAX_DISK_PAGE_FILES: usize = 128;
 const MAX_DISK_PAGE_BYTES: u64 = 32 * 1024 * 1024;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CachedLinkPage {
-    pub title: Option<String>,
-    pub description: Option<String>,
-    pub og_image: Option<RgbaImage>,
-}
 
 #[derive(Serialize, Deserialize)]
 struct PageMetaJson {
     title: Option<String>,
     description: Option<String>,
-    has_image: bool,
 }
 
 struct CacheState {
-    generation: u64,
+    clear_generation: u64,
+    read_generation: u64,
     favicons: LruCache<[u8; 32], RgbaImage>,
     pages: LruCache<[u8; 32], Arc<CachedLinkPage>>,
 }
 
 pub struct DiskLinkPreviewCache {
     directory: PathBuf,
+    crypto: Arc<CryptoBox>,
     // Lock ordering: always acquire `disk_lock` before `state` when both are needed.
-    disk_lock: Mutex<()>,
+    disk_lock: RwLock<()>,
     state: Mutex<CacheState>,
 }
 
 impl DiskLinkPreviewCache {
     #[must_use]
-    pub fn new(directory: PathBuf) -> Self {
+    pub fn new(directory: PathBuf, crypto: Arc<CryptoBox>) -> Self {
+        purge_legacy_plaintext_dirs(&directory);
         Self {
             directory,
-            disk_lock: Mutex::new(()),
+            crypto,
+            disk_lock: RwLock::new(()),
             state: Mutex::new(CacheState {
-                generation: 0,
+                clear_generation: 0,
+                read_generation: 0,
                 favicons: LruCache::new(FAVICON_CACHE_ENTRIES),
                 pages: LruCache::new(PAGE_CACHE_ENTRIES),
             }),
         }
     }
 
-    /// Read a cached 32x32 host favicon from memory or disk.
-    ///
-    /// # Errors
-    /// Returns an I/O or bounded PNG decoding error if a cached favicon is unreadable or invalid.
-    pub fn read_favicon(&self, host: &str) -> Result<Option<RgbaImage>, StorageError> {
-        let hash = hash_key(&host.to_ascii_lowercase());
-        let generation = {
+    fn favicons_dir(&self) -> PathBuf {
+        self.directory.join("v2").join("favicons")
+    }
+
+    fn pages_dir(&self) -> PathBuf {
+        self.directory.join("v2").join("pages")
+    }
+
+    fn favicon_path(&self, stem: &str) -> PathBuf {
+        self.favicons_dir().join(format!("{stem}.enc"))
+    }
+
+    fn page_path(&self, stem: &str) -> PathBuf {
+        self.pages_dir().join(format!("{stem}.enc"))
+    }
+}
+
+impl LinkPreviewCache for DiskLinkPreviewCache {
+    type Error = StorageError;
+
+    fn read_favicon(&self, host: &str) -> Result<Option<RgbaImage>, StorageError> {
+        let hash = self.crypto.keyed_mac(
+            MAC_DOMAIN_LINK_FAVICON,
+            host.to_ascii_lowercase().as_bytes(),
+        );
+        let read_generation = {
             let mut state = self.state.lock();
             if let Some(icon) = state.favicons.get(&hash) {
                 return Ok(Some(icon.clone()));
             }
-            state.generation
+            state.read_generation
         };
-        let file = match File::open(self.favicon_path(&hash)) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
+        let stem = hex::encode(hash);
+        let bytes = {
+            let _disk_guard = self.disk_lock.read();
+            let file = match File::open(self.favicon_path(&stem)) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            read_bounded_file(file, MAX_FAVICON_BYTES + ENCRYPTION_OVERHEAD)?
         };
-        let bytes = read_bounded_file(file, MAX_FAVICON_BYTES)?;
-        let icon = decode_png(&bytes, FAVICON_SIDE, MAX_FAVICON_PIXELS_BYTES)?;
+        let png = self
+            .crypto
+            .decrypt_owned(link_favicon_aad(&stem).as_bytes(), bytes)?;
+        let icon = decode_png(&png, FAVICON_SIDE, MAX_FAVICON_PIXELS_BYTES)?;
         check_favicon(&icon)?;
         let mut state = self.state.lock();
-        if state.generation == generation {
+        if state.read_generation == read_generation {
             state.favicons.put(hash, icon.clone());
         }
         Ok(Some(icon))
     }
 
-    /// Write a 32x32 host favicon to disk and update the in-memory cache.
-    ///
-    /// # Errors
-    /// Returns an image validation, PNG encoding, or I/O error.
-    pub fn write_favicon(&self, host: &str, icon: &RgbaImage) -> Result<(), StorageError> {
+    fn write_favicon(&self, host: &str, icon: &RgbaImage) -> Result<(), StorageError> {
         check_favicon(icon)?;
-        let generation = self.state.lock().generation;
+        let clear_generation = self.state.lock().clear_generation;
         let png = encode_png(icon, MAX_FAVICON_BYTES)?;
-        let hash = hash_key(&host.to_ascii_lowercase());
+        let hash = self.crypto.keyed_mac(
+            MAC_DOMAIN_LINK_FAVICON,
+            host.to_ascii_lowercase().as_bytes(),
+        );
         let stem = hex::encode(hash);
+        let ciphertext = self
+            .crypto
+            .encrypt(link_favicon_aad(&stem).as_bytes(), &png)?;
 
-        let _disk_guard = self.disk_lock.lock();
-        if self.state.lock().generation != generation {
+        let _disk_guard = self.disk_lock.write();
+        if self.state.lock().clear_generation != clear_generation {
             return Ok(());
         }
         let dir = self.favicons_dir();
         fs::create_dir_all(&dir)?;
         write_atomic(
-            &self.favicon_path(&hash),
-            &png,
+            &self.favicon_path(&stem),
+            &ciphertext,
             atomicwrites::AllowOverwrite,
         )?;
-        let _ = prune_favicons_dir(&dir, MAX_DISK_FAVICON_FILES, MAX_DISK_FAVICON_BYTES, &stem);
+        if let Err(error) =
+            prune_enc_dir(&dir, MAX_DISK_FAVICON_FILES, MAX_DISK_FAVICON_BYTES, &stem)
+        {
+            tracing::warn!(error = %error, "failed to prune encrypted link favicon cache");
+        }
         let mut state = self.state.lock();
-        if state.generation == generation {
+        if state.clear_generation == clear_generation {
+            state.read_generation = state.read_generation.wrapping_add(1);
             state.favicons.put(hash, icon.clone());
         }
         Ok(())
     }
 
-    /// Read cached page metadata and optional Open Graph preview image from memory or disk.
-    ///
-    /// # Errors
-    /// Returns an I/O, JSON decoding, or bounded PNG decoding error.
-    pub fn read_page(&self, url: &str) -> Result<Option<Arc<CachedLinkPage>>, StorageError> {
-        let hash = hash_key(url);
-        let generation = {
+    fn read_page(&self, url: &str) -> Result<Option<Arc<CachedLinkPage>>, StorageError> {
+        let hash = self.crypto.keyed_mac(MAC_DOMAIN_LINK_PAGE, url.as_bytes());
+        let read_generation = {
             let mut state = self.state.lock();
             if let Some(page) = state.pages.get(&hash) {
                 return Ok(Some(Arc::clone(page)));
             }
-            state.generation
+            state.read_generation
         };
-        let file = match File::open(self.page_meta_path(&hash)) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        let bytes = read_bounded_file(file, MAX_PAGE_JSON_BYTES).map_err(|error| match error {
-            StorageError::ImageExceedsLimit => StorageError::RecordTooLarge,
-            other => other,
-        })?;
-        let meta: PageMetaJson = serde_json::from_slice(&bytes)?;
-        let og_image = if meta.has_image {
-            match File::open(self.page_image_path(&hash)) {
-                Ok(img_file) => {
-                    let img_bytes = read_bounded_file(img_file, MAX_OG_BYTES)?;
-                    let img = decode_png(&img_bytes, MAX_OG_WIDTH, MAX_OG_PIXELS_BYTES)?;
-                    check_og_image(&img)?;
-                    Some(img)
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        let stem = hex::encode(hash);
+        let bytes = {
+            let _disk_guard = self.disk_lock.read();
+            let file = match File::open(self.page_path(&stem)) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
                 Err(error) => return Err(error.into()),
-            }
-        } else {
-            None
+            };
+            read_bounded_file(file, MAX_PAGE_ENVELOPE_BYTES + ENCRYPTION_OVERHEAD)?
         };
-        let page = Arc::new(CachedLinkPage {
-            title: meta.title,
-            description: meta.description,
-            og_image,
-        });
+        let plain = self
+            .crypto
+            .decrypt_owned(link_page_aad(&stem).as_bytes(), bytes)?;
+        let page = Arc::new(decode_page_envelope(&plain)?);
         let mut state = self.state.lock();
-        if state.generation == generation {
+        if state.read_generation == read_generation {
             state.pages.put(hash, Arc::clone(&page));
         }
         Ok(Some(page))
     }
 
-    /// Persist page metadata and optional Open Graph image to disk and update memory cache.
-    ///
-    /// # Errors
-    /// Returns a size-limit, image validation, serialization, PNG encoding, or I/O error.
-    pub fn write_page(&self, url: &str, page: &CachedLinkPage) -> Result<(), StorageError> {
-        let generation = self.state.lock().generation;
-        let meta = PageMetaJson {
-            title: page.title.clone(),
-            description: page.description.clone(),
-            has_image: page.og_image.is_some(),
-        };
-        let json = serde_json::to_vec(&meta)?;
-        if json.len() > MAX_PAGE_JSON_BYTES {
-            return Err(StorageError::RecordTooLarge);
-        }
-        let encoded_image = match &page.og_image {
-            Some(image) => {
-                check_og_image(image)?;
-                Some(encode_png(image, MAX_OG_BYTES)?)
-            }
-            None => None,
-        };
-        let hash = hash_key(url);
+    fn write_page(&self, url: &str, page: &CachedLinkPage) -> Result<(), StorageError> {
+        let clear_generation = self.state.lock().clear_generation;
+        let envelope = encode_page_envelope(page)?;
+        let hash = self.crypto.keyed_mac(MAC_DOMAIN_LINK_PAGE, url.as_bytes());
         let stem = hex::encode(hash);
+        let ciphertext = self
+            .crypto
+            .encrypt(link_page_aad(&stem).as_bytes(), &envelope)?;
 
-        let _disk_guard = self.disk_lock.lock();
-        if self.state.lock().generation != generation {
+        let _disk_guard = self.disk_lock.write();
+        if self.state.lock().clear_generation != clear_generation {
             return Ok(());
         }
         let dir = self.pages_dir();
         fs::create_dir_all(&dir)?;
-        let image_path = self.page_image_path(&hash);
-        if let Some(png) = encoded_image {
-            write_atomic(&image_path, &png, atomicwrites::AllowOverwrite)?;
-        } else if let Err(error) = fs::remove_file(&image_path)
-            && error.kind() != io::ErrorKind::NotFound
-        {
-            return Err(error.into());
-        }
         write_atomic(
-            &self.page_meta_path(&hash),
-            &json,
+            &self.page_path(&stem),
+            &ciphertext,
             atomicwrites::AllowOverwrite,
         )?;
-        let _ = prune_pages_dir(&dir, MAX_DISK_PAGE_SETS, MAX_DISK_PAGE_BYTES, &stem);
+        if let Err(error) = prune_enc_dir(&dir, MAX_DISK_PAGE_FILES, MAX_DISK_PAGE_BYTES, &stem) {
+            tracing::warn!(error = %error, "failed to prune encrypted link page cache");
+        }
         let mut state = self.state.lock();
-        if state.generation == generation {
+        if state.clear_generation == clear_generation {
+            state.read_generation = state.read_generation.wrapping_add(1);
             state.pages.put(hash, Arc::new(page.clone()));
         }
         Ok(())
     }
 
-    /// Clear all cached favicons and pages from memory and disk.
-    ///
-    /// # Errors
-    /// Returns an I/O error if removing cached directories fails.
-    pub fn clear(&self) -> Result<(), StorageError> {
-        let _disk_guard = self.disk_lock.lock();
+    fn clear(&self) -> Result<(), StorageError> {
+        let _disk_guard = self.disk_lock.write();
         {
             let mut state = self.state.lock();
-            state.generation = state.generation.wrapping_add(1);
+            state.clear_generation = state.clear_generation.wrapping_add(1);
+            state.read_generation = state.read_generation.wrapping_add(1);
             state.favicons.clear();
             state.pages.clear();
         }
-        remove_dir_if_present(&self.favicons_dir())?;
-        remove_dir_if_present(&self.pages_dir())?;
+        let mut first_err: Option<StorageError> = None;
+        for dir in [self.favicons_dir(), self.pages_dir()] {
+            if let Err(error) = remove_dir_if_present(&dir)
+                && first_err.is_none()
+            {
+                first_err = Some(error);
+            }
+        }
+        if let Some(error) = first_err {
+            return Err(error);
+        }
         Ok(())
-    }
-
-    fn favicons_dir(&self) -> PathBuf {
-        self.directory.join("favicons")
-    }
-
-    fn pages_dir(&self) -> PathBuf {
-        self.directory.join("pages")
-    }
-
-    fn favicon_path(&self, hash: &[u8; 32]) -> PathBuf {
-        self.favicons_dir()
-            .join(format!("{}.png", hex::encode(hash)))
-    }
-
-    fn page_meta_path(&self, hash: &[u8; 32]) -> PathBuf {
-        self.pages_dir().join(format!("{}.json", hex::encode(hash)))
-    }
-
-    fn page_image_path(&self, hash: &[u8; 32]) -> PathBuf {
-        self.pages_dir().join(format!("{}.png", hex::encode(hash)))
     }
 }
 
-fn hash_key(key: &str) -> [u8; 32] {
-    Sha256::digest(key.as_bytes()).into()
+fn encode_page_envelope(page: &CachedLinkPage) -> Result<Zeroizing<Vec<u8>>, StorageError> {
+    let meta = PageMetaJson {
+        title: page.title.clone(),
+        description: page.description.clone(),
+    };
+    let mut json_writer = BoundedZeroizingWriter::with_capacity_hint(
+        MAX_PAGE_JSON_BYTES,
+        256.min(MAX_PAGE_JSON_BYTES),
+    )?;
+    let json_result = serde_json::to_writer(&mut json_writer, &meta);
+    if json_writer.exceeded() {
+        return Err(StorageError::RecordTooLarge);
+    }
+    if let Some(err) = json_writer.take_allocation_error() {
+        return Err(StorageError::Allocation(err));
+    }
+    json_result?;
+    let meta_json = json_writer.into_inner();
+
+    let encoded_png = match &page.og_image {
+        Some(image) => {
+            check_og_image(image)?;
+            Some(encode_png(image, MAX_OG_BYTES)?)
+        }
+        None => None,
+    };
+    let png_slice = encoded_png.as_deref().map_or(&[][..], Vec::as_slice);
+    let meta_len = u32::try_from(meta_json.len()).map_err(|_| StorageError::RecordTooLarge)?;
+    let png_len = u32::try_from(png_slice.len()).map_err(|_| StorageError::ImageExceedsLimit)?;
+    let total_len = PAGE_ENVELOPE_HEADER_BYTES
+        .checked_add(meta_json.len())
+        .and_then(|len| len.checked_add(png_slice.len()))
+        .ok_or(StorageError::RecordTooLarge)?;
+
+    let mut envelope = Zeroizing::new(Vec::new());
+    envelope.try_reserve_exact(total_len)?;
+    envelope.push(PAGE_ENVELOPE_VERSION);
+    envelope.extend_from_slice(&meta_len.to_le_bytes());
+    envelope.extend_from_slice(&meta_json);
+    envelope.extend_from_slice(&png_len.to_le_bytes());
+    envelope.extend_from_slice(png_slice);
+    Ok(envelope)
+}
+
+fn decode_page_envelope(bytes: &[u8]) -> Result<CachedLinkPage, StorageError> {
+    if bytes.len() < PAGE_ENVELOPE_HEADER_BYTES || bytes[0] != PAGE_ENVELOPE_VERSION {
+        return Err(StorageError::InvalidRow);
+    }
+    let meta_len = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as usize;
+    if meta_len > MAX_PAGE_JSON_BYTES {
+        return Err(StorageError::RecordTooLarge);
+    }
+    let meta_end = 5usize
+        .checked_add(meta_len)
+        .ok_or(StorageError::InvalidRow)?;
+    let png_len_end = meta_end.checked_add(4).ok_or(StorageError::InvalidRow)?;
+    if png_len_end > bytes.len() {
+        return Err(StorageError::InvalidRow);
+    }
+    let png_len = u32::from_le_bytes([
+        bytes[meta_end],
+        bytes[meta_end + 1],
+        bytes[meta_end + 2],
+        bytes[meta_end + 3],
+    ]) as usize;
+    if png_len > MAX_OG_BYTES {
+        return Err(StorageError::ImageExceedsLimit);
+    }
+    let total_end = png_len_end
+        .checked_add(png_len)
+        .ok_or(StorageError::InvalidRow)?;
+    if total_end != bytes.len() {
+        return Err(StorageError::InvalidRow);
+    }
+    let meta: PageMetaJson = serde_json::from_slice(&bytes[5..meta_end])?;
+    let og_image = if png_len > 0 {
+        let img = decode_png(
+            &bytes[png_len_end..total_end],
+            MAX_OG_WIDTH,
+            MAX_OG_PIXELS_BYTES,
+        )?;
+        check_og_image(&img)?;
+        Some(img)
+    } else {
+        None
+    };
+    Ok(CachedLinkPage {
+        title: meta.title,
+        description: meta.description,
+        og_image,
+    })
 }
 
 fn check_favicon(icon: &RgbaImage) -> Result<(), StorageError> {
@@ -295,190 +372,116 @@ fn check_og_image(image: &RgbaImage) -> Result<(), StorageError> {
     }
 }
 
-fn remove_dir_if_present(path: &Path) -> Result<(), StorageError> {
-    match fs::remove_dir_all(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn prune_favicons_dir(
-    dir: &Path,
-    max_files: usize,
-    max_bytes: u64,
-    keep_stem: &str,
-) -> io::Result<()> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-
-    let mut total_count = 0usize;
-    let mut total_bytes = 0u64;
-    let mut candidates: Vec<(SystemTime, String, PathBuf, u64)> = Vec::new();
-
-    for entry in entries {
-        let Ok(entry) = entry else { continue };
-        let file_name = entry.file_name();
-        let Some(stem) = file_name
-            .to_str()
-            .and_then(|name| name.strip_suffix(".png"))
-        else {
-            continue;
-        };
-        let Ok(meta) = entry.metadata() else { continue };
-        if !meta.is_file() {
-            continue;
-        }
-        let len = meta.len();
-        total_count += 1;
-        total_bytes = total_bytes.saturating_add(len);
-        if stem != keep_stem {
-            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            candidates.push((mtime, stem.to_owned(), entry.path(), len));
+fn purge_legacy_plaintext_dirs(directory: &Path) {
+    match local_metadata(directory) {
+        Ok(Some(meta)) if meta.is_dir() => {}
+        Ok(_) => return,
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "skipped unsafe link cache root during legacy plaintext cleanup"
+            );
+            return;
         }
     }
-
-    if total_count <= max_files && total_bytes <= max_bytes {
-        return Ok(());
-    }
-
-    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    for (_, _, path, len) in candidates {
-        if total_count <= max_files && total_bytes <= max_bytes {
-            break;
-        }
-        match fs::remove_file(&path) {
-            Ok(()) => {
-                total_count = total_count.saturating_sub(1);
-                total_bytes = total_bytes.saturating_sub(len);
+    for legacy_name in ["favicons", "pages"] {
+        let legacy_dir = directory.join(legacy_name);
+        match local_metadata(&legacy_dir) {
+            Ok(Some(meta)) if meta.is_dir() => {
+                if let Err(error) = remove_dir_if_present(&legacy_dir) {
+                    tracing::warn!(error = %error, "failed to purge legacy plaintext link cache directory");
+                }
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                total_count = total_count.saturating_sub(1);
-                total_bytes = total_bytes.saturating_sub(len);
-            }
-            Err(_) => {}
-        }
-    }
-    Ok(())
-}
-
-struct PageSetDiskEntry {
-    newest_mtime: SystemTime,
-    total_bytes: u64,
-    paths: Vec<PathBuf>,
-}
-
-fn prune_pages_dir(dir: &Path, max_sets: usize, max_bytes: u64, keep_stem: &str) -> io::Result<()> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-
-    let mut sets: HashMap<String, PageSetDiskEntry> = HashMap::new();
-    for entry in entries {
-        let Ok(entry) = entry else { continue };
-        let file_name = entry.file_name();
-        let Some(stem) = file_name.to_str().and_then(|name| {
-            name.strip_suffix(".json")
-                .or_else(|| name.strip_suffix(".png"))
-        }) else {
-            continue;
-        };
-        let Ok(meta) = entry.metadata() else { continue };
-        if !meta.is_file() {
-            continue;
-        }
-        let len = meta.len();
-        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        let group = sets
-            .entry(stem.to_owned())
-            .or_insert_with(|| PageSetDiskEntry {
-                newest_mtime: mtime,
-                total_bytes: 0,
-                paths: Vec::new(),
-            });
-        if mtime > group.newest_mtime {
-            group.newest_mtime = mtime;
-        }
-        group.total_bytes = group.total_bytes.saturating_add(len);
-        group.paths.push(entry.path());
-    }
-
-    let mut total_sets = sets.len();
-    let mut total_bytes: u64 = sets.values().map(|group| group.total_bytes).sum();
-    if total_sets <= max_sets && total_bytes <= max_bytes {
-        return Ok(());
-    }
-
-    let mut candidates: Vec<(SystemTime, String, PageSetDiskEntry)> = sets
-        .into_iter()
-        .filter(|(stem, _)| stem != keep_stem)
-        .map(|(stem, group)| (group.newest_mtime, stem, group))
-        .collect();
-    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
-    for (_, _, group) in candidates {
-        if total_sets <= max_sets && total_bytes <= max_bytes {
-            break;
-        }
-        let mut all_removed = true;
-        for path in &group.paths {
-            if let Err(error) = fs::remove_file(path)
-                && error.kind() != io::ErrorKind::NotFound
-            {
-                all_removed = false;
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(error = %error, "skipped unsafe legacy link cache directory during cleanup");
             }
         }
-        if all_removed {
-            total_sets = total_sets.saturating_sub(1);
-            total_bytes = total_bytes.saturating_sub(group.total_bytes);
-        }
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use snapmob_core::ports::CachedLinkPage;
 
-    use tempfile::TempDir;
-
-    use super::{prune_favicons_dir, prune_pages_dir};
+    use super::{
+        MAX_OG_BYTES, MAX_PAGE_JSON_BYTES, PAGE_ENVELOPE_VERSION, decode_page_envelope,
+        encode_page_envelope,
+    };
+    use crate::StorageError;
 
     #[test]
-    fn prune_helpers_enforce_byte_budgets_while_preserving_keep_stem() {
-        let root = TempDir::new().expect("temp dir");
-        let fav_dir = root.path().join("favicons");
-        fs::create_dir_all(&fav_dir).expect("create favicons dir");
-        for i in 0..5 {
-            fs::write(fav_dir.join(format!("item{i}.png")), vec![0u8; 100]).expect("write favicon");
-        }
-        prune_favicons_dir(&fav_dir, 10, 250, "item0").expect("prune favicons");
-        let remaining: Vec<_> = fs::read_dir(&fav_dir)
-            .expect("read favicons dir")
-            .filter_map(Result::ok)
-            .collect();
-        assert_eq!(remaining.len(), 2);
-        assert!(fav_dir.join("item0.png").exists());
+    fn decode_page_envelope_rejects_malformed_inputs() {
+        // Header shorter than 9 bytes.
+        assert!(matches!(
+            decode_page_envelope(&[]),
+            Err(StorageError::InvalidRow)
+        ));
+        assert!(matches!(
+            decode_page_envelope(&[PAGE_ENVELOPE_VERSION, 0, 0, 0, 0, 0, 0, 0]),
+            Err(StorageError::InvalidRow)
+        ));
 
-        let pages_dir = root.path().join("pages");
-        fs::create_dir_all(&pages_dir).expect("create pages dir");
-        for i in 0..4 {
-            fs::write(pages_dir.join(format!("page{i}.json")), vec![0u8; 50]).expect("write json");
-            fs::write(pages_dir.join(format!("page{i}.png")), vec![0u8; 150]).expect("write png");
-        }
-        prune_pages_dir(&pages_dir, 10, 400, "page0").expect("prune pages");
-        let remaining_pages: Vec<_> = fs::read_dir(&pages_dir)
-            .expect("read pages dir")
-            .filter_map(Result::ok)
-            .collect();
-        // 2 sets * 2 files = 4 files (400 bytes total).
-        assert_eq!(remaining_pages.len(), 4);
-        assert!(pages_dir.join("page0.json").exists());
-        assert!(pages_dir.join("page0.png").exists());
+        let valid = CachedLinkPage {
+            title: Some("Title".to_owned()),
+            description: Some("Desc".to_owned()),
+            og_image: None,
+        };
+        let encoded = encode_page_envelope(&valid).expect("encode valid");
+        assert_eq!(decode_page_envelope(&encoded).expect("decode valid"), valid);
+
+        // Bad version byte.
+        let mut bad_version = encoded.to_vec();
+        bad_version[0] = PAGE_ENVELOPE_VERSION + 1;
+        assert!(matches!(
+            decode_page_envelope(&bad_version),
+            Err(StorageError::InvalidRow)
+        ));
+
+        // meta_len > MAX_PAGE_JSON_BYTES.
+        let mut huge_meta = Vec::new();
+        huge_meta.push(PAGE_ENVELOPE_VERSION);
+        let over_meta = u32::try_from(MAX_PAGE_JSON_BYTES + 1).expect("fits u32");
+        huge_meta.extend_from_slice(&over_meta.to_le_bytes());
+        huge_meta.extend_from_slice(&0u32.to_le_bytes());
+        assert!(matches!(
+            decode_page_envelope(&huge_meta),
+            Err(StorageError::RecordTooLarge)
+        ));
+
+        // png_len > MAX_OG_BYTES.
+        let mut huge_png = Vec::new();
+        huge_png.push(PAGE_ENVELOPE_VERSION);
+        huge_png.extend_from_slice(&2u32.to_le_bytes());
+        huge_png.extend_from_slice(b"{}");
+        let over_png = u32::try_from(MAX_OG_BYTES + 1).expect("fits u32");
+        huge_png.extend_from_slice(&over_png.to_le_bytes());
+        assert!(matches!(
+            decode_page_envelope(&huge_png),
+            Err(StorageError::ImageExceedsLimit)
+        ));
+
+        // Truncated payload (declared length exceeds remaining bytes).
+        assert!(matches!(
+            decode_page_envelope(&encoded[..encoded.len() - 1]),
+            Err(StorageError::InvalidRow)
+        ));
+        let mut truncated_meta = Vec::new();
+        truncated_meta.push(PAGE_ENVELOPE_VERSION);
+        truncated_meta.extend_from_slice(&50u32.to_le_bytes());
+        truncated_meta.extend_from_slice(b"{}");
+        truncated_meta.extend_from_slice(&0u32.to_le_bytes());
+        assert!(matches!(
+            decode_page_envelope(&truncated_meta),
+            Err(StorageError::InvalidRow)
+        ));
+
+        // Trailing bytes past declared payload.
+        let mut trailing = encoded.to_vec();
+        trailing.push(0x99);
+        assert!(matches!(
+            decode_page_envelope(&trailing),
+            Err(StorageError::InvalidRow)
+        ));
     }
 }

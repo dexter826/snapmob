@@ -4,10 +4,11 @@
 use snapmob_core::config::{AppearanceConfig, BackdropMode, ThemeMode};
 use windows::{
     Win32::{
-        Foundation::{ERROR_FILE_NOT_FOUND, HWND},
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, HWND},
         Graphics::Dwm::{
-            DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
-            DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+            DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMSBT_MAINWINDOW, DWMSBT_NONE,
+            DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
             DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
         },
         System::Registry::{
@@ -21,8 +22,26 @@ use windows::{
 
 use crate::windows::{PlatformError, raii::OwnedHkey};
 
-const PERSONALIZE_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
-const DWM_ATTRIBUTE_SIZE: u32 = 4;
+pub(super) const PERSONALIZE_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+
+const _: () = assert!(size_of::<BOOL>() == 4);
+const _: () = assert!(size_of::<DWM_WINDOW_CORNER_PREFERENCE>() == 4);
+const _: () = assert!(size_of::<DWM_SYSTEMBACKDROP_TYPE>() == 4);
+
+/// # Safety
+/// `hwnd` must be a live window owned by the current thread, and `T` must match the exact Win32
+/// ABI type expected by `DwmSetWindowAttribute` for `attribute`.
+unsafe fn set_dwm_attribute<T>(
+    hwnd: HWND,
+    attribute: DWMWINDOWATTRIBUTE,
+    value: &T,
+) -> windows::core::Result<()> {
+    let size = u32::try_from(size_of_val(value)).unwrap_or(0);
+    // SAFETY: Caller guarantees `hwnd` is live on this thread and `value` matches `attribute`'s
+    // expected Win32 ABI type; `size` is the exact byte size of `*value`.
+    unsafe { DwmSetWindowAttribute(hwnd, attribute, std::ptr::from_ref(value).cast(), size) }
+}
 
 fn read_hkcu_personalize_dword(value_name: &HSTRING) -> Result<Option<u32>, PlatformError> {
     let subkey = HSTRING::from(PERSONALIZE_SUBKEY);
@@ -60,11 +79,11 @@ fn read_hkcu_personalize_dword(value_name: &HSTRING) -> Result<Option<u32>, Plat
             Some(&raw mut data_len),
         )
     };
-    if status == ERROR_FILE_NOT_FOUND {
+    if status == ERROR_FILE_NOT_FOUND || status == ERROR_MORE_DATA {
         return Ok(None);
     }
     status.ok()?;
-    if value_type != REG_DWORD || data_len < 4 {
+    if value_type != REG_DWORD || data_len != 4 {
         return Ok(None);
     }
     Ok(Some(u32::from_le_bytes(data)))
@@ -98,20 +117,10 @@ pub(super) fn apply_dwm_theme_and_backdrop(
     let dark_attr = BOOL::from(is_dark);
     let corners = DWMWCP_ROUND;
 
-    // SAFETY: `hwnd` is live on this thread and each DWM attribute points to a 4-byte value.
+    // SAFETY: `hwnd` is live on this thread and each value matches the Win32 attribute's ABI type.
     unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            (&raw const dark_attr).cast(),
-            DWM_ATTRIBUTE_SIZE,
-        );
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&raw const corners).cast(),
-            DWM_ATTRIBUTE_SIZE,
-        );
+        let _ = set_dwm_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_attr);
+        let _ = set_dwm_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corners);
     }
 
     let transparency_enabled = read_system_transparency_enabled().unwrap_or(true);
@@ -133,13 +142,7 @@ pub(super) fn apply_dwm_theme_and_backdrop(
         // SAFETY: `hwnd` is live on this thread; fallback resets backdrop to DWMSBT_NONE.
         let ok = unsafe {
             DwmExtendFrameIntoClientArea(hwnd, &raw const margins).is_ok()
-                && DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_SYSTEMBACKDROP_TYPE,
-                    (&raw const backdrop).cast(),
-                    DWM_ATTRIBUTE_SIZE,
-                )
-                .is_ok()
+                && set_dwm_attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop).is_ok()
         };
         if ok {
             appearance.backdrop
@@ -158,12 +161,7 @@ fn reset_solid_backdrop(hwnd: HWND) {
     let zero_margins = MARGINS::default();
     // SAFETY: `hwnd` is live on this thread; restoring solid frame ignores unsupported DWM codes.
     unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            (&raw const none_backdrop).cast(),
-            DWM_ATTRIBUTE_SIZE,
-        );
+        let _ = set_dwm_attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &none_backdrop);
         let _ = DwmExtendFrameIntoClientArea(hwnd, &raw const zero_margins);
     }
 }

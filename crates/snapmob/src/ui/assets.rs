@@ -4,7 +4,7 @@ use gpui::{AssetSource, Hsla, IntoElement, RenderImage, Result, SharedString, St
 use image::ImageFormat;
 use snapmob_core::domain::{ContentType, RgbaImage, TypeFilter};
 
-use super::rgba_to_render_image;
+use crate::render_image::rgba_to_render_image;
 
 const BRAND_ICON_PNG: &[u8] = include_bytes!("../../../../assets/icons/tray_normal.png");
 

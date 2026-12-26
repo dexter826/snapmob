@@ -1,4 +1,4 @@
-use std::{collections::HashSet, path::Path, sync::Arc};
+use std::{collections::HashSet, path::Path, sync::Arc, time::Duration};
 
 use rusqlite::{Connection, Params, Row, Transaction, TransactionBehavior, limits::Limit, params};
 use snapmob_core::{
@@ -30,6 +30,11 @@ const SELECT_ITEM_BY_HASH_SQL: &str = concat!(
     item_columns!(),
     " FROM clip_items WHERE content_hash = ?1"
 );
+const SELECT_ITEMS_BY_BLOB_ID_SQL: &str = concat!(
+    "SELECT ",
+    item_columns!(),
+    " FROM clip_items WHERE blob_id = ?1"
+);
 
 #[derive(Clone, Copy)]
 enum LookupColumn {
@@ -60,12 +65,38 @@ impl SqliteHistoryRepository {
         let mut connection = Connection::open(db_path)?;
         let max_row = i32::try_from(MAX_ROW_BYTES).map_err(|_| StorageError::RecordTooLarge)?;
         connection.set_limit(Limit::SQLITE_LIMIT_LENGTH, max_row)?;
+        connection.busy_timeout(Duration::from_secs(5))?;
         let mode: String =
             connection.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
         if !mode.eq_ignore_ascii_case("wal") {
             return Err(StorageError::WalUnavailable);
         }
-        connection.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;")?;
+        connection.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA synchronous = FULL;
+             PRAGMA secure_delete = ON;
+             PRAGMA temp_store = MEMORY;",
+        )?;
+        let secure_delete: i64 =
+            connection.pragma_query_value(None, "secure_delete", |row| row.get(0))?;
+        let temp_store: i64 =
+            connection.pragma_query_value(None, "temp_store", |row| row.get(0))?;
+        if secure_delete != 1 || temp_store != 2 {
+            return Err(StorageError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                Some(format!(
+                    "required SQLite hardening PRAGMAs did not take effect (secure_delete={secure_delete}, temp_store={temp_store})"
+                )),
+            )));
+        }
+        let integrity: String =
+            connection.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+        if !integrity.eq_ignore_ascii_case("ok") {
+            return Err(StorageError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                Some(integrity),
+            )));
+        }
         migrations::migrate(&mut connection)?;
         Ok(Self { connection, crypto })
     }
@@ -156,27 +187,58 @@ impl HistoryRepository for SqliteHistoryRepository {
         copied_at_ms: i64,
     ) -> Result<Option<ClipItem>, Self::Error> {
         self.ensure_autocommit()?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some(mut item) = select_item(
-            &transaction,
+        // Read-only probe first so unique clipboard captures avoid acquiring a SQLite write lock.
+        if select_item(
+            &self.connection,
             &self.crypto,
             LookupColumn::ContentHash,
             [hash.as_bytes()],
         )?
-        else {
+        .is_none()
+        {
             return Ok(None);
-        };
-        let source_ciphertext = encrypt_source(&self.crypto, item.id, hash, source_app)?;
-        item.promote_duplicate(source_app.clone(), copied_at_ms);
-        transaction.execute(
-            "UPDATE clip_items SET times_copied = ?1, last_copied_at = ?2, search_text_ciphertext = ?3
-             WHERE id = ?4",
-            params![item.times_copied, item.last_copied_at, source_ciphertext, item.id.value()],
-        )?;
-        transaction.commit()?;
-        Ok(Some(item))
+        }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let outcome = (|| -> Result<Option<ClipItem>, StorageError> {
+            let Some(mut item) = select_item(
+                &transaction,
+                &self.crypto,
+                LookupColumn::ContentHash,
+                [hash.as_bytes()],
+            )?
+            else {
+                return Ok(None);
+            };
+            let source_ciphertext = encrypt_source(&self.crypto, item.id, hash, source_app)?;
+            item.promote_duplicate(source_app.clone(), copied_at_ms);
+            transaction.execute(
+                "UPDATE clip_items SET times_copied = ?1, last_copied_at = ?2, search_text_ciphertext = ?3
+                 WHERE id = ?4",
+                params![
+                    item.times_copied,
+                    item.last_copied_at,
+                    source_ciphertext,
+                    item.id.value()
+                ],
+            )?;
+            Ok(Some(item))
+        })();
+        match outcome {
+            Ok(Some(item)) => {
+                transaction.commit()?;
+                Ok(Some(item))
+            }
+            Ok(None) => {
+                transaction.finish()?;
+                Ok(None)
+            }
+            Err(error) => {
+                transaction.finish()?;
+                Err(error)
+            }
+        }
     }
 
     fn toggle_pin(&mut self, id: ClipId) -> Result<Option<ClipItem>, Self::Error> {
@@ -210,39 +272,70 @@ impl HistoryRepository for SqliteHistoryRepository {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut deleted = Vec::new();
-        for &id in ids {
-            let Some(item) =
-                select_item(&transaction, &self.crypto, LookupColumn::Id, [id.value()])?
-            else {
-                continue;
-            };
-            let unreferenced_blob = match item.payload {
-                ClipPayload::Image { blob_id, .. } => Some(blob_id),
-                _ => None,
-            };
-            if transaction.execute("DELETE FROM clip_items WHERE id = ?1", [id.value()])? != 1 {
-                return Err(StorageError::InvalidRow);
+        let result = (|| -> Result<Vec<DeletedClip>, StorageError> {
+            let mut deleted = Vec::new();
+            for &id in ids {
+                let Some(item) =
+                    select_item(&transaction, &self.crypto, LookupColumn::Id, [id.value()])?
+                else {
+                    continue;
+                };
+                let unreferenced_blob = match item.payload {
+                    ClipPayload::Image { blob_id, .. } => Some(blob_id),
+                    _ => None,
+                };
+                if transaction.execute("DELETE FROM clip_items WHERE id = ?1", [id.value()])? != 1 {
+                    return Err(StorageError::InvalidRow);
+                }
+                deleted.push(DeletedClip {
+                    id,
+                    unreferenced_blob,
+                });
             }
-            deleted.push(DeletedClip {
-                id,
-                unreferenced_blob,
-            });
-        }
-        if deleted.iter().any(|clip| clip.unreferenced_blob.is_some()) {
-            let mut references = collect_references(&transaction, &self.crypto)?;
+
+            let mut checked_blobs: HashSet<BlobId> = HashSet::new();
             for clip in &mut deleted {
-                if let Some(blob) = &clip.unreferenced_blob {
-                    // Count a blob already assigned to another deletion as referenced.
-                    if !references.insert(blob.clone()) {
-                        clip.unreferenced_blob = None;
-                    }
+                let Some(blob) = clip.unreferenced_blob.as_ref() else {
+                    continue;
+                };
+                // Assign each distinct blob at most once across the batch, and verify via the
+                // indexed `clip_items_blob` query whether any remaining row still references it.
+                if !checked_blobs.insert(blob.clone())
+                    || has_remaining_blob_reference(&transaction, &self.crypto, blob)?
+                {
+                    clip.unreferenced_blob = None;
                 }
             }
+            Ok(deleted)
+        })();
+        match result {
+            Ok(deleted) => {
+                transaction.commit()?;
+                Ok(deleted)
+            }
+            Err(error) => {
+                transaction.finish()?;
+                Err(error)
+            }
         }
-        transaction.commit()?;
-        Ok(deleted)
     }
+}
+
+fn has_remaining_blob_reference(
+    connection: &Connection,
+    crypto: &CryptoBox,
+    blob_id: &BlobId,
+) -> Result<bool, StorageError> {
+    let mut statement = connection.prepare_cached(SELECT_ITEMS_BY_BLOB_ID_SQL)?;
+    let mut rows = statement.query([blob_id.as_str()])?;
+    let mut referenced = false;
+    while let Some(row) = rows.next()? {
+        let item = decode_row(row, crypto)?;
+        if matches!(&item.payload, ClipPayload::Image { blob_id: id, .. } if id == blob_id) {
+            referenced = true;
+        }
+    }
+    Ok(referenced)
 }
 
 fn visit_rows(
@@ -293,7 +386,7 @@ fn insert_row(
         params![
             payload,
             source,
-            content_type_code(item.content_type),
+            content_type_code(item.content_type()),
             blob_ref(&item.payload),
             id.value()
         ],
@@ -320,10 +413,20 @@ fn update_item(
     params: impl Params,
 ) -> Result<Option<ClipItem>, StorageError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    transaction.execute(sql, params)?;
-    let item = select_item(&transaction, crypto, LookupColumn::Id, [id.value()])?;
-    transaction.commit()?;
-    Ok(item)
+    let result = (|| -> Result<Option<ClipItem>, StorageError> {
+        transaction.execute(sql, params)?;
+        select_item(&transaction, crypto, LookupColumn::Id, [id.value()])
+    })();
+    match result {
+        Ok(item) => {
+            transaction.commit()?;
+            Ok(item)
+        }
+        Err(error) => {
+            transaction.finish()?;
+            Err(error)
+        }
+    }
 }
 
 fn decode_row(row: &Row<'_>, crypto: &CryptoBox) -> Result<ClipItem, StorageError> {
@@ -359,7 +462,7 @@ fn decode_row(row: &Row<'_>, crypto: &CryptoBox) -> Result<ClipItem, StorageErro
         copied_at_ms: row.get(8)?,
     }
     .with_id(id);
-    if content_type_code(item.content_type) != row.get::<_, i64>(2)?
+    if content_type_code(item.content_type()) != row.get::<_, i64>(2)?
         || blob_ref(&item.payload) != column_blob
     {
         return Err(StorageError::InvalidRow);
@@ -373,7 +476,7 @@ fn decode_row(row: &Row<'_>, crypto: &CryptoBox) -> Result<ClipItem, StorageErro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use snapmob_core::ports::{SecretStore, SecretStoreError};
+    use snapmob_core::ports::{SecretStore, SecretStoreError, Zeroizing};
 
     struct FakeSecretStore;
 
@@ -382,8 +485,8 @@ mod tests {
             Ok(data.iter().map(|byte| byte ^ 0xa5).collect())
         }
 
-        fn unprotect(&self, data: &[u8]) -> Result<Vec<u8>, SecretStoreError> {
-            self.protect(data)
+        fn unprotect(&self, data: &[u8]) -> Result<Zeroizing<Vec<u8>>, SecretStoreError> {
+            self.protect(data).map(Zeroizing::new)
         }
     }
 
@@ -439,6 +542,46 @@ mod tests {
         drop(repo);
         let repo = SqliteHistoryRepository::open(&root.path().join("history.db"), crypto)?;
         assert!(!repo.get(id)?.ok_or("missing committed row")?.is_pinned);
+        Ok(())
+    }
+
+    #[test]
+    fn open_enforces_hardening_pragmas_and_indexed_blob_lookup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let crypto = CryptoBox::open_or_init(&root.path().join("master.key"), &FakeSecretStore)?;
+        let repo =
+            SqliteHistoryRepository::open(&root.path().join("history.db"), Arc::new(crypto))?;
+
+        let secure_delete: i64 =
+            repo.connection
+                .pragma_query_value(None, "secure_delete", |row| row.get(0))?;
+        let temp_store: i64 = repo
+            .connection
+            .pragma_query_value(None, "temp_store", |row| row.get(0))?;
+        let foreign_keys: i64 =
+            repo.connection
+                .pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
+        let synchronous: i64 = repo
+            .connection
+            .pragma_query_value(None, "synchronous", |row| row.get(0))?;
+        assert_eq!(secure_delete, 1);
+        assert_eq!(temp_store, 2);
+        assert_eq!(foreign_keys, 1);
+        assert_eq!(synchronous, 2);
+
+        let mut stmt = repo
+            .connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {SELECT_ITEMS_BY_BLOB_ID_SQL}"))?;
+        let plan_details: Vec<String> = stmt
+            .query_map(["blob-sample"], |row| row.get::<_, String>(3))?
+            .collect::<Result<_, _>>()?;
+        assert!(
+            plan_details
+                .iter()
+                .any(|detail| detail.contains("clip_items_blob")),
+            "expected delete() blob reference lookup to use clip_items_blob index, got: {plan_details:?}"
+        );
         Ok(())
     }
 }

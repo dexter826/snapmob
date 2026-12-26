@@ -11,6 +11,7 @@
     Compressed="yes">
 
     <MajorUpgrade
+      Schedule="afterInstallInitialize"
       AllowSameVersionUpgrades="yes"
       DowngradeErrorMessage="A newer version of SnapMOB is already installed." />
 
@@ -45,31 +46,53 @@
 
     <!--
       SnapMOB runs as a background tray app whose hidden popup intercepts WM_CLOSE to stay alive.
-      Terminate only the current user's running snapmob.exe silently via immediate WixQuietExec64
+      When upgrading or uninstalling a build that wrote the SupportsQuit marker, first ask any
+      running instance to exit gracefully via the SnapMOB quit flag (capped at 8000 ms) so it
+      removes its tray icon and flushes SQLite/config cleanly; older installs without SupportsQuit
+      skip that step so they are never launched into a GUI window. Then run a fast per-user
+      fallback taskkill (standard per-user tokens can only terminate the current user's process and
+      this avoids the Entra-ID-broken /FI USERNAME filter). Both execute via immediate WixQuietExec
       strictly before InstallValidate so upgrades and uninstalls never trigger FilesInUse prompts
-      or flash a console window (util:CloseApplication schedules too late, after InstallValidate
-      and RemoveFiles).
+      or flash a console window.
     -->
-    <SetProperty
-      Id="WixQuietExec64CmdLine"
-      Value="&quot;[System64Folder]taskkill.exe&quot; /F /FI &quot;USERNAME eq [%USERNAME]&quot; /IM snapmob.exe"
-      Before="StopRunningSnapMob"
-      Sequence="execute"
-      Condition="NOT UPGRADINGPRODUCTCODE" />
+    <Property Id="WixQuietExecCmdTimeout" Value="8000" />
+    <Property Id="INSTALLED_SUPPORTS_QUIT">
+      <RegistrySearch
+        Id="FindInstalledSupportsQuit"
+        Root="HKCU"
+        Key="Software\MOB\SnapMOB"
+        Name="SupportsQuit"
+        Type="raw" />
+    </Property>
     <CustomAction
-      Id="StopRunningSnapMob"
-      BinaryRef="Wix4UtilCA_X64"
-      DllEntry="WixQuietExec64"
+      Id="SetGracefulStopCmdLine"
+      Property="WixQuietExecCmdLine"
+      Value="&quot;[INSTALLFOLDER]snapmob.exe&quot; --quit" />
+    <CustomAction
+      Id="GracefulStopSnapMob"
+      BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+      DllEntry="WixQuietExec"
+      Execute="immediate"
+      Impersonate="yes"
+      Return="ignore" />
+    <CustomAction
+      Id="SetForceStopCmdLine"
+      Property="WixQuietExecCmdLine"
+      Value="&quot;[System64Folder]taskkill.exe&quot; /F /IM snapmob.exe" />
+    <CustomAction
+      Id="ForceStopSnapMob"
+      BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+      DllEntry="WixQuietExec"
       Execute="immediate"
       Impersonate="yes"
       Return="ignore" />
 
     <!--
-      Remove only SnapMOB's runtime-created HKCU\...\Run\SnapMOB startup value on true uninstall.
-      Windows Installer's RemoveRegistry table runs on component install (which would wipe the
-      user's startup setting during MajorUpgrade and skip uninstall), so a deferred per-user
-      WixQuietExec64 action conditioned on true uninstall preserves upgrades, leaves other Run
-      entries intact, and avoids flashing a console window.
+      Remove SnapMOB's runtime-created HKCU\...\Run\SnapMOB startup value and any Task Manager
+      StartupApproved\Run residue on true uninstall. Windows Installer's RemoveRegistry table runs
+      on component install (which would wipe the user's startup setting during MajorUpgrade and
+      skip uninstall), so deferred per-user WixQuietExec actions conditioned on true uninstall
+      preserve upgrades, leave other Run entries intact, and avoid flashing a console window.
     -->
     <SetProperty
       Id="RemoveStartupRunValue"
@@ -79,20 +102,50 @@
       Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     <CustomAction
       Id="RemoveStartupRunValue"
-      BinaryRef="Wix4UtilCA_X64"
-      DllEntry="WixQuietExec64"
+      BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+      DllEntry="WixQuietExec"
+      Execute="deferred"
+      Impersonate="yes"
+      Return="ignore" />
+
+    <SetProperty
+      Id="RemoveStartupApprovedValue"
+      Value="&quot;[System64Folder]reg.exe&quot; delete &quot;HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run&quot; /v SnapMOB /f"
+      Before="RemoveStartupApprovedValue"
+      Sequence="execute"
+      Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    <CustomAction
+      Id="RemoveStartupApprovedValue"
+      BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+      DllEntry="WixQuietExec"
       Execute="deferred"
       Impersonate="yes"
       Return="ignore" />
 
     <InstallExecuteSequence>
       <Custom
-        Action="StopRunningSnapMob"
+        Action="SetGracefulStopCmdLine"
+        Before="GracefulStopSnapMob"
+        Condition="NOT UPGRADINGPRODUCTCODE AND INSTALLED_SUPPORTS_QUIT" />
+      <Custom
+        Action="GracefulStopSnapMob"
+        Before="SetForceStopCmdLine"
+        Condition="NOT UPGRADINGPRODUCTCODE AND INSTALLED_SUPPORTS_QUIT" />
+      <Custom
+        Action="SetForceStopCmdLine"
+        Before="ForceStopSnapMob"
+        Condition="NOT UPGRADINGPRODUCTCODE" />
+      <Custom
+        Action="ForceStopSnapMob"
         Before="InstallValidate"
         Condition="NOT UPGRADINGPRODUCTCODE" />
       <Custom
         Action="RemoveStartupRunValue"
         After="RemoveFiles"
+        Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom
+        Action="RemoveStartupApprovedValue"
+        After="RemoveStartupRunValue"
         Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>
 
@@ -117,6 +170,12 @@
           Type="string"
           Value="[INSTALLFOLDER]"
           KeyPath="yes" />
+        <RegistryValue
+          Root="HKCU"
+          Key="Software\MOB\SnapMOB"
+          Name="SupportsQuit"
+          Type="integer"
+          Value="1" />
       </Component>
     </ComponentGroup>
 

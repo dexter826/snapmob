@@ -1,15 +1,24 @@
 // ShellExecuteW integration for opening HTTP(S) URLs and revealing paths in Explorer.
 #![allow(unsafe_code)]
 
-use std::path::Path;
+use std::{
+    ffi::OsString,
+    os::windows::ffi::OsStringExt,
+    path::{Path, PathBuf},
+};
 
 use snapmob_core::{domain::HttpUrl, ports::ShellLauncher};
 use windows::{
-    Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
-    core::{HSTRING, PCWSTR, w},
+    Win32::{
+        System::SystemInformation::GetSystemWindowsDirectoryW,
+        UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+    },
+    core::{Error, HSTRING, PCWSTR, w},
 };
 
-use super::PlatformError;
+use super::{PlatformError, raii::OwnedComSta};
+
+const MAX_WINDOWS_DIR_LEN: usize = 32_768;
 
 /// Windows implementation of [`ShellLauncher`] using `ShellExecuteW`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -23,15 +32,19 @@ impl WinShellLauncher {
 }
 
 pub(crate) fn validate_shell_http_url(raw: &str) -> Result<&str, PlatformError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.contains(|ch: char| ch.is_control() || ch.is_whitespace() || ch == '\0')
+    if raw.is_empty()
+        || !raw.is_ascii()
+        || raw.bytes().any(|byte| {
+            byte.is_ascii_control()
+                || byte.is_ascii_whitespace()
+                || matches!(byte, b'"' | b'<' | b'>' | b'`' | b'\\')
+        })
     {
         return Err(PlatformError::InvalidArgument(
-            "URL contains control, whitespace, or NUL characters",
+            "URL must be RFC 3986 ASCII without control, whitespace, or shell-sensitive characters",
         ));
     }
-    let Some((scheme, rest)) = trimmed.split_once("://") else {
+    let Some((scheme, rest)) = raw.split_once("://") else {
         return Err(PlatformError::InvalidArgument("URL is missing a scheme"));
     };
     if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
@@ -39,21 +52,53 @@ pub(crate) fn validate_shell_http_url(raw: &str) -> Result<&str, PlatformError> 
             "only http:// and https:// URLs may be launched",
         ));
     }
-    if rest.is_empty() || rest.starts_with(['/', '\\', '?', '#']) || rest.contains('\\') {
+    if rest.is_empty() || rest.starts_with(['/', '?', '#']) {
         return Err(PlatformError::InvalidArgument(
             "URL host is missing or invalid",
         ));
     }
-    Ok(trimmed)
+    Ok(raw)
+}
+
+pub(crate) fn prepare_shell_http_url(url: &HttpUrl) -> Result<String, PlatformError> {
+    let launch_url = url.to_launch_url().map_err(|_| {
+        PlatformError::InvalidArgument("URL contains unsafe characters for shell launch")
+    })?;
+    let _ = validate_shell_http_url(&launch_url)?;
+    Ok(launch_url)
+}
+
+pub(crate) fn resolve_explorer_exe_path() -> Result<PathBuf, PlatformError> {
+    let mut buf = vec![0u16; 260];
+    loop {
+        // SAFETY: `buf` is valid writable UTF-16 storage for `GetSystemWindowsDirectoryW`.
+        let written = unsafe { GetSystemWindowsDirectoryW(Some(&mut buf)) };
+        if written == 0 {
+            return Err(PlatformError::from(Error::from_win32()));
+        }
+        let written_usize = usize::try_from(written)
+            .map_err(|_| PlatformError::InvalidArgument("Windows directory path overflow"))?;
+        if written_usize < buf.len() {
+            let windows_dir = PathBuf::from(OsString::from_wide(&buf[..written_usize]));
+            return Ok(windows_dir.join("explorer.exe"));
+        }
+        if written_usize > MAX_WINDOWS_DIR_LEN {
+            return Err(PlatformError::InvalidArgument(
+                "Windows directory path exceeds safety limit",
+            ));
+        }
+        let next_len = written_usize.max(buf.len().saturating_add(1));
+        buf.resize(next_len, 0);
+    }
 }
 
 pub(crate) fn format_explorer_select_arg(path: &Path) -> Result<String, PlatformError> {
     let raw = path
         .to_str()
         .ok_or(PlatformError::InvalidArgument("path is not valid UTF-8"))?;
-    if raw.trim().is_empty() || raw.contains(['\0', '"', '\r', '\n']) {
+    if raw.trim().is_empty() || raw.contains(|ch: char| ch.is_control() || ch == '"') {
         return Err(PlatformError::InvalidArgument(
-            "explorer path must be non-empty without NUL, quotes, or line breaks",
+            "explorer path must be non-empty without control characters or quotes",
         ));
     }
 
@@ -64,12 +109,12 @@ pub(crate) fn format_explorer_select_arg(path: &Path) -> Result<String, Platform
         {
             normalize_unc_explorer_path(&stripped[4..])?
         } else {
-            normalize_non_unc_explorer_path(stripped)?
+            normalize_drive_explorer_path(stripped)?
         }
     } else if let Some(unc) = raw.strip_prefix(r"\\") {
         normalize_unc_explorer_path(unc)?
     } else {
-        normalize_non_unc_explorer_path(raw)?
+        normalize_drive_explorer_path(raw)?
     };
 
     Ok(format!("/select,\"{cleaned}\""))
@@ -87,7 +132,12 @@ fn normalize_unc_explorer_path(rest: &str) -> Result<String, PlatformError> {
             "UNC path must specify both server and share",
         ));
     };
-    if server.trim().is_empty() || share_and_more.trim_matches('\\').trim().is_empty() {
+    let share = share_and_more.split('\\').next().unwrap_or("");
+    if server.trim().is_empty()
+        || matches!(server, "." | ".." | "?")
+        || server.contains(['/', ':'])
+        || share.trim().is_empty()
+    {
         return Err(PlatformError::InvalidArgument(
             "UNC path server and share must be non-empty",
         ));
@@ -95,36 +145,26 @@ fn normalize_unc_explorer_path(rest: &str) -> Result<String, PlatformError> {
     Ok(format!("\\\\{trimmed}"))
 }
 
-fn normalize_non_unc_explorer_path(path: &str) -> Result<String, PlatformError> {
-    if path.trim().is_empty() {
-        return Err(PlatformError::InvalidArgument(
-            "explorer path must not be empty after stripping prefix",
-        ));
-    }
+fn normalize_drive_explorer_path(path: &str) -> Result<String, PlatformError> {
     let bytes = path.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        let drive = &path[..2];
-        let after_drive = &path[2..];
-        if after_drive.starts_with('\\') {
-            let trimmed = after_drive.trim_end_matches('\\');
-            if trimmed.is_empty() {
-                return Ok(format!("{drive}\\"));
-            }
-            return Ok(format!("{drive}{trimmed}"));
-        }
-        return Ok(format!("{drive}{}", after_drive.trim_end_matches('\\')));
-    }
-    let trimmed = path.trim_end_matches('\\');
-    if trimmed.trim().is_empty() {
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
         return Err(PlatformError::InvalidArgument(
-            "explorer path must not consist only of separators",
+            "explorer path must be an absolute Windows drive or UNC path",
         ));
     }
-    Ok(trimmed.to_owned())
+    let drive = &path[..2];
+    let after_drive = &path[2..];
+    let trimmed = after_drive.trim_end_matches('\\');
+    if trimmed.is_empty() {
+        return Ok(format!("{drive}\\"));
+    }
+    Ok(format!("{drive}{trimmed}"))
 }
 
 fn shell_execute_open(file: &HSTRING, parameters: Option<&HSTRING>) -> Result<(), PlatformError> {
-    // SAFETY: `file` and optional `parameters` are live NUL-terminated UTF-16 `HSTRING`s for the call.
+    let _com = OwnedComSta::acquire()?;
+    // SAFETY: `_com` ensures COM is initialized on this thread, and `file` plus optional
+    // `parameters` are live NUL-terminated UTF-16 `HSTRING`s for the duration of the call.
     let result = unsafe {
         let file_ptr = PCWSTR::from_raw(file.as_ptr());
         let params_ptr = parameters.map_or(PCWSTR::null(), |p| PCWSTR::from_raw(p.as_ptr()));
@@ -141,14 +181,15 @@ impl ShellLauncher for WinShellLauncher {
     type Error = PlatformError;
 
     fn open_url(&self, url: &HttpUrl) -> Result<(), Self::Error> {
-        let validated = validate_shell_http_url(url.as_str())?;
-        let wide_url = HSTRING::from(validated);
+        let launch_url = prepare_shell_http_url(url)?;
+        let wide_url = HSTRING::from(launch_url);
         shell_execute_open(&wide_url, None)
     }
 
     fn reveal_in_explorer(&self, path: &Path) -> Result<(), Self::Error> {
         let args = format_explorer_select_arg(path)?;
-        let wide_exe = HSTRING::from("explorer.exe");
+        let explorer_exe = resolve_explorer_exe_path()?;
+        let wide_exe = HSTRING::from(explorer_exe.as_os_str());
         let wide_args = HSTRING::from(args);
         shell_execute_open(&wide_exe, Some(&wide_args))
     }
@@ -188,10 +229,18 @@ mod tests {
             (r"\\server\share", "/select,\"\\\\server\\share\""),
             (r"\\server\share\", "/select,\"\\\\server\\share\""),
             (
+                r"\\server\share\file.txt",
+                "/select,\"\\\\server\\share\\file.txt\"",
+            ),
+            (
                 r"\\server\share\folder\",
                 "/select,\"\\\\server\\share\\folder\"",
             ),
             (r"\\?\UNC\server\share\", "/select,\"\\\\server\\share\""),
+            (
+                r"\\?\UNC\server\share\file.txt",
+                "/select,\"\\\\server\\share\\file.txt\"",
+            ),
             (
                 r"\\?\UNC\server\share\folder\",
                 "/select,\"\\\\server\\share\\folder\"",
@@ -207,6 +256,18 @@ mod tests {
         for invalid in [
             "",
             "   ",
+            "foo.txt",
+            r"sub\a.txt",
+            r"\root\a.txt",
+            "C:",
+            "C:foo.txt",
+            r"\\?\C:foo.txt",
+            r"\\?\foo\bar.txt",
+            "C:/dir/file.txt",
+            "https://evil.example",
+            "https://evil.example/path",
+            "shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+            r"\\.\C:\Windows\notepad.exe",
             r"\\?\",
             r"\\?\   ",
             r"\\?\UNC\",
@@ -214,11 +275,13 @@ mod tests {
             r"\\",
             r"\\\",
             r"\\server",
+            r"\\server\\share",
             r"\\?\UNC\server\",
             "C:\\bad\"quote\\doc.txt",
             "C:\\bad\0nul\\doc.txt",
             "C:\\bad\nline\\doc.txt",
             "C:\\bad\rcr\\doc.txt",
+            "C:\\bad\ttab\\doc.txt",
         ] {
             assert!(
                 format_explorer_select_arg(Path::new(invalid)).is_err(),
@@ -243,6 +306,14 @@ mod tests {
             "javascript:alert(1)",
             "https://example.com/\0bad",
             "https://example.com/\r\nbad",
+            "https://example.com/?q=\" --evil-flag",
+            "https://example.com/?q=\"quoted\"",
+            "https://example.com/?q=<script>",
+            "https://example.com/?q=a>b",
+            "https://example.com/?q=`whoami`",
+            "https://example.com/a\\b",
+            "https://example.com/café",
+            " https://example.com",
             "http://",
             "https:///leading-slash",
         ] {
@@ -251,5 +322,55 @@ mod tests {
                 "expected unsafe URL {invalid:?} to be rejected"
             );
         }
+
+        // Valid URLs with non-ASCII path/IDN host are encoded to ASCII RFC 3986 form cleanly.
+        let encoded = prepare_shell_http_url(
+            &HttpUrl::parse("https://münchen.de/café?x=1").expect("valid http url"),
+        )
+        .expect("encodes to safe ASCII launch URL");
+        assert_eq!(encoded, "https://xn--mnchen-3ya.de/caf%C3%A9?x=1");
+
+        // URLs containing shell-sensitive characters that parse into HttpUrl are still rejected
+        // by prepare_shell_http_url and WinShellLauncher::open_url before ShellExecuteW runs.
+        let launcher = WinShellLauncher::new();
+        for dangerous in [
+            "https://example.com/?q=\"quoted\"",
+            "https://example.com/?q=<tag>",
+            "https://example.com/?q=a>b",
+            "https://example.com/?q=`cmd`",
+        ] {
+            let parsed = HttpUrl::parse(dangerous).expect("parses as HttpUrl");
+            assert!(
+                prepare_shell_http_url(&parsed).is_err(),
+                "expected prepare_shell_http_url to reject {dangerous:?}"
+            );
+            assert!(
+                matches!(
+                    launcher.open_url(&parsed),
+                    Err(PlatformError::InvalidArgument(_))
+                ),
+                "expected open_url to reject {dangerous:?} without launching"
+            );
+        }
+    }
+
+    #[test]
+    fn test_resolve_explorer_exe_path_returns_existing_windows_explorer() {
+        let explorer = resolve_explorer_exe_path().expect("resolves explorer.exe path");
+        assert!(
+            explorer.is_absolute(),
+            "explorer path must be absolute: {}",
+            explorer.display()
+        );
+        assert!(
+            explorer.is_file(),
+            "explorer.exe must exist on disk: {}",
+            explorer.display()
+        );
+        let lower = explorer.to_string_lossy().to_ascii_lowercase();
+        assert!(
+            lower.ends_with(r"\explorer.exe"),
+            "expected path ending in \\explorer.exe, got {lower}"
+        );
     }
 }

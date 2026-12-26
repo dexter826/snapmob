@@ -1,7 +1,7 @@
 use std::{
     collections::HashSet,
     fs::{self, File},
-    io::{self, Cursor, Read, Write},
+    io,
     num::NonZeroUsize,
     path::PathBuf,
     sync::Arc,
@@ -13,19 +13,17 @@ use snapmob_core::{
     domain::{BlobId, RgbaImage},
     ports::{BlobStore, BlobWrite, StoredImage},
 };
-use zeroize::Zeroizing;
 
 use crate::{
     CryptoBox, StorageError,
-    crypto::{ENCRYPTION_OVERHEAD, random_bytes},
+    crypto::{ENCRYPTION_OVERHEAD, blob_aad, random_bytes, thumb_aad},
+    fs_util::{SNAPMOB_TMP_PREFIX, read_bounded_file, write_atomic},
+    image_codec::{MAX_IMAGE_SIDE, MAX_PIXELS_BYTES, decode_png, encode_png},
     thumbnail::build_cover_thumbnail,
-    write_atomic,
 };
 
 const MIB: usize = 1024 * 1024;
-pub(crate) const MAX_PIXELS_BYTES: usize = 128 * MIB;
 const MAX_PNG_BYTES: usize = 136 * MIB;
-pub(crate) const MAX_IMAGE_SIDE: u32 = 16_384;
 const CACHE_ENTRIES: NonZeroUsize = NonZeroUsize::new(24).expect("nonzero cache capacity");
 const CACHE_BYTES: usize = 32 * MIB;
 
@@ -118,8 +116,7 @@ impl EncryptedBlobStore {
         let thumb = match File::open(self.thumb_path(id)) {
             Ok(file) => {
                 let bytes = read_bounded_file(file, MAX_THUMB_BYTES + ENCRYPTION_OVERHEAD)?;
-                let png =
-                    Zeroizing::new(self.crypto.decrypt_owned(thumb_aad(id).as_bytes(), bytes)?);
+                let png = self.crypto.decrypt_owned(thumb_aad(id).as_bytes(), bytes)?;
                 let image = decode_png(&png, THUMB_SIDE, THUMB_PIXELS_BYTES)?;
                 if (image.width(), image.height()) != (THUMB_SIDE, THUMB_SIDE) {
                     return Err(StorageError::InvalidImage);
@@ -130,9 +127,22 @@ impl EncryptedBlobStore {
                 let full = self.read(id)?;
                 let generated = build_cover_thumbnail(&full, THUMB_SIDE)?;
                 if self.thumb_cache.lock().generation == generation && self.path(id).exists() {
-                    let _ = self.write_thumbnail(id, &generated);
-                    if self.thumb_cache.lock().generation != generation || !self.path(id).exists() {
-                        let _ = fs::remove_file(self.thumb_path(id));
+                    if let Err(error) = self.write_thumbnail(id, &generated) {
+                        tracing::warn!(
+                            blob_id = id.as_str(),
+                            error = %error,
+                            "failed to persist regenerated blob thumbnail"
+                        );
+                    }
+                    if (self.thumb_cache.lock().generation != generation || !self.path(id).exists())
+                        && let Err(error) = fs::remove_file(self.thumb_path(id))
+                        && error.kind() != io::ErrorKind::NotFound
+                    {
+                        tracing::debug!(
+                            blob_id = id.as_str(),
+                            error = %error,
+                            "failed to remove stale regenerated blob thumbnail"
+                        );
                     }
                 }
                 generated
@@ -158,6 +168,8 @@ impl EncryptedBlobStore {
     }
 
     /// Sweep only the active directory, with a complete reference set and no concurrent writes.
+    /// Continues across all directory entries even if an individual entry fails, returning the
+    /// first error only after attempting every entry.
     ///
     /// # Errors
     /// Returns an I/O error if listing or removing files fails; earlier removals may have succeeded.
@@ -169,24 +181,74 @@ impl EncryptedBlobStore {
         };
         let mut removed = 0;
         let mut swept = HashSet::new();
+        let mut first_err: Option<StorageError> = None;
+
         for entry in entries {
-            let entry = entry?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    tracing::warn!(error = %error, "failed to read blob directory entry during sweep");
+                    if first_err.is_none() {
+                        first_err = Some(error.into());
+                    }
+                    continue;
+                }
+            };
             let name = entry.file_name();
-            let Some(stem) = name.to_str().and_then(|name| {
-                name.strip_suffix(".thumb.enc")
-                    .or_else(|| name.strip_suffix(".enc"))
-            }) else {
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let is_file = match entry.file_type() {
+                Ok(ft) => ft.is_file(),
+                Err(error) => {
+                    tracing::warn!(error = %error, "failed to inspect blob entry type during sweep");
+                    if first_err.is_none() {
+                        first_err = Some(error.into());
+                    }
+                    continue;
+                }
+            };
+            if !is_file {
+                continue;
+            }
+            if name_str.starts_with(SNAPMOB_TMP_PREFIX) {
+                if let Err(error) = fs::remove_file(entry.path())
+                    && error.kind() != io::ErrorKind::NotFound
+                {
+                    tracing::warn!(error = %error, "failed to remove stale temp file during blob sweep");
+                    if first_err.is_none() {
+                        first_err = Some(error.into());
+                    }
+                }
+                continue;
+            }
+            let Some(stem) = name_str
+                .strip_suffix(".thumb.enc")
+                .or_else(|| name_str.strip_suffix(".enc"))
+            else {
                 continue;
             };
             let Ok(id) = BlobId::new(stem) else { continue };
-            if !referenced.contains(&id)
-                && !swept.contains(&id)
-                && entry.file_type()?.is_file()
-                && self.remove(&id)?
-            {
-                swept.insert(id);
-                removed += 1;
+            if referenced.contains(&id) || !swept.insert(id.clone()) {
+                continue;
             }
+            match self.remove(&id) {
+                Ok(true) => removed += 1,
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        blob_id = id.as_str(),
+                        error = %error,
+                        "failed to remove orphaned blob during sweep"
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(error);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(removed)
     }
@@ -200,7 +262,7 @@ impl EncryptedBlobStore {
     }
 
     fn write_thumbnail(&self, id: &BlobId, thumb: &RgbaImage) -> Result<(), StorageError> {
-        let png = Zeroizing::new(encode_png(thumb, MAX_THUMB_BYTES)?);
+        let png = encode_png(thumb, MAX_THUMB_BYTES)?;
         let ciphertext = self.crypto.encrypt(thumb_aad(id).as_bytes(), &png)?;
         write_atomic(
             &self.thumb_path(id),
@@ -211,16 +273,19 @@ impl EncryptedBlobStore {
     }
 
     fn remove(&self, id: &BlobId) -> Result<bool, StorageError> {
-        let removed_main = match fs::remove_file(self.path(id)) {
-            Ok(()) => true,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-            Err(error) => return Err(error.into()),
-        };
-        let removed_thumb = match fs::remove_file(self.thumb_path(id)) {
-            Ok(()) => true,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-            Err(error) => return Err(error.into()),
-        };
+        let mut removed_any = false;
+        let mut first_err: Option<StorageError> = None;
+        for path in [self.path(id), self.thumb_path(id)] {
+            match fs::remove_file(&path) {
+                Ok(()) => removed_any = true,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    if first_err.is_none() {
+                        first_err = Some(error.into());
+                    }
+                }
+            }
+        }
         {
             let mut cache = self.cache.lock();
             cache.generation = cache.generation.wrapping_add(1);
@@ -233,7 +298,10 @@ impl EncryptedBlobStore {
             thumb_cache.generation = thumb_cache.generation.wrapping_add(1);
             thumb_cache.entries.pop(id);
         }
-        Ok(removed_main || removed_thumb)
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(removed_any)
     }
 }
 
@@ -244,7 +312,7 @@ impl BlobStore for EncryptedBlobStore {
         let limit = (u64::from(max_image_mb) * MIB as u64).min(MAX_PNG_BYTES as u64);
         let limit = usize::try_from(limit).map_err(|_| StorageError::ImageExceedsLimit)?;
         let png = match encode_png(image, limit) {
-            Ok(png) => Zeroizing::new(png),
+            Ok(png) => png,
             Err(StorageError::ImageExceedsLimit) => return Ok(BlobWrite::TooLarge),
             Err(error) => return Err(error),
         };
@@ -258,8 +326,23 @@ impl BlobStore for EncryptedBlobStore {
             &ciphertext,
             atomicwrites::DisallowOverwrite,
         )?;
-        if let Ok(thumb) = build_cover_thumbnail(image, THUMB_SIDE) {
-            let _ = self.write_thumbnail(&id, &thumb);
+        match build_cover_thumbnail(image, THUMB_SIDE) {
+            Ok(thumb) => {
+                if let Err(error) = self.write_thumbnail(&id, &thumb) {
+                    tracing::warn!(
+                        blob_id = id.as_str(),
+                        error = %error,
+                        "failed to persist blob thumbnail"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    blob_id = id.as_str(),
+                    error = %error,
+                    "failed to build blob thumbnail"
+                );
+            }
         }
         Ok(BlobWrite::Stored(StoredImage {
             id,
@@ -270,126 +353,11 @@ impl BlobStore for EncryptedBlobStore {
     fn read(&self, id: &BlobId) -> Result<RgbaImage, Self::Error> {
         let file = File::open(self.path(id))?;
         let bytes = read_bounded_file(file, MAX_PNG_BYTES + ENCRYPTION_OVERHEAD)?;
-        let png = Zeroizing::new(self.crypto.decrypt_owned(blob_aad(id).as_bytes(), bytes)?);
+        let png = self.crypto.decrypt_owned(blob_aad(id).as_bytes(), bytes)?;
         decode_png(&png, MAX_IMAGE_SIDE, MAX_PIXELS_BYTES)
     }
 
     fn delete(&mut self, id: &BlobId) -> Result<(), Self::Error> {
         self.remove(id).map(|_| ())
-    }
-}
-
-fn blob_aad(id: &BlobId) -> String {
-    format!("blob-v1:{}", id.as_str())
-}
-
-fn thumb_aad(id: &BlobId) -> String {
-    format!("thumb-v1:{}", id.as_str())
-}
-
-pub(crate) fn read_bounded_file(file: File, limit: usize) -> Result<Vec<u8>, StorageError> {
-    let len = file.metadata()?.len();
-    if len > limit as u64 {
-        return Err(StorageError::ImageExceedsLimit);
-    }
-    let len = usize::try_from(len).map_err(|_| StorageError::ImageExceedsLimit)?;
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(len + 1)?;
-    file.take(len as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() != len {
-        return Err(io::Error::other("file length changed during read").into());
-    }
-    Ok(bytes)
-}
-
-pub(crate) fn decode_png(
-    bytes: &[u8],
-    max_side: u32,
-    max_pixels_bytes: usize,
-) -> Result<RgbaImage, StorageError> {
-    let mut decoder =
-        png::Decoder::new_with_limits(Cursor::new(bytes), png::Limits { bytes: 8 * MIB });
-    decoder.set_ignore_text_chunk(true);
-    decoder.set_ignore_iccp_chunk(true);
-    let header = decoder.read_header_info()?;
-    let (width, height) = header.size();
-    let size = rgba_size(width, height, max_side, max_pixels_bytes)?;
-    if header.color_type != png::ColorType::Rgba || header.bit_depth != png::BitDepth::Eight {
-        return Err(StorageError::InvalidImage);
-    }
-    let mut reader = decoder.read_info()?;
-    if reader.output_buffer_size() != Some(size) || reader.info().animation_control.is_some() {
-        return Err(StorageError::InvalidImage);
-    }
-    let mut pixels = Vec::new();
-    pixels.try_reserve_exact(size)?;
-    pixels.resize(size, 0);
-    reader.next_frame(&mut pixels)?;
-    reader.finish()?;
-    Ok(RgbaImage::new(width, height, pixels)?)
-}
-
-pub(crate) fn encode_png(image: &RgbaImage, limit: usize) -> Result<Vec<u8>, StorageError> {
-    rgba_size(
-        image.width(),
-        image.height(),
-        MAX_IMAGE_SIDE,
-        MAX_PIXELS_BYTES,
-    )?;
-    let mut output = PngOutput {
-        bytes: Zeroizing::new(Vec::new()),
-        limit,
-        exceeded: false,
-    };
-    let result = (|| -> Result<(), png::EncodingError> {
-        let mut encoder = png::Encoder::new(&mut output, image.width(), image.height());
-        encoder.set_color(png::ColorType::Rgba);
-        let mut writer = encoder.write_header()?;
-        let mut stream = writer.stream_writer()?;
-        stream.write_all(image.rgba())?;
-        stream.finish()?;
-        writer.finish()
-    })();
-    if output.exceeded {
-        return Err(StorageError::ImageExceedsLimit);
-    }
-    result?;
-    Ok(std::mem::take(&mut *output.bytes))
-}
-
-pub(crate) fn rgba_size(
-    width: u32,
-    height: u32,
-    max_side: u32,
-    max_pixels_bytes: usize,
-) -> Result<usize, StorageError> {
-    let size = u64::from(width) * u64::from(height);
-    if width > max_side || height > max_side || size > max_pixels_bytes as u64 / 4 {
-        return Err(StorageError::ImageExceedsLimit);
-    }
-    usize::try_from(size * 4).map_err(|_| StorageError::ImageExceedsLimit)
-}
-
-struct PngOutput {
-    bytes: Zeroizing<Vec<u8>>,
-    limit: usize,
-    exceeded: bool,
-}
-
-impl Write for PngOutput {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        if self.exceeded || buffer.len() > self.limit - self.bytes.len() {
-            self.exceeded = true;
-            return Err(io::Error::other("PNG exceeds encoded size limit"));
-        }
-        self.bytes
-            .try_reserve(buffer.len())
-            .map_err(io::Error::other)?;
-        self.bytes.extend_from_slice(buffer);
-        Ok(buffer.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }

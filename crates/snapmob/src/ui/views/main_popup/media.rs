@@ -7,15 +7,15 @@ use std::{
 };
 
 use gpui::{Context, RenderImage, Window};
-use snapmob_core::domain::{BlobId, HttpUrl, RgbaImage, extract_host_lowercase};
+use snapmob_core::domain::{
+    BlobId, ClipId, ClipItem, ClipPayload, ContentType, HttpUrl, RgbaImage, extract_host_lowercase,
+};
 
 use super::MainPopupView;
 use crate::{
     coordinator::{LinkPreviewRender, UiCommand},
-    ui::{
-        components::clip_list::{LIST_ROW_HEIGHT_PX, ListRow},
-        rgba_to_render_image,
-    },
+    render_image::rgba_to_render_image,
+    ui::components::clip_list::{LIST_ROW_HEIGHT_PX, ListRow},
 };
 
 pub(super) const MAX_CACHED_ICONS: usize = 64;
@@ -24,11 +24,12 @@ pub(super) const MAX_CACHED_FAVICONS: usize = 128;
 pub(super) const MAX_CACHED_LINK_PREVIEWS: usize = 48;
 pub(super) const MAX_REQUESTED_TRACKING: usize = 512;
 
-const MAX_THUMBNAIL_REQUEST_BATCH: usize = 16;
+pub(super) const MAX_THUMBNAIL_REQUEST_BATCH: usize = 16;
 const MAX_FAVICON_REQUEST_BATCH: usize = 24;
 const MEDIA_OVERSCAN_ABOVE: usize = 8;
 const MEDIA_OVERSCAN_BELOW: usize = 16;
 const DEFAULT_VISIBLE_ROWS: usize = 16;
+const LINK_SNIPPET_MAX_BYTES: usize = 160;
 
 /// Bounded cache that evicts only the single least-recently-updated entry on overflow so
 /// visible rows never blank-flash from a full-map drain.
@@ -173,24 +174,147 @@ impl<K: Eq + Hash + Clone> BoundedKeySet<K> {
     }
 }
 
-/// Computes the row slice to prefetch thumbnails/favicons for based on scroll offset and overscan.
+/// Prioritized index bands for list media prefetching: visible rows first, then trailing
+/// overscan below the viewport, then leading overscan above the viewport.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct MediaRequestWindow {
+    pub(super) visible: Range<usize>,
+    pub(super) trailing: Range<usize>,
+    pub(super) leading: Range<usize>,
+}
+
+impl MediaRequestWindow {
+    pub(super) fn iter_prioritized(&self) -> impl Iterator<Item = usize> {
+        self.visible
+            .clone()
+            .chain(self.trailing.clone())
+            .chain(self.leading.clone())
+    }
+}
+
+/// Computes prioritized row bands to prefetch thumbnails/favicons for based on scroll offset
+/// and overscan: `[anchor..visible_end]`, then `[visible_end..end]`, then `[start..anchor]`.
 pub(super) fn compute_media_request_window(
     row_count: usize,
     scroll_top_row: usize,
     visible_rows: usize,
     deferred_target: Option<usize>,
-) -> Range<usize> {
+) -> MediaRequestWindow {
     if row_count == 0 {
-        return 0..0;
+        return MediaRequestWindow {
+            visible: 0..0,
+            trailing: 0..0,
+            leading: 0..0,
+        };
     }
     let viewport = visible_rows.max(DEFAULT_VISIBLE_ROWS);
-    let anchor = deferred_target.unwrap_or(scroll_top_row);
-    let start = anchor.saturating_sub(MEDIA_OVERSCAN_ABOVE).min(row_count);
-    let end = anchor
-        .saturating_add(viewport)
+    let anchor = deferred_target.unwrap_or(scroll_top_row).min(row_count);
+    let visible_end = anchor.saturating_add(viewport).min(row_count);
+    let start = anchor.saturating_sub(MEDIA_OVERSCAN_ABOVE);
+    let end = visible_end
         .saturating_add(MEDIA_OVERSCAN_BELOW)
         .min(row_count);
-    start..end
+    MediaRequestWindow {
+        visible: anchor..visible_end,
+        trailing: visible_end..end,
+        leading: start..anchor,
+    }
+}
+
+pub(super) fn list_has_link_host(rows: &[ListRow], host: &str) -> bool {
+    rows.iter().any(|row| {
+        matches!(
+            row,
+            ListRow::Entry(entry) if entry.link_host.as_deref() == Some(host)
+        )
+    })
+}
+
+pub(super) fn live_row_matches_link_url(rows: &[ListRow], url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Some(url_host) = HttpUrl::parse(trimmed)
+        .ok()
+        .and_then(|parsed| extract_host_lowercase(&parsed))
+    else {
+        return false;
+    };
+    let (prefix, _) = super::events::truncate_utf8_preview(trimmed, LINK_SNIPPET_MAX_BYTES);
+    let expected_snippet = prefix.lines().next().unwrap_or_default().trim_end();
+    rows.iter().any(|row| {
+        let ListRow::Entry(entry) = row else {
+            return false;
+        };
+        entry.content_type == ContentType::Link
+            && entry.link_host.as_deref() == Some(url_host.as_str())
+            && entry.snippet == expected_snippet
+    })
+}
+
+pub(super) fn should_cache_link_preview(
+    selected_id: Option<ClipId>,
+    selected_item: Option<&ClipItem>,
+    rows: &[ListRow],
+    url: &str,
+) -> bool {
+    let selected_matches = selected_item.is_some_and(|item| {
+        Some(item.id) == selected_id
+            && matches!(
+                &item.payload,
+                ClipPayload::Link { url: selected } if selected.as_str() == url
+            )
+    });
+    selected_matches || live_row_matches_link_url(rows, url)
+}
+
+pub(super) fn collect_missing_media_requests(
+    rows: &[ListRow],
+    window: &MediaRequestWindow,
+    fetch_links: bool,
+    thumbs: (
+        &BoundedImageCache<BlobId, Arc<RenderImage>>,
+        &mut BoundedKeySet<BlobId>,
+    ),
+    favicons: (
+        &BoundedImageCache<String, Arc<RenderImage>>,
+        &mut BoundedKeySet<String>,
+    ),
+) -> (Vec<BlobId>, Vec<String>) {
+    let (image_thumbnails, requested_thumbnails) = thumbs;
+    let (favicon_cache, requested_favicon_hosts) = favicons;
+    let mut missing_thumbs = Vec::new();
+    let mut missing_favicons = Vec::new();
+
+    for row_idx in window.iter_prioritized() {
+        if missing_thumbs.len() >= MAX_THUMBNAIL_REQUEST_BATCH
+            && (!fetch_links || missing_favicons.len() >= MAX_FAVICON_REQUEST_BATCH)
+        {
+            break;
+        }
+        let Some(ListRow::Entry(entry)) = rows.get(row_idx) else {
+            continue;
+        };
+        if missing_thumbs.len() < MAX_THUMBNAIL_REQUEST_BATCH
+            && let Some(blob_id) = entry.image_blob_id.as_ref()
+            && !image_thumbnails.contains_key(blob_id)
+            && requested_thumbnails.insert(blob_id.clone())
+        {
+            missing_thumbs.push(blob_id.clone());
+        }
+        if fetch_links
+            && missing_favicons.len() < MAX_FAVICON_REQUEST_BATCH
+            && entry.can_fetch_favicon
+            && let Some(host) = entry.link_host.as_ref()
+            && !favicon_cache.contains_key(host)
+            && requested_favicon_hosts.insert(host.clone())
+        {
+            missing_favicons.push(host.clone());
+        }
+    }
+
+    (missing_thumbs, missing_favicons)
 }
 
 impl MainPopupView {
@@ -229,6 +353,11 @@ impl MainPopupView {
             cx.drop_image(image, Some(window));
             return;
         }
+        if !list_has_link_host(self.list_state.rows(), &host) {
+            self.media.requested_favicon_hosts.remove(&host);
+            cx.drop_image(image, Some(window));
+            return;
+        }
         self.cache_favicon(host, image, Some(window), cx);
         cx.notify();
     }
@@ -244,6 +373,12 @@ impl MainPopupView {
         if !self.config.privacy.fetch_link_previews
             || !self.popup_visible
             || epoch < self.media.link_media_epoch
+            || !should_cache_link_preview(
+                self.list_state.selected_id(),
+                self.selected_item.as_ref(),
+                self.list_state.rows(),
+                &url,
+            )
         {
             if let Some(og) = preview.og_image {
                 cx.drop_image(og, Some(window));
@@ -386,12 +521,12 @@ impl MainPopupView {
             .requested_favicon_hosts
             .retain(|host| live_hosts.contains(host.as_str()));
 
-        for (_, stale_preview) in self.media.link_previews.retain_and_collect_removed(|url| {
-            HttpUrl::parse(url)
-                .ok()
-                .and_then(|parsed| extract_host_lowercase(&parsed))
-                .is_some_and(|host| live_hosts.contains(host.as_str()))
-        }) {
+        let rows = self.list_state.rows();
+        for (_, stale_preview) in self
+            .media
+            .link_previews
+            .retain_and_collect_removed(|url| live_row_matches_link_url(rows, url))
+        {
             if let Some(og) = stale_preview.og_image {
                 cx.drop_image(og, window.as_deref_mut());
             }
@@ -425,33 +560,21 @@ impl MainPopupView {
             (top_row, visible, deferred)
         };
 
-        let window_range =
+        let window_bands =
             compute_media_request_window(rows.len(), scroll_top_row, visible_rows, deferred_target);
-        let mut missing_thumbs: Vec<BlobId> = Vec::new();
-        let mut missing_favicons: Vec<String> = Vec::new();
-        let fetch_links = self.config.privacy.fetch_link_previews;
-
-        for row in &rows[window_range] {
-            let ListRow::Entry(entry) = row else {
-                continue;
-            };
-            if missing_thumbs.len() < MAX_THUMBNAIL_REQUEST_BATCH
-                && let Some(blob_id) = entry.image_blob_id.as_ref()
-                && !self.media.image_thumbnails.contains_key(blob_id)
-                && self.media.requested_thumbnails.insert(blob_id.clone())
-            {
-                missing_thumbs.push(blob_id.clone());
-            }
-            if fetch_links
-                && missing_favicons.len() < MAX_FAVICON_REQUEST_BATCH
-                && entry.can_fetch_favicon
-                && let Some(host) = entry.link_host.as_ref()
-                && !self.media.favicons.contains_key(host)
-                && self.media.requested_favicon_hosts.insert(host.clone())
-            {
-                missing_favicons.push(host.clone());
-            }
-        }
+        let (missing_thumbs, missing_favicons) = collect_missing_media_requests(
+            rows,
+            &window_bands,
+            self.config.privacy.fetch_link_previews,
+            (
+                &self.media.image_thumbnails,
+                &mut self.media.requested_thumbnails,
+            ),
+            (
+                &self.media.favicons,
+                &mut self.media.requested_favicon_hosts,
+            ),
+        );
 
         if !missing_thumbs.is_empty() {
             (self.send_command)(UiCommand::RequestImageThumbnails(missing_thumbs));

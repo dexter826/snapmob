@@ -94,12 +94,11 @@ pub(crate) fn hotkey_key_to_vk(key: &HotkeyKey) -> Result<VIRTUAL_KEY, PlatformE
     if let [b @ (b'A'..=b'Z' | b'0'..=b'9')] = raw.as_bytes() {
         return Ok(VIRTUAL_KEY(u16::from(*b)));
     }
-    if let Some(rest) = raw.strip_prefix('F') {
-        if let Ok(num) = rest.parse::<u16>() {
-            if (1..=24).contains(&num) {
-                return Ok(VIRTUAL_KEY(VK_F1.0 + (num - 1)));
-            }
-        }
+    if let Some(rest) = raw.strip_prefix('F')
+        && let Ok(num) = rest.parse::<u16>()
+        && (1..=24).contains(&num)
+    {
+        return Ok(VIRTUAL_KEY(VK_F1.0 + (num - 1)));
     }
     let vk = match raw {
         "Space" => VK_SPACE,

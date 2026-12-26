@@ -9,7 +9,7 @@ use std::{
     },
 };
 
-use crossbeam_channel::Sender;
+use crossbeam_channel::{Sender, TrySendError};
 use parking_lot::Mutex;
 use snapmob_core::ports::HotkeyEvent;
 use windows::Win32::{
@@ -58,7 +58,7 @@ pub(super) enum KeyDisposition {
 }
 
 impl ShortcutState {
-    fn for_chord(target: RawKeyChord) -> Self {
+    pub(super) const fn for_chord(target: RawKeyChord) -> Self {
         Self {
             target,
             held: [false; 8],
@@ -67,7 +67,49 @@ impl ShortcutState {
         }
     }
 
+    pub(super) fn update_target(&mut self, target: RawKeyChord) {
+        self.target = target;
+        self.target_down = false;
+        self.target_consumed = false;
+    }
+
+    pub(super) fn reconcile_held_with(&mut self, mut is_vk_down: impl FnMut(VIRTUAL_KEY) -> bool) {
+        for (held, &modifier_vk) in self.held.iter_mut().zip(&MODIFIER_KEYS) {
+            if *held && !is_vk_down(modifier_vk) {
+                *held = false;
+            }
+        }
+    }
+
+    const fn modifiers_state(&self) -> ModifiersState {
+        let [
+            left_win,
+            right_win,
+            left_ctrl,
+            right_ctrl,
+            left_alt,
+            right_alt,
+            left_shift,
+            right_shift,
+        ] = self.held;
+        ModifiersState {
+            win: left_win || right_win,
+            ctrl: left_ctrl || right_ctrl,
+            alt: left_alt || right_alt,
+            shift: left_shift || right_shift,
+        }
+    }
+
     pub(super) fn event(&mut self, key: &KBDLLHOOKSTRUCT, down: bool) -> KeyDisposition {
+        self.event_with(key, down, is_vk_down_os)
+    }
+
+    pub(super) fn event_with(
+        &mut self,
+        key: &KBDLLHOOKSTRUCT,
+        down: bool,
+        mut is_vk_down: impl FnMut(VIRTUAL_KEY) -> bool,
+    ) -> KeyDisposition {
         let Ok(vk) = u16::try_from(key.vkCode) else {
             return KeyDisposition::Forward;
         };
@@ -97,30 +139,30 @@ impl ShortcutState {
                 KeyDisposition::Forward
             };
         }
-        if std::mem::replace(&mut self.target_down, true) {
-            return if self.target_consumed {
-                KeyDisposition::Consume
+
+        // Reconcile tracked modifiers against the OS key-state oracle so dropped key-ups across
+        // Win+L, UAC prompts, or elevated windows never leave a modifier stuck down.
+        self.reconcile_held_with(&mut is_vk_down);
+        let held = self.modifiers_state();
+
+        if self.target_down {
+            if self.target_consumed {
+                if matches_raw_chord(key.vkCode, held, self.target) {
+                    return KeyDisposition::Consume;
+                }
+                // The chord's modifiers are no longer held, so the previous target key-up was lost
+                // across UAC/elevated/lock-screen focus; recover cleanly for this fresh press.
+                self.target_consumed = false;
+                self.target_down = false;
+            } else if is_vk_down(VIRTUAL_KEY(vk)) {
+                return KeyDisposition::Forward;
             } else {
-                KeyDisposition::Forward
-            };
+                // Previous unconsumed target key-up was lost; recover cleanly for this fresh press.
+                self.target_down = false;
+            }
         }
 
-        let [
-            left_win,
-            right_win,
-            left_ctrl,
-            right_ctrl,
-            left_alt,
-            right_alt,
-            left_shift,
-            right_shift,
-        ] = self.held;
-        let held = ModifiersState {
-            win: left_win || right_win,
-            ctrl: left_ctrl || right_ctrl,
-            alt: left_alt || right_alt,
-            shift: left_shift || right_shift,
-        };
+        self.target_down = true;
         if matches_raw_chord(key.vkCode, held, self.target) {
             KeyDisposition::Candidate
         } else {
@@ -152,11 +194,29 @@ impl Drop for HookRegistration {
     }
 }
 
+fn is_vk_down_os(vk: VIRTUAL_KEY) -> bool {
+    // SAFETY: GetAsyncKeyState accepts a virtual-key number and has no pointer arguments.
+    (unsafe { GetAsyncKeyState(i32::from(vk.0)) }) < 0
+}
+
 fn key_down(vk: u32) -> bool {
-    i32::try_from(vk).is_ok_and(|vk| {
-        // SAFETY: GetAsyncKeyState accepts a virtual-key number and has no pointer arguments.
-        (unsafe { GetAsyncKeyState(vk) }) < 0
-    })
+    u16::try_from(vk)
+        .ok()
+        .map(VIRTUAL_KEY)
+        .is_some_and(is_vk_down_os)
+}
+
+pub(super) fn update_ll_hook_target(target: RawKeyChord) -> bool {
+    let Some(state) = HOOK_STATE.get() else {
+        return false;
+    };
+    let mut lock = state.lock();
+    let Some(hook) = lock.as_mut() else {
+        return false;
+    };
+    hook.shortcut.update_target(target);
+    hook.shortcut.reconcile_held_with(is_vk_down_os);
+    true
 }
 
 pub(super) fn install_ll_hook(
@@ -182,7 +242,7 @@ pub(super) fn install_ll_hook(
     *HOOK_STATE.get_or_init(|| Mutex::new(None)).lock() = Some(HookState {
         shortcut: ShortcutState {
             target,
-            held: MODIFIER_KEYS.map(|key| key_down(u32::from(key.0))),
+            held: MODIFIER_KEYS.map(is_vk_down_os),
             target_down: key_down(target.vk),
             target_consumed: false,
         },
@@ -239,8 +299,11 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool) -> bool {
     if !cancel_start_menu() {
         return false;
     }
-    if events_tx.send(HotkeyEvent { target }).is_err() {
-        return false;
+    match events_tx.try_send(HotkeyEvent { target }) {
+        // Never block WH_KEYBOARD_LL on a full channel; still consume the chord so
+        // Windows does not open its own shortcut UI while queued triggers drain.
+        Ok(()) | Err(TrySendError::Full(_)) => {}
+        Err(TrySendError::Disconnected(_)) => return false,
     }
     if let Some(hook) = state.lock().as_mut() {
         hook.shortcut.target_consumed = true;

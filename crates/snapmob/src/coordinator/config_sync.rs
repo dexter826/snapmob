@@ -5,30 +5,70 @@ use snapmob_core::{
 };
 
 use super::{
-    protocol::{UiEvent, UiNotification},
-    worker::WorkerState,
+    protocol::{ConfigPatch, UiEvent, UiNotification},
+    worker::{RetentionMode, WorkerPorts, WorkerState, WorkerWatcherControl as _},
 };
 
-impl WorkerState<'_> {
-    pub(super) fn set_automatic_update_checks(&mut self, enabled: bool) {
+impl<P: WorkerPorts> WorkerState<'_, P> {
+    pub(super) fn handle_patch_config(&mut self, patch: ConfigPatch) {
         let mut candidate = self.config.clone();
-        candidate.system.check_for_updates = enabled;
-        self.apply_config(candidate);
-    }
-
-    pub(super) fn handle_update_config(&mut self, next_config: Config) {
-        let mut candidate = next_config;
-        // A queued Settings snapshot must not replace worker-owned update settings.
-        candidate.system.check_for_updates = self.config.system.check_for_updates;
-        candidate.system.last_update_check_unix_ms = self.config.system.last_update_check_unix_ms;
-        candidate
-            .system
-            .available_update_version
-            .clone_from(&self.config.system.available_update_version);
+        match patch {
+            ConfigPatch::SetRetentionDays(days) => {
+                candidate.history.retention_days = days.unwrap_or(0);
+            }
+            ConfigPatch::SetMaxItems(max_items) => {
+                candidate.history.max_items = max_items;
+            }
+            ConfigPatch::SetMaxImageMb(max_image_mb) => {
+                candidate.history.max_image_mb = max_image_mb;
+            }
+            ConfigPatch::SetThemeMode(theme) => {
+                candidate.appearance.theme = theme;
+            }
+            ConfigPatch::SetBackdropMode(backdrop) => {
+                candidate.appearance.backdrop = backdrop;
+            }
+            ConfigPatch::SetLaunchAtStartup(enabled) => {
+                candidate.system.launch_at_startup = enabled;
+            }
+            ConfigPatch::SetFetchLinkPreviews(enabled) => {
+                candidate.privacy.fetch_link_previews = enabled;
+            }
+            ConfigPatch::SetCheckForUpdates(enabled) => {
+                candidate.system.check_for_updates = enabled;
+            }
+            ConfigPatch::SetHotkey(chord) => {
+                candidate.hotkey = chord;
+            }
+            ConfigPatch::AddExcludedApp(app) => {
+                if !candidate
+                    .privacy
+                    .excluded_apps
+                    .iter()
+                    .any(|existing| existing.matches(&app))
+                {
+                    candidate.privacy.excluded_apps.push(app);
+                }
+            }
+            ConfigPatch::RemoveExcludedApp(target) => {
+                candidate
+                    .privacy
+                    .excluded_apps
+                    .retain(|existing| !existing.matches(&target));
+            }
+        }
         self.apply_config(candidate);
     }
 
     fn apply_config(&mut self, mut candidate: Config) {
+        if let Err(err) = candidate.validate() {
+            self.publish_config();
+            self.emit(UiEvent::Notification(UiNotification::error(format!(
+                "Invalid setting: {err}"
+            ))));
+            return;
+        }
+
         let prev = self.config.clone();
         let mut errors: Vec<String> = Vec::new();
         let mut warning: Option<String> = None;
@@ -63,8 +103,12 @@ impl WorkerState<'_> {
         if candidate != prev
             && let Err(err) = ConfigStore::save_atomic(&self.config_path, &candidate)
         {
-            let rollback_errors =
-                self.rollback_config_side_effects(&prev, rebind_succeeded, startup_changed);
+            let rollback_errors = self.rollback_config_side_effects(
+                &prev,
+                &candidate,
+                rebind_succeeded,
+                startup_changed,
+            );
             self.publish_config();
             self.emit(UiEvent::Notification(UiNotification::error(
                 format_save_failure_message(&err, &rollback_errors),
@@ -72,6 +116,16 @@ impl WorkerState<'_> {
             return;
         }
 
+        self.commit_config(&prev, candidate, &errors, warning);
+    }
+
+    fn commit_config(
+        &mut self,
+        prev: &Config,
+        candidate: Config,
+        errors: &[String],
+        mut warning: Option<String>,
+    ) {
         if candidate.privacy.excluded_apps != prev.privacy.excluded_apps
             && let Some(watcher) = &self.watcher
         {
@@ -84,7 +138,7 @@ impl WorkerState<'_> {
             link_worker.set_enabled(candidate.privacy.fetch_link_previews);
         }
 
-        let config_changed = candidate != prev;
+        let config_changed = candidate != *prev;
         let retention_changed = candidate.history.retention_days != prev.history.retention_days
             || candidate.history.max_items != prev.history.max_items;
         self.config = candidate;
@@ -92,9 +146,12 @@ impl WorkerState<'_> {
             self.cancel_automatic_update_check();
         }
 
-        if retention_changed {
-            // Task 3 ruling: retention changes in Settings must flush immediately.
-            self.flush_retention(false);
+        if retention_changed && self.flush_retention(RetentionMode::SettingsChange).is_err() {
+            let msg = "Settings saved, but history cleanup could not run right now";
+            warning = Some(match warning {
+                Some(existing) => format!("{existing}; {msg}"),
+                None => msg.to_owned(),
+            });
         }
 
         self.publish_config();
@@ -116,8 +173,9 @@ impl WorkerState<'_> {
     }
 
     fn rollback_config_side_effects(
-        &self,
+        &mut self,
         prev: &Config,
+        candidate: &Config,
         rebind_succeeded: bool,
         startup_changed: bool,
     ) -> Vec<String> {
@@ -126,6 +184,8 @@ impl WorkerState<'_> {
             tracing::warn!(
                 "failed to roll back global hotkey after config save error: {rollback_err}"
             );
+            // Reconcile config to live OS hotkey state so UI does not lie about the active chord.
+            self.config.hotkey.clone_from(&candidate.hotkey);
             rollback_errors.push(format!(
                 "could not restore previous global hotkey: {rollback_err}"
             ));
@@ -136,6 +196,12 @@ impl WorkerState<'_> {
             tracing::warn!(
                 "failed to roll back Windows startup setting after config save error: {rollback_err}"
             );
+            let actual_startup = self
+                .startup_manager
+                .as_ref()
+                .and_then(|manager| manager.is_enabled().ok())
+                .unwrap_or(candidate.system.launch_at_startup);
+            self.config.system.launch_at_startup = actual_startup;
             rollback_errors.push(format!(
                 "could not restore previous startup setting: {rollback_err}"
             ));

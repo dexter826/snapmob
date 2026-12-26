@@ -52,12 +52,12 @@ pub fn compute_content_hash(hmac_key: &[u8; 32], payload: &ClassifiedClip) -> Co
 fn path_key(path: &Path) -> Vec<u8> {
     let mut key = Vec::new();
     // Verbatim/device paths do not share ordinary Windows separator and dot semantics.
-    if let Some(Component::Prefix(prefix)) = path.components().next() {
-        if prefix.kind().is_verbatim() || matches!(prefix.kind(), Prefix::DeviceNS(_)) {
-            key.push(b'V');
-            path_field(&mut key, path.as_os_str());
-            return key;
-        }
+    if let Some(Component::Prefix(prefix)) = path.components().next()
+        && (prefix.kind().is_verbatim() || matches!(prefix.kind(), Prefix::DeviceNS(_)))
+    {
+        key.push(b'V');
+        path_field(&mut key, path.as_os_str());
+        return key;
     }
     for component in path.components() {
         match component {
@@ -106,8 +106,8 @@ fn path_field(key: &mut Vec<u8>, value: &OsStr) {
 #[cfg(test)]
 mod tests {
     use crate::domain::{
-        ClassifiedClip, ClipId, ClipItem, ClipPayload, ContentType, ExeName, HttpUrl, RgbaImage,
-        SourceAppInfo, compute_content_hash,
+        ClassifiedClip, ClipId, ClipItem, ClipPayload, ExeName, HttpUrl, RgbaImage, SourceAppInfo,
+        compute_content_hash,
     };
     use std::path::PathBuf;
 
@@ -149,7 +149,6 @@ mod tests {
         let mut item = ClipItem {
             id: ClipId::new(7).unwrap(),
             content_hash: hash,
-            content_type: ContentType::Text,
             payload: ClipPayload::Text {
                 text: "https://example.com".to_owned(),
                 char_count: 19,
@@ -163,12 +162,13 @@ mod tests {
         };
         let original = item.clone();
         item.promote_duplicate(source("second.exe"), 20);
+        assert_eq!(item.id, original.id);
+        assert_ne!(item, original);
         assert_eq!(item.times_copied, 2);
         assert_eq!(item.last_copied_at, 20);
         assert_eq!(item.source_app, source("second.exe"));
         assert_eq!(item.first_copied_at, 10);
         assert!(item.is_pinned);
-        assert_eq!(item, original);
         assert_eq!(item.payload, original.payload);
         assert_eq!(item.content_hash, original.content_hash);
         item.times_copied = u32::MAX;

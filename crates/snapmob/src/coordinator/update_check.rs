@@ -7,25 +7,54 @@ use std::{
 use snapmob_core::{
     config::ConfigStore,
     ports::UpdateFetchError,
-    services::{UpdateCheckOutcome, parse_latest_release_json},
+    services::{UpdateCheckOutcome, resolve_update_check},
 };
 
 use super::{
     now_unix_ms,
-    protocol::{UiCommand, UiEvent},
-    worker::WorkerState,
+    protocol::UiEvent,
+    worker::{WorkerPorts, WorkerState},
 };
 
 pub(super) const UPDATE_CHECK_INTERVAL_MS: i64 = 86_400_000;
 
-pub(super) struct UpdateCheckJob {
-    cancel: smol::channel::Sender<()>,
-    thread: JoinHandle<()>,
-    manual: bool,
-    cancelled: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdateCheckJobState {
+    Running { manual: bool },
+    Cancelled { restart_manual_on_finish: bool },
 }
 
-impl WorkerState<'_> {
+pub(super) struct UpdateCheckJob {
+    cancel: smol::channel::Sender<()>,
+    thread: Option<JoinHandle<()>>,
+    state: UpdateCheckJobState,
+}
+
+impl UpdateCheckJob {
+    fn signal_cancel(&mut self) {
+        self.state = UpdateCheckJobState::Cancelled {
+            restart_manual_on_finish: false,
+        };
+        self.cancel.close();
+    }
+
+    fn join(&mut self) {
+        if let Some(handle) = self.thread.take()
+            && let Err(panic_payload) = handle.join()
+        {
+            tracing::error!("snapmob-update-check thread panicked during join: {panic_payload:?}");
+        }
+    }
+}
+
+impl Drop for UpdateCheckJob {
+    fn drop(&mut self) {
+        self.cancel.close();
+        self.join();
+    }
+}
+
+impl<P: WorkerPorts> WorkerState<'_, P> {
     /// Starts a latest-release check unless one is already in flight or, for
     /// automatic checks, the toggle is off or the 24-hour throttle has not
     /// elapsed. Every started attempt records its timestamp first so failed
@@ -35,12 +64,25 @@ impl WorkerState<'_> {
             return;
         }
         if let Some(job) = &mut self.update_check {
-            if manual && !job.manual {
-                job.manual = true;
-                self.emit(UiEvent::UpdateCheckStarted { manual: true });
+            if manual {
+                match &mut job.state {
+                    UpdateCheckJobState::Running { manual: is_manual } if !*is_manual => {
+                        *is_manual = true;
+                        self.emit(UiEvent::UpdateCheckStarted { manual: true });
+                    }
+                    UpdateCheckJobState::Cancelled {
+                        restart_manual_on_finish,
+                    } if !*restart_manual_on_finish => {
+                        *restart_manual_on_finish = true;
+                        self.emit(UiEvent::UpdateCheckStarted { manual: true });
+                    }
+                    UpdateCheckJobState::Running { .. } | UpdateCheckJobState::Cancelled { .. } => {
+                    }
+                }
             }
             return;
         }
+
         let now = now_unix_ms();
         let last = self.config.system.last_update_check_unix_ms;
         if !manual
@@ -50,44 +92,47 @@ impl WorkerState<'_> {
             return;
         }
 
-        self.config.system.last_update_check_unix_ms = now;
-        self.save_update_check_state();
+        self.spawn_update_check(manual, true, true);
+    }
+
+    fn spawn_update_check(&mut self, manual: bool, emit_started: bool, record_timestamp: bool) {
+        if self.shutdown_flag.load(Ordering::Acquire) {
+            return;
+        }
+        if record_timestamp {
+            self.config.system.last_update_check_unix_ms = now_unix_ms();
+            self.save_update_check_state();
+        }
+        if emit_started {
+            self.emit(UiEvent::UpdateCheckStarted { manual });
+        }
 
         let fetcher = Arc::clone(&self.update_fetcher);
-        let cmd_tx = self.cmd_tx.clone();
+        let update_done_tx = self.update_done_tx.clone();
         let (cancel, cancellation) = smol::channel::bounded(1);
-        self.emit(UiEvent::UpdateCheckStarted { manual });
         match thread::Builder::new()
             .name("snapmob-update-check".into())
             .spawn(move || {
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
-                    match fetcher.fetch_latest_release_json(&cancellation) {
-                        Ok(body) => parse_latest_release_json(&body, env!("CARGO_PKG_VERSION")),
-                        Err(UpdateFetchError::RateLimited) => UpdateCheckOutcome::RateLimited,
-                        Err(UpdateFetchError::HttpStatus(status)) => {
-                            tracing::debug!(status, "release endpoint rejected the update check");
-                            UpdateCheckOutcome::ReleaseUnavailable
-                        }
-                        Err(error) => {
-                            if error != UpdateFetchError::Cancelled {
-                                tracing::debug!(%error, "update check failed");
-                            }
-                            UpdateCheckOutcome::Failed
-                        }
+                    let fetch = fetcher.fetch_latest_release_json(&cancellation);
+                    if let Err(error) = &fetch
+                        && *error != UpdateFetchError::Cancelled
+                    {
+                        tracing::debug!(%error, "update check fetch failed");
                     }
+                    resolve_update_check(fetch, env!("CARGO_PKG_VERSION"))
                 }))
                 .unwrap_or_else(|_| {
                     tracing::error!("update check panicked");
                     UpdateCheckOutcome::Failed
                 });
-                let _ = cmd_tx.send(UiCommand::UpdateCheckFinished { outcome });
+                let _ = update_done_tx.send(outcome);
             }) {
             Ok(thread) => {
                 self.update_check = Some(UpdateCheckJob {
                     cancel,
-                    thread,
-                    manual,
-                    cancelled: false,
+                    thread: Some(thread),
+                    state: UpdateCheckJobState::Running { manual },
                 });
             }
             Err(err) => {
@@ -101,22 +146,30 @@ impl WorkerState<'_> {
     }
 
     pub(super) fn handle_update_check_finished(&mut self, outcome: UpdateCheckOutcome) {
-        let Some(job) = self.update_check.take() else {
+        let Some(mut job) = self.update_check.take() else {
             return;
         };
-        let _ = job.thread.join();
-        let manual = job.manual;
-        if job.cancelled {
-            if manual {
-                self.handle_check_for_updates(true);
-            } else {
+        job.join();
+        let manual = match job.state {
+            UpdateCheckJobState::Cancelled {
+                restart_manual_on_finish: true,
+            } => {
+                // `UpdateCheckStarted { manual: true }` was already emitted when the manual check
+                // requested restart, and `last_update_check_unix_ms` was already persisted.
+                self.spawn_update_check(true, false, false);
+                return;
+            }
+            UpdateCheckJobState::Cancelled {
+                restart_manual_on_finish: false,
+            } => {
                 self.emit(UiEvent::UpdateCheckCompleted {
                     manual: false,
                     outcome: UpdateCheckOutcome::Failed,
                 });
+                return;
             }
-            return;
-        }
+            UpdateCheckJobState::Running { manual } => manual,
+        };
 
         let previous = self.config.system.available_update_version.as_deref();
         let available = match &outcome {
@@ -133,17 +186,22 @@ impl WorkerState<'_> {
 
     pub(super) fn cancel_automatic_update_check(&mut self) {
         if let Some(job) = &mut self.update_check
-            && !job.manual
+            && matches!(job.state, UpdateCheckJobState::Running { manual: false })
         {
-            job.cancelled = true;
-            job.cancel.close();
+            job.signal_cancel();
         }
     }
 
-    pub(super) fn shutdown_update_check(&mut self) {
-        if let Some(job) = self.update_check.take() {
-            job.cancel.close();
-            let _ = job.thread.join();
+    pub(super) fn begin_shutdown_update_check(&mut self) {
+        if let Some(job) = &mut self.update_check {
+            job.signal_cancel();
+        }
+    }
+
+    pub(super) fn finish_shutdown_update_check(&mut self) {
+        if let Some(mut job) = self.update_check.take() {
+            job.signal_cancel();
+            job.join();
         }
     }
 
