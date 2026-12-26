@@ -2,9 +2,12 @@ mod bridge;
 mod window;
 
 use std::{
+    cell::RefCell,
     path::PathBuf,
     rc::Rc,
     sync::{Arc, atomic::AtomicBool},
+    thread,
+    time::Duration,
 };
 
 use anyhow::{Context as _, Result};
@@ -21,6 +24,10 @@ use snapmob_platform::{
 };
 use snapmob_storage::{StorageRecovery, open_or_recover_storage};
 
+use self::{
+    bridge::{BridgeHandle, EventBridgeChannels},
+    window::WindowTransitionState,
+};
 use crate::{
     coordinator::{AppCoordinator, CoordinatorInit, UiCommand, UiNotification},
     tray::{OpenPopup, OpenSettings, QuitApp, TogglePause, TogglePopup, TrayController},
@@ -32,17 +39,23 @@ use crate::{
 };
 
 const APP_DIR_NAME: &str = "SnapMOB";
+const QUIT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(super) struct DesktopState {
-    pub(super) popup_window: WindowHandle<Root>,
-    pub(super) popup_view: Entity<MainPopupView>,
-    pub(super) window_controller: Rc<WinWindowController>,
-    pub(super) tray: TrayController,
-    pub(super) coordinator: AppCoordinator,
-    _single_instance: SingleInstanceGuard,
-    pub(super) appearance: AppearanceConfig,
-    pub(super) system_is_dark: bool,
-    pub(super) mono_font: &'static str,
+// Fields are ordered so implicit RAII drops follow the same shutdown sequence as `teardown_app`:
+// pending UI tasks -> multiplexed bridge -> worker coordinator -> tray -> window controller ->
+// single-instance mutex released last.
+struct DesktopState {
+    popup_window: WindowHandle<Root>,
+    popup_view: Entity<MainPopupView>,
+    window_state: WindowTransitionState,
+    bridge: Option<BridgeHandle>,
+    coordinator: AppCoordinator,
+    tray: TrayController,
+    window_controller: Rc<WinWindowController>,
+    single_instance: Option<SingleInstanceGuard>,
+    appearance: AppearanceConfig,
+    system_is_dark: bool,
+    mono_font: &'static str,
 }
 
 impl Global for DesktopState {}
@@ -56,6 +69,28 @@ struct BootContext {
     start_minimized: bool,
 }
 
+fn try_desktop_state_mut(cx: &mut App) -> Option<&mut DesktopState> {
+    cx.has_global::<DesktopState>()
+        .then(|| cx.global_mut::<DesktopState>())
+}
+
+fn take_desktop_state(cx: &mut App) -> Option<DesktopState> {
+    cx.has_global::<DesktopState>()
+        .then(|| cx.remove_global::<DesktopState>())
+}
+
+/// Displays a native Windows error dialog on a detached background thread so `MessageBoxW`
+/// never pumps a nested Win32 modal message loop on GPUI's foreground UI thread.
+fn show_error_async(message: String) {
+    tracing::error!("{message}");
+    if let Err(err) = thread::Builder::new()
+        .name("snapmob-error-dialog".into())
+        .spawn(move || show_error(&message))
+    {
+        tracing::error!("could not spawn snapmob-error-dialog thread: {err}");
+    }
+}
+
 pub(crate) fn should_start_minimized<I, S>(args: I) -> bool
 where
     I: IntoIterator<Item = S>,
@@ -66,7 +101,35 @@ where
         .any(|arg| arg.as_ref().eq_ignore_ascii_case("--minimized"))
 }
 
+pub(crate) fn should_quit_existing<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter()
+        .skip(1)
+        .any(|arg| arg.as_ref().eq_ignore_ascii_case("--quit"))
+}
+
 pub fn run() -> Result<()> {
+    // Graceful `--quit` CLI command: signal any running instance and wait for its mutex to
+    // clear before initializing shell identity, storage, or GPUI.
+    if should_quit_existing(std::env::args()) {
+        match SingleInstanceGuard::signal_existing_quit_and_wait(QUIT_WAIT_TIMEOUT) {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(
+                    "timed out waiting for existing SnapMOB instance to exit after {}s",
+                    QUIT_WAIT_TIMEOUT.as_secs()
+                );
+            }
+            Err(err) => {
+                tracing::warn!("failed to signal existing SnapMOB instance to quit: {err}");
+            }
+        }
+        return Ok(());
+    }
+
     let start_minimized = should_start_minimized(std::env::args());
     initialize_app().context("could not initialize Windows platform")?;
 
@@ -139,17 +202,27 @@ pub fn run() -> Result<()> {
         start_minimized,
     };
 
+    // Capture setup errors and return them after GPUI exits so `main` can display the startup
+    // error dialog synchronously without nesting `MessageBoxW` inside GPUI's event loop or
+    // losing a detached dialog thread when the process exits.
+    let startup_error: Rc<RefCell<Option<anyhow::Error>>> = Rc::new(RefCell::new(None));
+    let startup_error_slot = Rc::clone(&startup_error);
+
     Application::new()
         .with_assets(EmbeddedAssets)
         .run(move |cx| {
             cx.spawn(async move |cx| {
                 if let Err(error) = setup(boot, cx) {
-                    show_error(&format!("Could not start SnapMOB:\n{error:#}"));
+                    *startup_error_slot.borrow_mut() = Some(error);
                     let _ = cx.update(|cx| cx.quit());
                 }
             })
             .detach();
         });
+
+    if let Some(error) = startup_error.borrow_mut().take() {
+        return Err(error);
+    }
 
     Ok(())
 }
@@ -181,6 +254,7 @@ fn setup(boot: BootContext, cx: &mut AsyncApp) -> Result<()> {
     let cmd_tx = boot.coordinator.command_sender();
     let coordinator_events = boot.coordinator.events().clone();
     let wake_events = boot.single_instance.wake_events().clone();
+    let quit_events = boot.single_instance.quit_events().clone();
     let hotkey_events = boot.hotkey_events;
     let appearance = boot.initial_config.appearance;
     let initial_config = boot.initial_config;
@@ -220,13 +294,23 @@ fn setup(boot: BootContext, cx: &mut AsyncApp) -> Result<()> {
 
         let tray = TrayController::new(&paused_flag, cx)?;
 
+        // Register unified teardown before installing global state or spawning the bridge so
+        // tray Quit, `--quit`, OS `WM_QUIT`, and late setup failures all clean up identically.
+        cx.on_app_quit(|cx| {
+            teardown_app(cx);
+            async {}
+        })
+        .detach();
+
         cx.set_global(DesktopState {
             popup_window: opened.window,
             popup_view: opened.view,
-            window_controller: opened.controller,
-            tray,
+            window_state: WindowTransitionState::default(),
+            bridge: None,
             coordinator: boot.coordinator,
-            _single_instance: boot.single_instance,
+            tray,
+            window_controller: opened.controller,
+            single_instance: Some(boot.single_instance),
             appearance,
             system_is_dark: opened.system_is_dark,
             mono_font,
@@ -238,20 +322,62 @@ fn setup(boot: BootContext, cx: &mut AsyncApp) -> Result<()> {
         cx.on_action(on_open_settings_action);
         cx.on_action(on_quit_action);
 
+        let bridge = bridge::spawn_event_bridge(
+            EventBridgeChannels {
+                coordinator_events,
+                hotkey_events,
+                wake_events,
+                quit_events,
+                theme_changes,
+            },
+            cx,
+        )?;
+        if let Some(state) = try_desktop_state_mut(cx) {
+            state.bridge = Some(bridge);
+        }
+
         Ok(())
     })??;
 
-    bridge::spawn_event_bridges(
-        coordinator_events,
-        hotkey_events,
-        wake_events,
-        theme_changes,
-        cx,
-    );
     if !start_minimized {
         let _ = cx.update(|cx| window::show_popup_with_target(None, cx));
     }
     Ok(())
+}
+
+/// Unified, idempotent shutdown invoked via `App::on_app_quit`.
+///
+/// In GPUI 0.2.2 on Windows, `App::shutdown` runs after `GetMessageW` has exited, invokes
+/// `quit_observers` synchronously BEFORE clearing `App::windows`, and then bounds returned
+/// futures to `SHUTDOWN_TIMEOUT` (100 ms) while holding `&mut App`. Running all five steps
+/// synchronously here ensures SQLite retention flushes and worker joins are never truncated at
+/// 100 ms, and GPU sprite-atlas images are dropped strictly after all event producers stop and
+/// strictly before GPUI clears its window map.
+fn teardown_app(cx: &mut App) {
+    let Some(mut state) = take_desktop_state(cx) else {
+        return;
+    };
+
+    state.window_state.cancel_pending_tasks();
+
+    // 1. Stop the multiplexed bridge first so zero further media/state events can reach the UI.
+    if let Some(mut bridge) = state.bridge.take() {
+        bridge.shutdown();
+    }
+
+    // 2. Shut down and join the background worker & link-preview threads cleanly.
+    state.coordinator.shutdown();
+
+    // 3. Release all GPU sprite-atlas textures strictly after bridge and coordinator stop.
+    state
+        .popup_view
+        .update(cx, MainPopupView::release_all_gpu_images);
+
+    // 4. Close the system tray icon cleanly.
+    state.tray.close(cx);
+
+    // 5. Release the single-instance mutex explicitly so `snapmob.exe --quit` unblocks promptly.
+    drop(state.single_instance.take());
 }
 
 fn on_toggle_popup_action(_: &TogglePopup, cx: &mut App) {
@@ -263,16 +389,23 @@ fn on_open_popup_action(_: &OpenPopup, cx: &mut App) {
 }
 
 fn on_toggle_pause_action(_: &TogglePause, cx: &mut App) {
-    cx.global::<DesktopState>()
-        .coordinator
-        .send(UiCommand::TogglePause);
+    if let Some(state) = cx.try_global::<DesktopState>() {
+        state.coordinator.send(UiCommand::TogglePause);
+    }
 }
 
 fn on_open_settings_action(_: &OpenSettings, cx: &mut App) {
-    let state = cx.global::<DesktopState>();
-    let controller = Rc::clone(&state.window_controller);
-    let popup_window = state.popup_window;
-    let popup_view = state.popup_view.clone();
+    let Some((controller, popup_window, popup_view)) =
+        cx.try_global::<DesktopState>().map(|state| {
+            (
+                Rc::clone(&state.window_controller),
+                state.popup_window,
+                state.popup_view.clone(),
+            )
+        })
+    else {
+        return;
+    };
     let resolved_target = controller.capture_target();
 
     window::show_popup_inner(
@@ -289,20 +422,12 @@ fn on_open_settings_action(_: &OpenSettings, cx: &mut App) {
 }
 
 fn on_quit_action(_: &QuitApp, cx: &mut App) {
-    let popup_view = cx.global::<DesktopState>().popup_view.clone();
-    popup_view.update(cx, MainPopupView::release_all_gpu_images);
-    let tray = {
-        let desktop = cx.global_mut::<DesktopState>();
-        desktop.coordinator.shutdown();
-        desktop.tray.clone()
-    };
-    tray.close(cx);
     cx.quit();
 }
 
 #[cfg(test)]
 mod tests {
-    use super::should_start_minimized;
+    use super::{should_quit_existing, should_start_minimized};
 
     #[test]
     fn test_should_start_minimized_detects_flag() {
@@ -311,5 +436,19 @@ mod tests {
         assert!(should_start_minimized(["snapmob.exe", "--minimized"]));
         assert!(should_start_minimized(["snapmob.exe", "--MINIMIZED"]));
         assert!(!should_start_minimized(["--minimized"]));
+    }
+
+    #[test]
+    fn test_should_quit_existing_detects_flag() {
+        assert!(!should_quit_existing(["snapmob.exe"]));
+        assert!(!should_quit_existing(["snapmob.exe", "--minimized"]));
+        assert!(should_quit_existing(["snapmob.exe", "--quit"]));
+        assert!(should_quit_existing(["snapmob.exe", "--QUIT"]));
+        assert!(should_quit_existing([
+            "snapmob.exe",
+            "--minimized",
+            "--Quit",
+        ]));
+        assert!(!should_quit_existing(["--quit"]));
     }
 }
