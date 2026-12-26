@@ -16,10 +16,7 @@ use crate::ui::{
         clip_list::{
             ClipListEntry, ListMediaMaps, ListRow, render_entry_row, render_section_header,
         },
-        confirm_dialog::{
-            ConfirmAction, ConfirmActionCallback, ConfirmDialogKind, ConfirmDialogState,
-            render_confirm_dialog,
-        },
+        confirm_dialog::{ConfirmAction, ConfirmActionCallback, render_confirm_dialog},
         footer_bar::{FooterActionsMode, FooterBarProps, render_footer_bar, render_update_notice},
         metadata_pane::render_metadata_pane,
         preview_pane::{CopyTextCallback, render_preview_pane},
@@ -45,6 +42,9 @@ fn render_interactive_entry_row(
                 return;
             };
             entity.update(cx, |this, cx| {
+                if !matches!(this.active_overlay, ActiveOverlay::None) {
+                    return;
+                }
                 window.focus(&this.search_input.focus_handle(cx));
                 this.select_row_index(row_index, window, cx);
                 if event.click_count() >= 2 {
@@ -60,6 +60,9 @@ fn render_interactive_entry_row(
                     return;
                 };
                 entity.update(cx, |this, cx| {
+                    if !matches!(this.active_overlay, ActiveOverlay::None) {
+                        return;
+                    }
                     this.select_row_index(row_index, window, cx);
                     this.open_action_panel(window, cx);
                 });
@@ -195,13 +198,13 @@ impl MainPopupView {
             ))
     }
 
-    fn render_active_overlay(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    fn render_active_overlay(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let palette = self.appearance.palette;
         let entity = cx.entity().downgrade();
 
-        match self.overlay.active {
+        match &self.active_overlay {
             ActiveOverlay::None | ActiveOverlay::Settings => None,
-            ActiveOverlay::AppMenu => {
+            ActiveOverlay::AppMenu(state) => {
                 let on_select: AppMenuCallback = Rc::new(
                     move |action: AppMenuAction, window: &mut Window, cx: &mut App| {
                         if let Some(view) = entity.upgrade() {
@@ -213,7 +216,7 @@ impl MainPopupView {
                 );
                 Some(
                     render_app_menu(
-                        self.overlay.app_menu,
+                        *state,
                         self.is_paused,
                         &palette,
                         &on_select,
@@ -222,7 +225,7 @@ impl MainPopupView {
                     .into_any_element(),
                 )
             }
-            ActiveOverlay::TypeFilter => {
+            ActiveOverlay::TypeFilter(state) => {
                 let on_select: FilterSelectCallback = Rc::new(
                     move |filter: TypeFilter, window: &mut Window, cx: &mut App| {
                         if let Some(view) = entity.upgrade() {
@@ -234,7 +237,7 @@ impl MainPopupView {
                 );
                 Some(
                     render_type_filter_popover(
-                        self.overlay.type_filter,
+                        *state,
                         self.filter,
                         &palette,
                         &on_select,
@@ -243,9 +246,10 @@ impl MainPopupView {
                     .into_any_element(),
                 )
             }
-            ActiveOverlay::ActionPanel => {
-                let actions = self.current_filtered_actions();
-                self.overlay.action_panel.clamp(actions.len());
+            ActiveOverlay::ActionPanel {
+                state,
+                cached_actions,
+            } => {
                 let on_execute: ActionExecuteCallback =
                     Rc::new(move |kind: ActionKind, window: &mut Window, cx: &mut App| {
                         if let Some(view) = entity.upgrade() {
@@ -256,8 +260,8 @@ impl MainPopupView {
                     });
                 Some(
                     render_action_panel(
-                        &actions,
-                        self.overlay.action_panel,
+                        cached_actions,
+                        *state,
                         &self.action_filter_input,
                         &palette,
                         &on_execute,
@@ -266,15 +270,7 @@ impl MainPopupView {
                     .into_any_element(),
                 )
             }
-            ActiveOverlay::ConfirmDeletePinned(_) | ActiveOverlay::ConfirmDeleteAll => {
-                let fallback_kind = match self.overlay.active {
-                    ActiveOverlay::ConfirmDeletePinned(id) => ConfirmDialogKind::DeletePinned(id),
-                    _ => ConfirmDialogKind::DeleteAll,
-                };
-                let state = self
-                    .overlay
-                    .confirm_dialog
-                    .unwrap_or_else(|| ConfirmDialogState::new(fallback_kind));
+            ActiveOverlay::Confirm { dialog, .. } => {
                 let on_action: ConfirmActionCallback = Rc::new(
                     move |action: ConfirmAction, window: &mut Window, cx: &mut App| {
                         if let Some(view) = entity.upgrade() {
@@ -286,7 +282,7 @@ impl MainPopupView {
                 );
                 Some(
                     render_confirm_dialog(
-                        state,
+                        *dialog,
                         &palette,
                         &on_action,
                         cx.listener(|this, _event, window, cx| this.close_overlay(window, cx)),
@@ -336,7 +332,7 @@ impl MainPopupView {
             .child(render_search_bar(
                 &self.search_input,
                 self.filter,
-                self.overlay.active == ActiveOverlay::TypeFilter,
+                matches!(self.active_overlay, ActiveOverlay::TypeFilter(_)),
                 &palette,
                 cx.listener(|this, _event, window, cx| {
                     this.toggle_type_filter_overlay(window, cx);
@@ -361,15 +357,11 @@ impl MainPopupView {
 
 impl Render for MainPopupView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let show_settings = should_render_settings_body(
-            self.overlay.active,
-            self.overlay.confirm_return_to_settings,
-        );
+        let show_settings = should_render_settings_body(&self.active_overlay);
 
         let palette = self.appearance.palette;
         let has_selection = self.list_state.selected_id().is_some();
-        let show_actions =
-            footer_shows_actions(self.overlay.active, self.overlay.confirm_return_to_settings);
+        let show_actions = footer_shows_actions(&self.active_overlay);
         let body = if show_settings {
             self.render_settings_body(cx)
         } else {
@@ -384,11 +376,11 @@ impl Render for MainPopupView {
         let footer_props = FooterBarProps {
             active_target_name: self.active_target_name.as_deref(),
             is_paused: self.is_paused,
-            is_app_menu_open: self.overlay.active == ActiveOverlay::AppMenu,
+            is_app_menu_open: matches!(self.active_overlay, ActiveOverlay::AppMenu(_)),
             actions_mode: if show_actions {
                 FooterActionsMode::Actions {
                     has_selection,
-                    is_open: self.overlay.active == ActiveOverlay::ActionPanel,
+                    is_open: matches!(self.active_overlay, ActiveOverlay::ActionPanel { .. }),
                 }
             } else {
                 FooterActionsMode::CloseHint

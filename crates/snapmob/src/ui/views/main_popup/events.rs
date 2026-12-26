@@ -17,10 +17,10 @@ use crate::{
         clip_list::scroll_target_for_row,
         preview_pane::{ImagePreviewState, MAX_TEXT_PREVIEW_BYTES},
     },
-    ui::views::settings::UpdateCheckStatus,
+    ui::views::settings::{UpdateCheckStatus, changed_numeric_fields},
 };
 
-fn truncate_utf8_preview(text: &str, max_bytes: usize) -> (&str, bool) {
+pub(super) fn truncate_utf8_preview(text: &str, max_bytes: usize) -> (&str, bool) {
     if text.len() <= max_bytes {
         return (text, false);
     }
@@ -113,18 +113,7 @@ impl MainPopupView {
                 item,
                 preserve_preview,
             } => {
-                if request_id != self.selection_request_id {
-                    return;
-                }
-                self.selected_item = item;
-                let should_clear_preview = self.selected_item.as_ref().is_none_or(|loaded| {
-                    !preserve_preview && !matches!(loaded.payload, ClipPayload::Image { .. })
-                });
-                if should_clear_preview {
-                    self.replace_image_preview(ImagePreviewState::Loading, Some(window), cx);
-                }
-                self.sync_preview_input(Some(window), cx);
-                cx.notify();
+                self.handle_selected_item_loaded(request_id, item, preserve_preview, window, cx);
             }
             UiEvent::PreviewDecoded {
                 request_id,
@@ -173,7 +162,10 @@ impl MainPopupView {
                 display_name,
             } => {
                 if self.active_target == target {
-                    self.active_target_name = display_name;
+                    if self.active_target_name != display_name {
+                        self.active_target_name = display_name;
+                        self.refresh_action_panel_cache();
+                    }
                     cx.notify();
                 }
             }
@@ -196,6 +188,28 @@ impl MainPopupView {
                 self.set_notification(notice, cx);
             }
         }
+    }
+
+    fn handle_selected_item_loaded(
+        &mut self,
+        request_id: u64,
+        item: Option<ClipItem>,
+        preserve_preview: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if request_id != self.selection_request_id {
+            return;
+        }
+        self.selected_item = item;
+        let should_clear_preview = self.selected_item.as_ref().is_none_or(|loaded| {
+            !preserve_preview && !matches!(loaded.payload, ClipPayload::Image { .. })
+        });
+        if should_clear_preview {
+            self.replace_image_preview(ImagePreviewState::Loading, Some(window), cx);
+        }
+        self.sync_preview_input(Some(window), cx);
+        cx.notify();
     }
 
     fn handle_preview_failed(
@@ -229,10 +243,7 @@ impl MainPopupView {
         cx: &mut Context<Self>,
     ) {
         if let Some(notice) = self.settings_state.updates.complete(manual, outcome)
-            && !should_render_settings_body(
-                self.overlay.active,
-                self.overlay.confirm_return_to_settings,
-            )
+            && !should_render_settings_body(&self.active_overlay)
         {
             self.set_notification(notice, cx);
         }
@@ -247,11 +258,21 @@ impl MainPopupView {
         cx: &mut Context<Self>,
     ) {
         let prev_link_previews = self.config.privacy.fetch_link_previews;
-        self.appearance.update_config(config.appearance);
+        let (sync_max_items, sync_max_image_mb) =
+            changed_numeric_fields(&self.config.history, &config.history);
         self.config = config;
         self.active_hotkey_backend = active_hotkey_backend;
-        self.settings_state
-            .sync_numeric_inputs_from_config(&self.config, window, cx);
+        if sync_max_items {
+            self.settings_state
+                .sync_max_items_input(self.config.history.max_items, window, cx);
+        }
+        if sync_max_image_mb {
+            self.settings_state.sync_max_image_mb_input(
+                self.config.history.max_image_mb,
+                window,
+                cx,
+            );
+        }
         if prev_link_previews && !self.config.privacy.fetch_link_previews {
             self.clear_link_media(Some(window), cx);
             self.sync_preview_input(Some(window), cx);
@@ -298,7 +319,7 @@ impl MainPopupView {
         let prev_selected = self.list_state.selected_id();
         self.total_items = snapshot.total_items;
         self.is_paused = snapshot.is_paused;
-        self.appearance.update_config(snapshot.appearance);
+        self.config.appearance = snapshot.appearance;
 
         let was_reset = self.reset_selection_on_next_snapshot;
         let preserve = if was_reset {
@@ -308,6 +329,7 @@ impl MainPopupView {
             prev_selected
         };
         self.list_state.set_rows(snapshot.rows, preserve);
+        self.refresh_action_panel_cache();
 
         if snapshot.link_media_epoch > self.media.link_media_epoch {
             self.media.link_media_epoch = snapshot.link_media_epoch;

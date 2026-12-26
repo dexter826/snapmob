@@ -491,4 +491,46 @@ mod tests {
         assert_eq!(scroll_target_for_row(&no_header_rows, 0), 0);
         assert_eq!(scroll_target_for_row(&no_header_rows, 1), 1);
     }
+
+    #[test]
+    fn test_set_rows_preserves_selection_across_reorder_delete_and_empty() {
+        let mut state = ClipListState::default();
+        let initial = vec![
+            ListRow::SectionHeader(SearchSectionKind::Today),
+            entry(10, false),
+            entry(20, false),
+            entry(30, false),
+        ];
+        state.set_rows(initial, None);
+        assert!(state.select_row(2));
+        let selected_20 = ClipId::new(20).expect("id");
+        assert_eq!(state.selected_id(), Some(selected_20));
+
+        // Reordered rows (e.g., item 20 moved to Pinned section): preserve_id follows it.
+        let reordered = vec![
+            ListRow::SectionHeader(SearchSectionKind::Pinned),
+            entry(20, true),
+            ListRow::SectionHeader(SearchSectionKind::Today),
+            entry(10, false),
+            entry(30, false),
+        ];
+        state.set_rows(reordered, Some(selected_20));
+        assert_eq!(state.selected_row_index(), Some(1));
+        assert_eq!(state.selected_id(), Some(selected_20));
+
+        // Selected item deleted: falls back to the first entry in the remaining rows.
+        let after_delete = vec![
+            ListRow::SectionHeader(SearchSectionKind::Today),
+            entry(10, false),
+            entry(30, false),
+        ];
+        state.set_rows(after_delete, Some(selected_20));
+        assert_eq!(state.selected_row_index(), Some(1));
+        assert_eq!(state.selected_id(), Some(ClipId::new(10).expect("id")));
+
+        // Empty list: selection clears cleanly.
+        state.set_rows(Vec::new(), state.selected_id());
+        assert_eq!(state.selected_row_index(), None);
+        assert_eq!(state.selected_id(), None);
+    }
 }

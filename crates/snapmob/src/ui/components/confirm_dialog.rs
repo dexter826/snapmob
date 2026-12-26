@@ -1,12 +1,15 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, ClickEvent, FontWeight, IntoElement, MouseButton, MouseDownEvent, ParentElement, Styled,
-    Window, div, hsla, prelude::*, px,
+    App, ClickEvent, FontWeight, IntoElement, MouseDownEvent, ParentElement, Styled, Window, div,
+    hsla, prelude::*, px,
 };
 use snapmob_core::{domain::ClipId, ports::DeleteAllScope};
 
-use crate::ui::theme::ThemePalette;
+use crate::ui::{
+    components::overlay_backdrop::{guard_overlay_card, render_overlay_backdrop},
+    theme::ThemePalette,
+};
 
 pub type ConfirmActionCallback = Rc<dyn Fn(ConfirmAction, &mut Window, &mut App)>;
 
@@ -153,10 +156,52 @@ pub fn render_confirm_dialog(
             )
         });
 
-    div()
-        .id("confirm-dialog-backdrop")
-        .absolute()
-        .inset_0()
+    let card = guard_overlay_card(
+        div()
+            .id("confirm-dialog-card")
+            .w(px(460.0))
+            .p(px(20.0))
+            .rounded(px(10.0))
+            .bg(palette.surface_overlay)
+            .border_1()
+            .border_color(palette.border)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(
+                div()
+                    .text_base()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette.text_primary)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .line_height(px(18.0))
+                    .text_color(palette.text_secondary)
+                    .child(body),
+            )
+            .child(
+                div()
+                    .pt(px(4.0))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .children(buttons),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(palette.text_muted)
+                    .child("Tab / ← → to switch • Enter to confirm • Esc to cancel"),
+            ),
+    );
+
+    render_overlay_backdrop("confirm-dialog-backdrop", on_dismiss, card)
         .bg(hsla(
             0.0,
             0.0,
@@ -166,54 +211,6 @@ pub fn render_confirm_dialog(
         .flex()
         .items_center()
         .justify_center()
-        .on_mouse_down(MouseButton::Left, on_dismiss)
-        .child(
-            div()
-                .id("confirm-dialog-card")
-                .w(px(460.0))
-                .p(px(20.0))
-                .rounded(px(10.0))
-                .bg(palette.surface_overlay)
-                .border_1()
-                .border_color(palette.border)
-                .shadow_lg()
-                .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
-                    cx.stop_propagation();
-                })
-                .flex()
-                .flex_col()
-                .gap(px(14.0))
-                .child(
-                    div()
-                        .text_base()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.text_primary)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .line_height(px(18.0))
-                        .text_color(palette.text_secondary)
-                        .child(body),
-                )
-                .child(
-                    div()
-                        .pt(px(4.0))
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(8.0))
-                        .children(buttons),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(palette.text_muted)
-                        .child("Tab / ← → to switch • Enter to confirm • Esc to cancel"),
-                ),
-        )
 }
 
 fn render_dialog_button(

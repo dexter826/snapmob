@@ -1,13 +1,16 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, ClickEvent, FontWeight, IntoElement, MouseButton, MouseDownEvent, ParentElement, Styled,
-    Window, div, prelude::*, px,
+    App, ClickEvent, FontWeight, IntoElement, MouseDownEvent, ParentElement, Styled, Window, div,
+    prelude::*, px,
 };
 
 use crate::ui::{
     assets::{UiIcon, render_icon},
-    components::footer_bar::keycap,
+    components::{
+        footer_bar::keycap,
+        overlay_backdrop::{guard_overlay_card, render_overlay_backdrop},
+    },
     theme::ThemePalette,
 };
 
@@ -32,10 +35,6 @@ pub struct AppMenuState {
 }
 
 impl AppMenuState {
-    pub fn reset(&mut self) {
-        self.highlighted_index = 0;
-    }
-
     pub fn move_prev(&mut self) {
         if self.highlighted_index == 0 {
             self.highlighted_index = APP_MENU_ACTIONS.len() - 1;
@@ -99,64 +98,47 @@ pub fn render_app_menu(
         is_destructive: true,
     };
 
-    let dismiss_left = Rc::new(on_dismiss);
-    let dismiss_right = Rc::clone(&dismiss_left);
+    let popover = guard_overlay_card(
+        div()
+            .id("app-menu-popover")
+            .absolute()
+            .bottom(px(42.0))
+            .left(px(12.0))
+            .w(px(236.0))
+            .p(px(6.0))
+            .rounded(px(9.0))
+            .bg(palette.surface_overlay)
+            .border_1()
+            .border_color(palette.border)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(render_app_menu_row(
+                0,
+                &pause_row,
+                state.highlighted_index == 0,
+                palette,
+                Rc::clone(on_select),
+            ))
+            .child(render_app_menu_row(
+                1,
+                &settings_row,
+                state.highlighted_index == 1,
+                palette,
+                Rc::clone(on_select),
+            ))
+            .child(div().my(px(4.0)).h(px(1.0)).w_full().bg(palette.border))
+            .child(render_app_menu_row(
+                2,
+                &quit_row,
+                state.highlighted_index == 2,
+                palette,
+                Rc::clone(on_select),
+            )),
+    );
 
-    div()
-        .id("app-menu-backdrop")
-        .absolute()
-        .inset_0()
-        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-            dismiss_left(event, window, cx);
-        })
-        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
-            dismiss_right(event, window, cx);
-        })
-        .child(
-            div()
-                .id("app-menu-popover")
-                .absolute()
-                .bottom(px(42.0))
-                .left(px(12.0))
-                .w(px(236.0))
-                .p(px(6.0))
-                .rounded(px(9.0))
-                .bg(palette.surface_overlay)
-                .border_1()
-                .border_color(palette.border)
-                .shadow_lg()
-                .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
-                    cx.stop_propagation();
-                })
-                .on_mouse_down(MouseButton::Right, |_event, _window, cx| {
-                    cx.stop_propagation();
-                })
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(render_app_menu_row(
-                    0,
-                    &pause_row,
-                    state.highlighted_index == 0,
-                    palette,
-                    Rc::clone(on_select),
-                ))
-                .child(render_app_menu_row(
-                    1,
-                    &settings_row,
-                    state.highlighted_index == 1,
-                    palette,
-                    Rc::clone(on_select),
-                ))
-                .child(div().my(px(4.0)).h(px(1.0)).w_full().bg(palette.border))
-                .child(render_app_menu_row(
-                    2,
-                    &quit_row,
-                    state.highlighted_index == 2,
-                    palette,
-                    Rc::clone(on_select),
-                )),
-        )
+    render_overlay_backdrop("app-menu-backdrop", on_dismiss, popover)
 }
 
 fn render_app_menu_row(
@@ -246,8 +228,5 @@ mod tests {
 
         state.move_next();
         assert_eq!(state.highlighted_action(), AppMenuAction::Quit);
-
-        state.reset();
-        assert_eq!(state.highlighted_action(), AppMenuAction::TogglePause);
     }
 }

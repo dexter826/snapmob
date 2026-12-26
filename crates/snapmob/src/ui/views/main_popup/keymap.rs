@@ -1,7 +1,7 @@
 use gpui::{Context, Focusable, KeyDownEvent, Modifiers, ScrollStrategy, Window};
 use snapmob_core::domain::ContentType;
 
-use super::{ActiveOverlay, EscapeOutcome, MainPopupView, resolve_escape_action};
+use super::{ActiveOverlay, MainPopupView};
 use crate::{
     coordinator::{ConfigPatch, PasteMode, UiCommand},
     ui::components::{
@@ -12,13 +12,51 @@ use crate::{
 
 const PAGE_JUMP_ROWS: usize = 10;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ModifierChord {
     None,
     Shift,
     Ctrl,
     CtrlShift,
     Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ConfirmKeyAction {
+    Close,
+    MovePrev,
+    MoveNext,
+    Confirm,
+    Swallow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AppMenuKeyAction {
+    MovePrev,
+    MoveNext,
+    ExecuteHighlighted,
+    OpenSettings,
+    Close,
+    Swallow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TypeFilterKeyAction {
+    MovePrev,
+    MoveNext,
+    ApplyHighlighted,
+    Close,
+    Swallow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ActionPanelKeyAction {
+    MovePrev,
+    MoveNext,
+    ExecuteHighlighted,
+    Close,
+    TrapFocus,
+    PassToInput,
 }
 
 pub(super) fn should_bypass_list_navigation(
@@ -32,7 +70,7 @@ pub(super) fn should_bypass_list_navigation(
 }
 
 impl ModifierChord {
-    const fn from_modifiers(mods: Modifiers) -> Self {
+    pub(super) const fn from_modifiers(mods: Modifiers) -> Self {
         if mods.alt || mods.platform {
             return Self::Other;
         }
@@ -44,9 +82,75 @@ impl ModifierChord {
         }
     }
 
-    fn is_close_chord(self, key: &str) -> bool {
+    pub(super) fn is_close_chord(self, key: &str) -> bool {
         (self == Self::None && key == "escape")
             || (self == Self::Ctrl && key.eq_ignore_ascii_case("w"))
+    }
+}
+
+pub(super) fn resolve_confirm_key(key: &str, chord: ModifierChord) -> ConfirmKeyAction {
+    if chord.is_close_chord(key) {
+        ConfirmKeyAction::Close
+    } else if chord == ModifierChord::None && matches!(key, "tab" | "right" | "down") {
+        ConfirmKeyAction::MoveNext
+    } else if (chord == ModifierChord::Shift && key == "tab")
+        || (chord == ModifierChord::None && matches!(key, "left" | "up"))
+    {
+        ConfirmKeyAction::MovePrev
+    } else if chord == ModifierChord::None && key == "enter" {
+        ConfirmKeyAction::Confirm
+    } else {
+        ConfirmKeyAction::Swallow
+    }
+}
+
+pub(super) fn resolve_app_menu_key(key: &str, chord: ModifierChord) -> AppMenuKeyAction {
+    if chord == ModifierChord::None && key == "up" {
+        AppMenuKeyAction::MovePrev
+    } else if chord == ModifierChord::None && key == "down" {
+        AppMenuKeyAction::MoveNext
+    } else if chord == ModifierChord::None && key == "enter" {
+        AppMenuKeyAction::ExecuteHighlighted
+    } else if chord == ModifierChord::Ctrl && key == "," {
+        AppMenuKeyAction::OpenSettings
+    } else if chord.is_close_chord(key) {
+        AppMenuKeyAction::Close
+    } else {
+        AppMenuKeyAction::Swallow
+    }
+}
+
+pub(super) fn resolve_type_filter_key(key: &str, chord: ModifierChord) -> TypeFilterKeyAction {
+    if chord == ModifierChord::None && key == "up" {
+        TypeFilterKeyAction::MovePrev
+    } else if chord == ModifierChord::None && key == "down" {
+        TypeFilterKeyAction::MoveNext
+    } else if chord == ModifierChord::None && key == "enter" {
+        TypeFilterKeyAction::ApplyHighlighted
+    } else if chord.is_close_chord(key)
+        || (chord == ModifierChord::Ctrl && key.eq_ignore_ascii_case("p"))
+    {
+        TypeFilterKeyAction::Close
+    } else {
+        TypeFilterKeyAction::Swallow
+    }
+}
+
+pub(super) fn resolve_action_panel_key(key: &str, chord: ModifierChord) -> ActionPanelKeyAction {
+    if chord == ModifierChord::None && key == "up" {
+        ActionPanelKeyAction::MovePrev
+    } else if chord == ModifierChord::None && key == "down" {
+        ActionPanelKeyAction::MoveNext
+    } else if chord == ModifierChord::None && key == "enter" {
+        ActionPanelKeyAction::ExecuteHighlighted
+    } else if chord.is_close_chord(key)
+        || (chord == ModifierChord::Ctrl && key.eq_ignore_ascii_case("k"))
+    {
+        ActionPanelKeyAction::Close
+    } else if key == "tab" {
+        ActionPanelKeyAction::TrapFocus
+    } else {
+        ActionPanelKeyAction::PassToInput
     }
 }
 
@@ -58,6 +162,7 @@ impl MainPopupView {
         cx: &mut Context<Self>,
     ) {
         if self.list_state.select_row(row_index) {
+            self.refresh_action_panel_cache();
             let id = self.list_state.selected_id();
             self.request_selected_detail(id, false, Some(window), cx);
             self.request_missing_list_media();
@@ -133,14 +238,14 @@ impl MainPopupView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.overlay.active {
+        match &self.active_overlay {
             ActiveOverlay::Settings => self.handle_settings_key_down(event, window, cx),
-            ActiveOverlay::ConfirmDeletePinned(_) | ActiveOverlay::ConfirmDeleteAll => {
-                self.handle_confirm_key_down(event, window, cx);
+            ActiveOverlay::Confirm { .. } => self.handle_confirm_key_down(event, window, cx),
+            ActiveOverlay::AppMenu(_) => self.handle_app_menu_key_down(event, window, cx),
+            ActiveOverlay::TypeFilter(_) => self.handle_type_filter_key_down(event, window, cx),
+            ActiveOverlay::ActionPanel { .. } => {
+                self.handle_action_panel_key_down(event, window, cx);
             }
-            ActiveOverlay::AppMenu => self.handle_app_menu_key_down(event, window, cx),
-            ActiveOverlay::TypeFilter => self.handle_type_filter_key_down(event, window, cx),
-            ActiveOverlay::ActionPanel => self.handle_action_panel_key_down(event, window, cx),
             ActiveOverlay::None => self.handle_main_list_key_down(event, window, cx),
         }
     }
@@ -196,27 +301,28 @@ impl MainPopupView {
         cx.stop_propagation();
         window.prevent_default();
 
-        if chord.is_close_chord(key) {
-            self.close_overlay(window, cx);
-            return;
-        }
-
-        let Some(state) = self.overlay.confirm_dialog.as_mut() else {
-            self.close_overlay(window, cx);
-            return;
-        };
-
-        if chord == ModifierChord::None && matches!(key, "tab" | "right" | "down") {
-            state.move_next();
-            cx.notify();
-        } else if (chord == ModifierChord::Shift && key == "tab")
-            || (chord == ModifierChord::None && matches!(key, "left" | "up"))
-        {
-            state.move_prev();
-            cx.notify();
-        } else if chord == ModifierChord::None && key == "enter" {
-            let action = state.selected_action();
-            self.execute_confirm_action(action, window, cx);
+        match resolve_confirm_key(key, chord) {
+            ConfirmKeyAction::Close => self.close_overlay(window, cx),
+            ConfirmKeyAction::MoveNext => {
+                if let ActiveOverlay::Confirm { dialog, .. } = &mut self.active_overlay {
+                    dialog.move_next();
+                    cx.notify();
+                }
+            }
+            ConfirmKeyAction::MovePrev => {
+                if let ActiveOverlay::Confirm { dialog, .. } = &mut self.active_overlay {
+                    dialog.move_prev();
+                    cx.notify();
+                }
+            }
+            ConfirmKeyAction::Confirm => {
+                let ActiveOverlay::Confirm { dialog, .. } = &self.active_overlay else {
+                    return;
+                };
+                let action = dialog.selected_action();
+                self.execute_confirm_action(action, window, cx);
+            }
+            ConfirmKeyAction::Swallow => {}
         }
     }
 
@@ -229,29 +335,32 @@ impl MainPopupView {
         let chord = ModifierChord::from_modifiers(event.keystroke.modifiers);
         let key = event.keystroke.key.as_str();
 
-        if chord == ModifierChord::None && key == "up" {
-            cx.stop_propagation();
-            window.prevent_default();
-            self.overlay.app_menu.move_prev();
-            cx.notify();
-        } else if chord == ModifierChord::None && key == "down" {
-            cx.stop_propagation();
-            window.prevent_default();
-            self.overlay.app_menu.move_next();
-            cx.notify();
-        } else if chord == ModifierChord::None && key == "enter" {
-            cx.stop_propagation();
-            window.prevent_default();
-            let action = self.overlay.app_menu.highlighted_action();
-            self.execute_app_menu_action(action, window, cx);
-        } else if chord == ModifierChord::Ctrl && key == "," {
-            cx.stop_propagation();
-            window.prevent_default();
-            self.open_settings(window, cx);
-        } else if chord.is_close_chord(key) {
-            cx.stop_propagation();
-            window.prevent_default();
-            self.close_overlay(window, cx);
+        cx.stop_propagation();
+        window.prevent_default();
+
+        match resolve_app_menu_key(key, chord) {
+            AppMenuKeyAction::MovePrev => {
+                if let ActiveOverlay::AppMenu(state) = &mut self.active_overlay {
+                    state.move_prev();
+                    cx.notify();
+                }
+            }
+            AppMenuKeyAction::MoveNext => {
+                if let ActiveOverlay::AppMenu(state) = &mut self.active_overlay {
+                    state.move_next();
+                    cx.notify();
+                }
+            }
+            AppMenuKeyAction::ExecuteHighlighted => {
+                let ActiveOverlay::AppMenu(state) = &self.active_overlay else {
+                    return;
+                };
+                let action = state.highlighted_action();
+                self.execute_app_menu_action(action, window, cx);
+            }
+            AppMenuKeyAction::OpenSettings => self.open_settings(window, cx),
+            AppMenuKeyAction::Close => self.close_overlay(window, cx),
+            AppMenuKeyAction::Swallow => {}
         }
     }
 
@@ -264,27 +373,31 @@ impl MainPopupView {
         let chord = ModifierChord::from_modifiers(event.keystroke.modifiers);
         let key = event.keystroke.key.as_str();
 
-        if chord == ModifierChord::None && key == "up" {
-            cx.stop_propagation();
-            window.prevent_default();
-            self.overlay.type_filter.move_prev();
-            cx.notify();
-        } else if chord == ModifierChord::None && key == "down" {
-            cx.stop_propagation();
-            window.prevent_default();
-            self.overlay.type_filter.move_next();
-            cx.notify();
-        } else if chord == ModifierChord::None && key == "enter" {
-            cx.stop_propagation();
-            window.prevent_default();
-            let chosen = self.overlay.type_filter.highlighted_filter();
-            self.apply_type_filter(chosen, window, cx);
-        } else if chord.is_close_chord(key)
-            || (chord == ModifierChord::Ctrl && key.eq_ignore_ascii_case("p"))
-        {
-            cx.stop_propagation();
-            window.prevent_default();
-            self.close_overlay(window, cx);
+        cx.stop_propagation();
+        window.prevent_default();
+
+        match resolve_type_filter_key(key, chord) {
+            TypeFilterKeyAction::MovePrev => {
+                if let ActiveOverlay::TypeFilter(state) = &mut self.active_overlay {
+                    state.move_prev();
+                    cx.notify();
+                }
+            }
+            TypeFilterKeyAction::MoveNext => {
+                if let ActiveOverlay::TypeFilter(state) = &mut self.active_overlay {
+                    state.move_next();
+                    cx.notify();
+                }
+            }
+            TypeFilterKeyAction::ApplyHighlighted => {
+                let ActiveOverlay::TypeFilter(state) = &self.active_overlay else {
+                    return;
+                };
+                let chosen = state.highlighted_filter();
+                self.apply_type_filter(chosen, window, cx);
+            }
+            TypeFilterKeyAction::Close => self.close_overlay(window, cx),
+            TypeFilterKeyAction::Swallow => {}
         }
     }
 
@@ -297,32 +410,50 @@ impl MainPopupView {
         let chord = ModifierChord::from_modifiers(event.keystroke.modifiers);
         let key = event.keystroke.key.as_str();
 
-        if chord == ModifierChord::None && key == "up" {
-            cx.stop_propagation();
-            window.prevent_default();
-            let len = self.current_filtered_actions().len();
-            self.overlay.action_panel.move_prev(len);
-            cx.notify();
-        } else if chord == ModifierChord::None && key == "down" {
-            cx.stop_propagation();
-            window.prevent_default();
-            let len = self.current_filtered_actions().len();
-            self.overlay.action_panel.move_next(len);
-            cx.notify();
-        } else if chord == ModifierChord::None && key == "enter" {
-            cx.stop_propagation();
-            window.prevent_default();
-            let actions = self.current_filtered_actions();
-            self.overlay.action_panel.clamp(actions.len());
-            if let Some(selected) = actions.get(self.overlay.action_panel.highlighted_index()) {
-                self.execute_context_action(selected.kind, window, cx);
+        let action = resolve_action_panel_key(key, chord);
+        if action == ActionPanelKeyAction::PassToInput {
+            return;
+        }
+        cx.stop_propagation();
+        window.prevent_default();
+
+        match action {
+            ActionPanelKeyAction::MovePrev => {
+                if let ActiveOverlay::ActionPanel {
+                    state,
+                    cached_actions,
+                } = &mut self.active_overlay
+                {
+                    state.move_prev(cached_actions.len());
+                    cx.notify();
+                }
             }
-        } else if chord.is_close_chord(key)
-            || (chord == ModifierChord::Ctrl && key.eq_ignore_ascii_case("k"))
-        {
-            cx.stop_propagation();
-            window.prevent_default();
-            self.close_overlay(window, cx);
+            ActionPanelKeyAction::MoveNext => {
+                if let ActiveOverlay::ActionPanel {
+                    state,
+                    cached_actions,
+                } = &mut self.active_overlay
+                {
+                    state.move_next(cached_actions.len());
+                    cx.notify();
+                }
+            }
+            ActionPanelKeyAction::ExecuteHighlighted => {
+                let selected = match &self.active_overlay {
+                    ActiveOverlay::ActionPanel {
+                        state,
+                        cached_actions,
+                    } => cached_actions
+                        .get(state.highlighted_index())
+                        .map(|descriptor| descriptor.kind),
+                    _ => None,
+                };
+                if let Some(kind) = selected {
+                    self.execute_context_action(kind, window, cx);
+                }
+            }
+            ActionPanelKeyAction::Close => self.close_overlay(window, cx),
+            ActionPanelKeyAction::TrapFocus | ActionPanelKeyAction::PassToInput => {}
         }
     }
 
@@ -344,17 +475,7 @@ impl MainPopupView {
         if chord.is_close_chord(key) {
             cx.stop_propagation();
             window.prevent_default();
-            let (next_overlay, outcome) = resolve_escape_action(self.overlay.active);
-            match outcome {
-                EscapeOutcome::HideWindow => {
-                    self.hide_popup(Some(UiCommand::PopupHidden), Some(window), cx);
-                }
-                EscapeOutcome::CloseOverlay => {
-                    self.set_overlay(next_overlay);
-                    window.focus(&self.search_input.focus_handle(cx));
-                    cx.notify();
-                }
-            }
+            self.hide_popup(Some(UiCommand::PopupHidden), Some(window), cx);
         }
     }
 

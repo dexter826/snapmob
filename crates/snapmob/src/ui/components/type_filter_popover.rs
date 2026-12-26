@@ -1,14 +1,17 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, ClickEvent, FontWeight, IntoElement, MouseButton, MouseDownEvent, ParentElement, Styled,
-    Window, div, prelude::*, px,
+    App, ClickEvent, FontWeight, IntoElement, MouseDownEvent, ParentElement, Styled, Window, div,
+    prelude::*, px,
 };
 use snapmob_core::domain::TypeFilter;
 
 use crate::ui::{
     assets::{UiIcon, render_icon, type_filter_icon},
-    components::search_bar::type_filter_label,
+    components::{
+        overlay_backdrop::{guard_overlay_card, render_overlay_backdrop},
+        search_bar::type_filter_label,
+    },
     theme::ThemePalette,
 };
 
@@ -80,32 +83,26 @@ pub fn render_type_filter_popover(
             )
         });
 
-    div()
-        .id("type-filter-backdrop")
-        .absolute()
-        .inset_0()
-        .on_mouse_down(MouseButton::Left, on_dismiss)
-        .child(
-            div()
-                .id("type-filter-popover")
-                .absolute()
-                .top(px(46.0))
-                .right(px(12.0))
-                .w(px(196.0))
-                .p(px(6.0))
-                .rounded(px(8.0))
-                .bg(palette.surface_overlay)
-                .border_1()
-                .border_color(palette.border)
-                .shadow_lg()
-                .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
-                    cx.stop_propagation();
-                })
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .children(rows),
-        )
+    let popover = guard_overlay_card(
+        div()
+            .id("type-filter-popover")
+            .absolute()
+            .top(px(46.0))
+            .right(px(12.0))
+            .w(px(196.0))
+            .p(px(6.0))
+            .rounded(px(8.0))
+            .bg(palette.surface_overlay)
+            .border_1()
+            .border_color(palette.border)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .children(rows),
+    );
+
+    render_overlay_backdrop("type-filter-backdrop", on_dismiss, popover)
 }
 
 fn render_filter_option_row(

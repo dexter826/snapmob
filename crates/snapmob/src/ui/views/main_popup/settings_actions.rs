@@ -1,18 +1,19 @@
 use gpui::{Context, Window};
+use snapmob_core::{
+    config::{MAX_ALLOWED_IMAGE_MB, MAX_ALLOWED_ITEMS},
+    domain::HotkeyChord,
+};
 
 use super::MainPopupView;
 use crate::{
     coordinator::{ConfigPatch, UiCommand},
     ui::{
-        components::{confirm_dialog::ConfirmDialogKind, hotkey_recorder::default_win_v_chord},
+        components::confirm_dialog::ConfirmDialogKind,
         views::settings::{
             SettingsAction, UpdateCheckStatus, parse_positive_setting, validate_new_excluded_app,
         },
     },
 };
-
-const MAX_ALLOWED_ITEMS: u32 = 100_000;
-const MAX_ALLOWED_IMAGE_MB: u32 = 500;
 
 #[derive(Clone, Copy)]
 pub(super) enum NumericSettingField {
@@ -36,11 +37,21 @@ impl MainPopupView {
                 );
             }
             SettingsAction::SetMaxItems(max_items) => {
-                self.settings_state.max_items_error = None;
+                if max_items == self.config.history.max_items {
+                    self.settings_state
+                        .sync_max_items_input(max_items, window, cx);
+                } else {
+                    self.settings_state.max_items_error = None;
+                }
                 self.patch_config(ConfigPatch::SetMaxItems(max_items), cx);
             }
             SettingsAction::SetMaxImageMb(max_image_mb) => {
-                self.settings_state.max_image_mb_error = None;
+                if max_image_mb == self.config.history.max_image_mb {
+                    self.settings_state
+                        .sync_max_image_mb_input(max_image_mb, window, cx);
+                } else {
+                    self.settings_state.max_image_mb_error = None;
+                }
                 self.patch_config(ConfigPatch::SetMaxImageMb(max_image_mb), cx);
             }
             SettingsAction::SetThemeMode(theme) => {
@@ -90,7 +101,7 @@ impl MainPopupView {
             SettingsAction::ResetHotkey => {
                 self.settings_state.is_recording_hotkey = false;
                 self.settings_state.hotkey_error = None;
-                self.patch_config(ConfigPatch::SetHotkey(default_win_v_chord()), cx);
+                self.patch_config(ConfigPatch::SetHotkey(HotkeyChord::default_win_v()), cx);
             }
             SettingsAction::AddExcludedApp => self.submit_excluded_app(window, cx),
             SettingsAction::RemoveExcludedApp(exe) => {

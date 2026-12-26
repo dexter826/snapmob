@@ -6,25 +6,31 @@ use crate::{
     coordinator::{PasteMode, UiCommand},
     ui::components::{
         action_panel::{
-            ActionDescriptor, ActionKind, build_context_actions, build_empty_context_actions,
-            filter_actions,
+            ActionDescriptor, ActionKind, ActionPanelState, build_context_actions,
+            build_empty_context_actions, filter_actions,
         },
-        app_menu::AppMenuAction,
+        app_menu::{AppMenuAction, AppMenuState},
         confirm_dialog::{ConfirmAction, ConfirmDialogKind, ConfirmDialogState},
         type_filter_popover::TypeFilterPopoverState,
     },
 };
 
-/// Tracks which in-app overlay is active (controls `Esc` handling and focus-loss protection).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Algebraic state of the active in-app overlay so invalid state combinations
+/// (e.g., confirm overlay without dialog state or stale return-to-settings flags) are unrepresentable.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ActiveOverlay {
     #[default]
     None,
-    AppMenu,
-    TypeFilter,
-    ActionPanel,
-    ConfirmDeletePinned(ClipId),
-    ConfirmDeleteAll,
+    AppMenu(AppMenuState),
+    TypeFilter(TypeFilterPopoverState),
+    ActionPanel {
+        state: ActionPanelState,
+        cached_actions: Vec<ActionDescriptor>,
+    },
+    Confirm {
+        dialog: ConfirmDialogState,
+        return_to_settings: bool,
+    },
     Settings,
 }
 
@@ -32,7 +38,7 @@ pub enum ActiveOverlay {
 pub enum DeleteTriggerOutcome {
     NoSelection,
     DeleteImmediately(ClipId),
-    OpenOverlay(ActiveOverlay),
+    ConfirmDeletePinned(ClipId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,102 +54,89 @@ pub const fn resolve_delete_shortcut(selected: Option<(ClipId, bool)>) -> Delete
     match selected {
         None => DeleteTriggerOutcome::NoSelection,
         Some((id, false)) => DeleteTriggerOutcome::DeleteImmediately(id),
-        Some((id, true)) => {
-            DeleteTriggerOutcome::OpenOverlay(ActiveOverlay::ConfirmDeletePinned(id))
-        }
+        Some((id, true)) => DeleteTriggerOutcome::ConfirmDeletePinned(id),
     }
 }
 
 /// Resolves `Esc` / `Ctrl+W` / backdrop dismiss for the current overlay state.
 #[must_use]
 pub const fn resolve_overlay_dismiss(
-    active_overlay: ActiveOverlay,
-    confirm_return_to_settings: bool,
+    active_overlay: &ActiveOverlay,
 ) -> (ActiveOverlay, EscapeOutcome) {
     match active_overlay {
         ActiveOverlay::None => (ActiveOverlay::None, EscapeOutcome::HideWindow),
-        ActiveOverlay::ConfirmDeleteAll if confirm_return_to_settings => {
-            (ActiveOverlay::Settings, EscapeOutcome::CloseOverlay)
+        ActiveOverlay::Confirm {
+            return_to_settings: true,
+            ..
+        } => (ActiveOverlay::Settings, EscapeOutcome::CloseOverlay),
+        ActiveOverlay::AppMenu(_)
+        | ActiveOverlay::TypeFilter(_)
+        | ActiveOverlay::ActionPanel { .. }
+        | ActiveOverlay::Confirm {
+            return_to_settings: false,
+            ..
         }
-        ActiveOverlay::AppMenu
-        | ActiveOverlay::TypeFilter
-        | ActiveOverlay::ActionPanel
-        | ActiveOverlay::ConfirmDeletePinned(_)
-        | ActiveOverlay::ConfirmDeleteAll
         | ActiveOverlay::Settings => (ActiveOverlay::None, EscapeOutcome::CloseOverlay),
     }
 }
 
 /// Returns whether the Settings page should render behind the current overlay.
 #[must_use]
-pub const fn should_render_settings_body(
-    active_overlay: ActiveOverlay,
-    confirm_return_to_settings: bool,
-) -> bool {
-    matches!(active_overlay, ActiveOverlay::Settings)
-        || (matches!(active_overlay, ActiveOverlay::ConfirmDeleteAll) && confirm_return_to_settings)
+pub const fn should_render_settings_body(active_overlay: &ActiveOverlay) -> bool {
+    matches!(
+        active_overlay,
+        ActiveOverlay::Settings
+            | ActiveOverlay::Confirm {
+                return_to_settings: true,
+                ..
+            }
+    )
 }
 
 /// Returns whether the footer should show the paste hint and clickable `Actions [Ctrl+K]` button.
 #[must_use]
-pub const fn footer_shows_actions(
-    active_overlay: ActiveOverlay,
-    confirm_return_to_settings: bool,
-) -> bool {
-    !should_render_settings_body(active_overlay, confirm_return_to_settings)
+pub const fn footer_shows_actions(active_overlay: &ActiveOverlay) -> bool {
+    !should_render_settings_body(active_overlay)
         && matches!(
             active_overlay,
-            ActiveOverlay::None | ActiveOverlay::ActionPanel
+            ActiveOverlay::None | ActiveOverlay::ActionPanel { .. }
         )
 }
 
-/// Resolves `Esc` / `Ctrl+W`: closes any active overlay without hiding the main window,
-/// and hides the window only when already on the base view.
-#[must_use]
-pub const fn resolve_escape_action(
-    active_overlay: ActiveOverlay,
-) -> (ActiveOverlay, EscapeOutcome) {
-    resolve_overlay_dismiss(active_overlay, false)
-}
-
 impl MainPopupView {
-    pub(super) fn clear_transient_overlay_state(&mut self) {
-        self.overlay.confirm_dialog = None;
-        self.overlay.confirm_return_to_settings = false;
+    pub(super) fn clear_hotkey_recording(&mut self) {
         self.settings_state.is_recording_hotkey = false;
         self.settings_state.hotkey_error = None;
     }
 
-    pub(super) fn set_overlay(&mut self, overlay: ActiveOverlay) {
-        self.overlay.active = overlay;
-    }
-
     pub(super) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (next_overlay, _) =
-            resolve_overlay_dismiss(self.overlay.active, self.overlay.confirm_return_to_settings);
-        self.clear_transient_overlay_state();
-        self.set_overlay(next_overlay);
-        if next_overlay == ActiveOverlay::Settings {
-            window.focus(&self.focus_handle);
-        } else {
-            window.focus(&self.search_input.focus_handle(cx));
+        let (next_overlay, outcome) = resolve_overlay_dismiss(&self.active_overlay);
+        match outcome {
+            EscapeOutcome::HideWindow => {
+                self.hide_popup(Some(UiCommand::PopupHidden), Some(window), cx);
+            }
+            EscapeOutcome::CloseOverlay => {
+                self.clear_hotkey_recording();
+                self.active_overlay = next_overlay;
+                if matches!(self.active_overlay, ActiveOverlay::Settings) {
+                    window.focus(&self.focus_handle);
+                } else {
+                    window.focus(&self.search_input.focus_handle(cx));
+                }
+                cx.notify();
+            }
         }
-        cx.notify();
     }
 
     pub(super) fn toggle_app_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(
-            self.overlay.active,
-            ActiveOverlay::ConfirmDeletePinned(_) | ActiveOverlay::ConfirmDeleteAll
-        ) {
+        if matches!(self.active_overlay, ActiveOverlay::Confirm { .. }) {
             return;
         }
-        if self.overlay.active == ActiveOverlay::AppMenu {
+        if matches!(self.active_overlay, ActiveOverlay::AppMenu(_)) {
             self.close_overlay(window, cx);
         } else {
-            self.overlay.app_menu.reset();
-            self.clear_transient_overlay_state();
-            self.set_overlay(ActiveOverlay::AppMenu);
+            self.clear_hotkey_recording();
+            self.active_overlay = ActiveOverlay::AppMenu(AppMenuState::default());
             window.focus(&self.focus_handle);
             cx.notify();
         }
@@ -175,12 +168,12 @@ impl MainPopupView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.overlay.active == ActiveOverlay::TypeFilter {
+        if matches!(self.active_overlay, ActiveOverlay::TypeFilter(_)) {
             self.close_overlay(window, cx);
         } else {
-            self.overlay.type_filter = TypeFilterPopoverState::from_active(self.filter);
-            self.clear_transient_overlay_state();
-            self.set_overlay(ActiveOverlay::TypeFilter);
+            self.clear_hotkey_recording();
+            self.active_overlay =
+                ActiveOverlay::TypeFilter(TypeFilterPopoverState::from_active(self.filter));
             window.focus(&self.focus_handle);
             cx.notify();
         }
@@ -204,33 +197,32 @@ impl MainPopupView {
 
     pub(super) fn open_action_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(
-            self.overlay.active,
-            ActiveOverlay::Settings
-                | ActiveOverlay::ConfirmDeletePinned(_)
-                | ActiveOverlay::ConfirmDeleteAll
+            self.active_overlay,
+            ActiveOverlay::Settings | ActiveOverlay::Confirm { .. }
         ) {
             return;
         }
         self.action_filter_query.clear();
-        self.overlay.action_panel.reset();
-        self.clear_transient_overlay_state();
+        self.clear_hotkey_recording();
         self.action_filter_input
             .update(cx, |state, cx| state.set_value("", window, cx));
-        self.set_overlay(ActiveOverlay::ActionPanel);
+        let cached_actions = self.compute_filtered_actions();
+        self.active_overlay = ActiveOverlay::ActionPanel {
+            state: ActionPanelState::default(),
+            cached_actions,
+        };
         window.focus(&self.action_filter_input.focus_handle(cx));
         cx.notify();
     }
 
     pub(super) fn toggle_action_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(
-            self.overlay.active,
-            ActiveOverlay::Settings
-                | ActiveOverlay::ConfirmDeletePinned(_)
-                | ActiveOverlay::ConfirmDeleteAll
+            self.active_overlay,
+            ActiveOverlay::Settings | ActiveOverlay::Confirm { .. }
         ) {
             return;
         }
-        if self.overlay.active == ActiveOverlay::ActionPanel {
+        if matches!(self.active_overlay, ActiveOverlay::ActionPanel { .. }) {
             self.close_overlay(window, cx);
         } else {
             self.open_action_panel(window, cx);
@@ -244,25 +236,39 @@ impl MainPopupView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let overlay = match kind {
-            ConfirmDialogKind::DeletePinned(id) => ActiveOverlay::ConfirmDeletePinned(id),
-            ConfirmDialogKind::DeleteAll => ActiveOverlay::ConfirmDeleteAll,
+        self.clear_hotkey_recording();
+        self.active_overlay = ActiveOverlay::Confirm {
+            dialog: ConfirmDialogState::new(kind),
+            return_to_settings,
         };
-        self.clear_transient_overlay_state();
-        self.overlay.confirm_return_to_settings = return_to_settings;
-        self.overlay.confirm_dialog = Some(ConfirmDialogState::new(kind));
-        self.set_overlay(overlay);
         window.focus(&self.focus_handle);
         cx.notify();
     }
 
-    pub(super) fn current_filtered_actions(&self) -> Vec<ActionDescriptor> {
-        let matched_item = self
-            .selected_item
-            .as_ref()
-            .filter(|item| Some(item.id) == self.list_state.selected_id());
-        let base = if let Some(item) = matched_item {
-            build_context_actions(item, self.active_target_name.as_deref().unwrap_or(""))
+    /// Recomputes and caches filtered Action Panel items when the panel is open and its
+    /// inputs (filter query, active target window name, list selection, or total items) change.
+    pub(super) fn refresh_action_panel_cache(&mut self) {
+        if !matches!(self.active_overlay, ActiveOverlay::ActionPanel { .. }) {
+            return;
+        }
+        let actions = self.compute_filtered_actions();
+        if let ActiveOverlay::ActionPanel {
+            state,
+            cached_actions,
+        } = &mut self.active_overlay
+        {
+            state.clamp(actions.len());
+            *cached_actions = actions;
+        }
+    }
+
+    fn compute_filtered_actions(&self) -> Vec<ActionDescriptor> {
+        let base = if let Some(entry) = self.list_state.selected_entry() {
+            build_context_actions(
+                entry.content_type,
+                entry.is_pinned,
+                self.active_target_name.as_deref().unwrap_or(""),
+            )
         } else {
             build_empty_context_actions(self.total_items > 0)
         };
@@ -277,15 +283,15 @@ impl MainPopupView {
     ) {
         match kind {
             ActionKind::PasteDefault => {
-                self.set_overlay(ActiveOverlay::None);
+                self.active_overlay = ActiveOverlay::None;
                 self.paste_selected(PasteMode::Default, window, cx);
             }
             ActionKind::CopyToClipboard => {
-                self.set_overlay(ActiveOverlay::None);
+                self.active_overlay = ActiveOverlay::None;
                 self.copy_selected_only(window, cx);
             }
             ActionKind::PasteFilePaths => {
-                self.set_overlay(ActiveOverlay::None);
+                self.active_overlay = ActiveOverlay::None;
                 self.paste_selected(PasteMode::FilePaths, window, cx);
             }
             ActionKind::OpenInBrowser => {
@@ -305,7 +311,7 @@ impl MainPopupView {
                 self.close_overlay(window, cx);
             }
             ActionKind::DeleteEntry => {
-                self.set_overlay(ActiveOverlay::None);
+                self.active_overlay = ActiveOverlay::None;
                 self.trigger_delete_selected(window, cx);
             }
             ActionKind::DeleteAllEntries => {
@@ -347,12 +353,8 @@ impl MainPopupView {
                 window.focus(&self.search_input.focus_handle(cx));
                 cx.notify();
             }
-            DeleteTriggerOutcome::OpenOverlay(ActiveOverlay::ConfirmDeletePinned(id)) => {
+            DeleteTriggerOutcome::ConfirmDeletePinned(id) => {
                 self.open_confirm_dialog(ConfirmDialogKind::DeletePinned(id), false, window, cx);
-            }
-            DeleteTriggerOutcome::OpenOverlay(other) => {
-                self.set_overlay(other);
-                cx.notify();
             }
         }
     }

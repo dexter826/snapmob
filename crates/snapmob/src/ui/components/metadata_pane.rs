@@ -5,7 +5,7 @@ use gpui::{
     FontWeight, IntoElement, ObjectFit, ParentElement, RenderImage, Styled, StyledImage, div, img,
     prelude::*, px,
 };
-use snapmob_core::domain::{ClipItem, ClipPayload, ContentType};
+use snapmob_core::domain::{ClipItem, ClipPayload, ContentType, extract_host_lowercase};
 
 use crate::ui::theme::ThemePalette;
 
@@ -228,15 +228,7 @@ fn type_specific_row(payload: &ClipPayload) -> Option<(&'static str, String)> {
             Some(("Files", label))
         }
         ClipPayload::Color(color) => Some(("Color", color.raw().trim().to_owned())),
-        ClipPayload::Link { url } => {
-            let host = url
-                .as_str()
-                .split_once("://")
-                .map_or(url.as_str(), |(_, rest)| {
-                    rest.split(['/', '?', '#']).next().unwrap_or(rest)
-                });
-            Some(("Domain", host.to_owned()))
-        }
+        ClipPayload::Link { url } => extract_host_lowercase(url).map(|host| ("Domain", host)),
         ClipPayload::Email { address } => address
             .as_str()
             .split_once('@')
@@ -352,6 +344,41 @@ mod tests {
                 type_specific_row(&payload),
                 Some(("Domain", "example.com".to_owned())),
                 "unexpected domain extracted from {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_link_domain_extraction_sanitizes_userinfo_port_trailing_dot_and_idn() {
+        use snapmob_core::domain::{ClipPayload, HttpUrl};
+
+        use super::type_specific_row;
+
+        let cases = [
+            (
+                "https://user:pass@Sub.Example.ORG:8443/secret?token=1",
+                Some("sub.example.org"),
+            ),
+            ("https://Example.COM.:443/path", Some("example.com")),
+            (
+                "https://trusted-bank.com-verify@evil.example/",
+                Some("evil.example"),
+            ),
+            (
+                "https://b\u{00fc}cher.example/catalog",
+                Some("xn--bcher-kva.example"),
+            ),
+            ("https://example.com../malformed", None),
+        ];
+
+        for (raw, expected_host) in cases {
+            let payload = ClipPayload::Link {
+                url: HttpUrl::parse(raw).expect("valid http url"),
+            };
+            assert_eq!(
+                type_specific_row(&payload),
+                expected_host.map(|host| ("Domain", host.to_owned())),
+                "unexpected sanitized domain for {raw}"
             );
         }
     }

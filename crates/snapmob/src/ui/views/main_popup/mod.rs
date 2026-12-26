@@ -26,23 +26,18 @@ use media::{
     BoundedImageCache, BoundedKeySet, MAX_CACHED_FAVICONS, MAX_CACHED_ICONS,
     MAX_CACHED_LINK_PREVIEWS, MAX_CACHED_THUMBNAILS, MAX_REQUESTED_TRACKING,
 };
-use overlays::{
-    ActiveOverlay, EscapeOutcome, footer_shows_actions, resolve_escape_action,
-    should_render_settings_body,
-};
+use overlays::{ActiveOverlay, footer_shows_actions, should_render_settings_body};
 #[cfg(test)]
-use overlays::{DeleteTriggerOutcome, resolve_delete_shortcut, resolve_overlay_dismiss};
+use overlays::{
+    DeleteTriggerOutcome, EscapeOutcome, resolve_delete_shortcut, resolve_overlay_dismiss,
+};
 use settings_actions::NumericSettingField;
 
 use crate::{
     coordinator::{LinkPreviewRender, UiCommand, UiNotification},
     ui::{
         assets::load_brand_icon_render_image,
-        components::{
-            action_panel::ActionPanelState, app_menu::AppMenuState, clip_list::ClipListState,
-            confirm_dialog::ConfirmDialogState, preview_pane::ImagePreviewState,
-            type_filter_popover::TypeFilterPopoverState,
-        },
+        components::{clip_list::ClipListState, preview_pane::ImagePreviewState},
         theme::{ThemePalette, detect_mono_font},
         views::settings::SettingsPanelState,
     },
@@ -59,16 +54,6 @@ pub struct MainPopupInit {
     pub is_paused: bool,
     pub send_command: CommandSender,
     pub hide_and_send: HideCallback,
-}
-
-#[derive(Default)]
-pub(super) struct OverlayState {
-    pub(super) active: ActiveOverlay,
-    pub(super) app_menu: AppMenuState,
-    pub(super) type_filter: TypeFilterPopoverState,
-    pub(super) action_panel: ActionPanelState,
-    pub(super) confirm_dialog: Option<ConfirmDialogState>,
-    pub(super) confirm_return_to_settings: bool,
 }
 
 #[derive(Default)]
@@ -108,10 +93,7 @@ impl MediaCacheState {
 
 #[derive(Clone, Copy)]
 pub(super) struct AppearanceState {
-    pub(super) config: AppearanceConfig,
-    pub(super) system_is_dark: bool,
-    pub(super) effective_backdrop: BackdropMode,
-    pub(super) mono_font: &'static str,
+    mono_font: &'static str,
     pub(super) palette: ThemePalette,
 }
 
@@ -123,20 +105,10 @@ impl AppearanceState {
         mono_font: &'static str,
     ) -> Self {
         Self {
-            config,
-            system_is_dark,
-            effective_backdrop,
             mono_font,
             palette: ThemePalette::resolve(config.theme, system_is_dark, effective_backdrop)
                 .with_mono_font(mono_font),
         }
-    }
-
-    pub(super) fn update_config(&mut self, config: AppearanceConfig) {
-        self.config = config;
-        self.palette =
-            ThemePalette::resolve(config.theme, self.system_is_dark, self.effective_backdrop)
-                .with_mono_font(self.mono_font);
     }
 
     pub(super) fn set_all(
@@ -145,9 +117,6 @@ impl AppearanceState {
         system_is_dark: bool,
         effective_backdrop: BackdropMode,
     ) {
-        self.config = config;
-        self.system_is_dark = system_is_dark;
-        self.effective_backdrop = effective_backdrop;
         self.palette = ThemePalette::resolve(config.theme, system_is_dark, effective_backdrop)
             .with_mono_font(self.mono_font);
     }
@@ -168,7 +137,7 @@ pub struct MainPopupView {
     pub(super) is_paused: bool,
     pub(super) popup_visible: bool,
     pub(super) reset_selection_on_next_snapshot: bool,
-    pub(super) overlay: OverlayState,
+    pub(super) active_overlay: ActiveOverlay,
     pub(super) settings_state: SettingsPanelState,
     pub(super) config: Config,
     pub(super) active_hotkey_backend: Option<HotkeyBackendKind>,
@@ -227,7 +196,7 @@ impl MainPopupView {
             is_paused: init.is_paused,
             popup_visible: false,
             reset_selection_on_next_snapshot: true,
-            overlay: OverlayState::default(),
+            active_overlay: ActiveOverlay::None,
             settings_state,
             config: init.config,
             active_hotkey_backend: init.active_hotkey_backend,
@@ -271,7 +240,10 @@ impl MainPopupView {
                     let next = input.read(cx).value().to_string();
                     if next != this.action_filter_query {
                         this.action_filter_query = next;
-                        this.overlay.action_panel.reset();
+                        if let ActiveOverlay::ActionPanel { state, .. } = &mut this.active_overlay {
+                            state.reset();
+                        }
+                        this.refresh_action_panel_cache();
                         cx.notify();
                     }
                 }
@@ -309,7 +281,7 @@ impl MainPopupView {
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active()
                 && this.popup_visible
-                && this.overlay.active == ActiveOverlay::None
+                && matches!(this.active_overlay, ActiveOverlay::None)
             {
                 this.hide_popup(Some(UiCommand::PopupHidden), Some(window), cx);
             }
@@ -347,8 +319,8 @@ impl MainPopupView {
         self.reset_selection_on_next_snapshot = true;
         self.active_target = target;
         self.active_target_name = None;
-        self.set_overlay(ActiveOverlay::None);
-        self.clear_transient_overlay_state();
+        self.clear_hotkey_recording();
+        self.active_overlay = ActiveOverlay::None;
         self.query.clear();
         self.filter = TypeFilter::All;
 
@@ -378,8 +350,8 @@ impl MainPopupView {
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_state
             .sync_from_config(&self.config, window, cx);
-        self.clear_transient_overlay_state();
-        self.set_overlay(ActiveOverlay::Settings);
+        self.clear_hotkey_recording();
+        self.active_overlay = ActiveOverlay::Settings;
         window.focus(&self.focus_handle);
         cx.notify();
     }
@@ -407,8 +379,8 @@ impl MainPopupView {
         if should_clear_notification_on_hide(self.notification.seen_while_visible) {
             self.clear_notification();
         }
-        self.clear_transient_overlay_state();
-        self.set_overlay(ActiveOverlay::None);
+        self.clear_hotkey_recording();
+        self.active_overlay = ActiveOverlay::None;
         (self.send_command)(UiCommand::PopupHidden);
         cx.notify();
     }
@@ -437,8 +409,8 @@ impl MainPopupView {
         if should_clear_notification_on_hide(self.notification.seen_while_visible) {
             self.clear_notification();
         }
-        self.clear_transient_overlay_state();
-        self.set_overlay(ActiveOverlay::None);
+        self.clear_hotkey_recording();
+        self.active_overlay = ActiveOverlay::None;
         let hide_cb = Rc::clone(&self.hide_and_send);
         hide_cb(after_hide, cx);
         cx.notify();

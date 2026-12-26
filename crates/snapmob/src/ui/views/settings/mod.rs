@@ -7,7 +7,7 @@ use std::rc::Rc;
 use gpui::{App, Entity, Window, prelude::*};
 use gpui_component::input::InputState;
 use snapmob_core::{
-    config::{BackdropMode, Config, ThemeMode},
+    config::{BackdropMode, Config, HistoryConfig, ThemeMode},
     domain::ExeName,
     services::{LatestRelease, UpdateCheckOutcome, cached_update_release},
 };
@@ -120,6 +120,16 @@ impl UpdateCheckUiState {
     }
 }
 
+/// Returns `(sync_max_items, sync_max_image_mb)` indicating which numeric Settings inputs
+/// changed between `prev` and `next` so unrelated config saves never overwrite in-progress typing.
+#[must_use]
+pub const fn changed_numeric_fields(prev: &HistoryConfig, next: &HistoryConfig) -> (bool, bool) {
+    (
+        prev.max_items != next.max_items,
+        prev.max_image_mb != next.max_image_mb,
+    )
+}
+
 pub struct SettingsPanelState {
     pub updates: UpdateCheckUiState,
     pub is_recording_hotkey: bool,
@@ -173,21 +183,25 @@ impl SettingsPanelState {
         self.is_recording_hotkey = false;
         self.hotkey_error = None;
         self.excluded_app_error = None;
-        self.max_items_error = None;
-        self.max_image_mb_error = None;
-        self.sync_numeric_inputs_from_config(config, window, cx);
+        self.sync_max_items_input(config.history.max_items, window, cx);
+        self.sync_max_image_mb_input(config.history.max_image_mb, window, cx);
     }
 
-    pub fn sync_numeric_inputs_from_config(
-        &self,
-        config: &Config,
+    pub fn sync_max_items_input(&mut self, max_items: u32, window: &mut Window, cx: &mut App) {
+        self.max_items_error = None;
+        let items_str = max_items.to_string();
+        self.max_items_input
+            .update(cx, |state, cx| state.set_value(items_str, window, cx));
+    }
+
+    pub fn sync_max_image_mb_input(
+        &mut self,
+        max_image_mb: u32,
         window: &mut Window,
         cx: &mut App,
     ) {
-        let items_str = config.history.max_items.to_string();
-        self.max_items_input
-            .update(cx, |state, cx| state.set_value(items_str, window, cx));
-        let image_str = config.history.max_image_mb.to_string();
+        self.max_image_mb_error = None;
+        let image_str = max_image_mb.to_string();
         self.max_image_mb_input
             .update(cx, |state, cx| state.set_value(image_str, window, cx));
     }
