@@ -136,10 +136,10 @@ impl ClipboardWatcher for WinClipboardWatcher {
 
 impl Drop for WinClipboardWatcher {
     fn drop(&mut self) {
-        if let Some(worker) = self.worker.take() {
-            if self.stop.signal().is_ok() {
-                let _ = worker.join();
-            }
+        if let Some(worker) = self.worker.take()
+            && self.stop.signal().is_ok()
+        {
+            let _ = worker.join();
         }
     }
 }

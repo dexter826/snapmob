@@ -260,7 +260,7 @@ fn test_current_process_info_and_icon() {
             .expect("explorer.exe has an icon");
         assert_eq!((icon.width(), icon.height()), (32, 32));
         assert!(
-            icon.rgba().chunks_exact(4).any(|px| px[3] > 0),
+            icon.rgba().as_chunks::<4>().0.iter().any(|px| px[3] > 0),
             "extracted icon must contain visible pixels"
         );
     }

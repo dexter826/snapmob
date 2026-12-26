@@ -86,11 +86,11 @@ pub(super) fn extract_appx_manifest_logo_32(
         if manifest_path.is_file() {
             let xml = read_bounded_file(&manifest_path, MAX_MANIFEST_BYTES)?;
             let xml_str = String::from_utf8_lossy(&xml);
-            if let Some(relative_logo) = parse_appx_logo_from_manifest_xml(&xml_str) {
-                if let Some(logo_path) = resolve_appx_logo_path(dir, &relative_logo) {
-                    let bytes = read_bounded_file(&logo_path, MAX_LOGO_FILE_BYTES)?;
-                    return decode_uwp_logo_png_32(&bytes).map(Some);
-                }
+            if let Some(relative_logo) = parse_appx_logo_from_manifest_xml(&xml_str)
+                && let Some(logo_path) = resolve_appx_logo_path(dir, &relative_logo)
+            {
+                let bytes = read_bounded_file(&logo_path, MAX_LOGO_FILE_BYTES)?;
+                return decode_uwp_logo_png_32(&bytes).map(Some);
             }
             return Ok(None);
         }

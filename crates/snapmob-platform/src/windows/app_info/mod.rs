@@ -162,12 +162,10 @@ fn source_app_for_window_pid(hwnd: HWND, pid: u32) -> Option<SourceAppInfo> {
         .file_name()
         .and_then(OsStr::to_str)
         .is_some_and(|name| name.eq_ignore_ascii_case("ApplicationFrameHost.exe"))
+        && let Some(real_pid) = find_uwp_child_pid(hwnd, pid)
+        && let Some(real_path) = query_process_image_path(real_pid)
     {
-        if let Some(real_pid) = find_uwp_child_pid(hwnd, pid) {
-            if let Some(real_path) = query_process_image_path(real_pid) {
-                exe_path = real_path;
-            }
-        }
+        exe_path = real_path;
     }
     source_app_from_exe_path(exe_path)
 }
@@ -338,7 +336,9 @@ fn read_version_translations(data: &[u8]) -> Vec<(u16, u16)> {
         return Vec::new();
     };
     bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|chunk| {
             (
                 u16::from_le_bytes([chunk[0], chunk[1]]),
@@ -366,8 +366,10 @@ fn query_version_string(data: &[u8], sub_block: &HSTRING) -> Option<String> {
     let byte_len = usize::try_from(char_len).ok()?.checked_mul(2)?;
     let bytes = slice_within_buffer(data, ptr.cast::<u8>(), byte_len)?;
     let mut units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&chunk| u16::from_le_bytes(chunk))
         .collect();
     while units.last() == Some(&0) {
         units.pop();

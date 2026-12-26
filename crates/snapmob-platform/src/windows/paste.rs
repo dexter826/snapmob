@@ -196,7 +196,7 @@ pub(crate) fn rgba_to_dib(image: &RgbaImage) -> Result<Vec<u8>, PlatformError> {
     let src = image.rgba();
     for src_y in (0..height_usize).rev() {
         let row = &src[src_y * row_bytes..(src_y + 1) * row_bytes];
-        for px in row.chunks_exact(4) {
+        for px in row.as_chunks::<4>().0 {
             bytes.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
         }
     }

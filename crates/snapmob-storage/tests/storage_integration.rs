@@ -1097,8 +1097,10 @@ fn cover_thumbnail_center_crops_and_handles_small_images() -> TestResult {
     assert!(
         thumb
             .rgba()
-            .chunks_exact(4)
-            .all(|px| px == [0, 200, 0, 255])
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| *px == [0, 200, 0, 255])
     );
 
     // 1x1 and 4x4 small images upscale cleanly to 48x48.
@@ -1108,8 +1110,10 @@ fn cover_thumbnail_center_crops_and_handles_small_images() -> TestResult {
     assert!(
         up_one
             .rgba()
-            .chunks_exact(4)
-            .all(|px| px == [10, 20, 30, 255])
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| *px == [10, 20, 30, 255])
     );
 
     let small = RgbaImage::new(4, 4, vec![42; 4 * 4 * 4])?;
@@ -1121,8 +1125,10 @@ fn cover_thumbnail_center_crops_and_handles_small_images() -> TestResult {
     assert!(
         up_small
             .rgba()
-            .chunks_exact(4)
-            .all(|px| px == [42, 42, 42, 42])
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| *px == [42, 42, 42, 42])
     );
 
     assert!(matches!(

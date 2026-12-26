@@ -307,8 +307,8 @@ fn read_unicode_text(clipboard: &ClipboardGuard) -> Option<String> {
         return None;
     }
     let mut units = Vec::with_capacity((bytes.len() / 2).min(4096));
-    for chunk in bytes.chunks_exact(2) {
-        let unit = u16::from_le_bytes([chunk[0], chunk[1]]);
+    for &chunk in bytes.as_chunks::<2>().0 {
+        let unit = u16::from_le_bytes(chunk);
         if unit == 0 {
             break;
         }

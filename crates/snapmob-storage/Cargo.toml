@@ -6,21 +6,21 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-atomicwrites = "0.4"
+atomicwrites.workspace = true
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 getrandom = { version = "0.3", features = ["std"] }
-hex = "0.4"
+hex.workspace = true
 hkdf = "0.12"
-hmac = "0.12"
+hmac.workspace = true
 lru = "0.16"
 parking_lot.workspace = true
 png = "0.18"
 snapmob-core = { path = "../snapmob-core" }
 rusqlite = { version = "0.37", features = ["bundled", "limits"] }
 serde = { workspace = true, features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
-sha2 = "0.10"
-tempfile = "3"
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 zeroize.workspace = true

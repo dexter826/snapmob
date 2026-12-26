@@ -198,10 +198,10 @@ impl SingleInstanceGuard {
 
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
-        if let Some(worker) = self.worker.take() {
-            if self.stop.signal().is_ok() {
-                let _ = worker.join();
-            }
+        if let Some(worker) = self.worker.take()
+            && self.stop.signal().is_ok()
+        {
+            let _ = worker.join();
         }
     }
 }
@@ -237,12 +237,11 @@ fn post_to_existing_instance(
         // SAFETY: Passing HWND_MESSAGE searches message-only windows; strings are valid UTF-16.
         if let Ok(hwnd) =
             unsafe { FindWindowExW(Some(HWND_MESSAGE), None, class_name, window_title) }
+            && !hwnd.0.is_null()
         {
-            if !hwnd.0.is_null() {
-                // SAFETY: PostMessageW posts asynchronously to the target window without blocking.
-                if unsafe { PostMessageW(Some(hwnd), msg, WPARAM(token), LPARAM(0)) }.is_ok() {
-                    return true;
-                }
+            // SAFETY: PostMessageW posts asynchronously to the target window without blocking.
+            if unsafe { PostMessageW(Some(hwnd), msg, WPARAM(token), LPARAM(0)) }.is_ok() {
+                return true;
             }
         }
         if attempt + 1 < WAKE_FIND_ATTEMPTS {

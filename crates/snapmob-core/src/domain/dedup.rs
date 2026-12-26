@@ -52,12 +52,12 @@ pub fn compute_content_hash(hmac_key: &[u8; 32], payload: &ClassifiedClip) -> Co
 fn path_key(path: &Path) -> Vec<u8> {
     let mut key = Vec::new();
     // Verbatim/device paths do not share ordinary Windows separator and dot semantics.
-    if let Some(Component::Prefix(prefix)) = path.components().next() {
-        if prefix.kind().is_verbatim() || matches!(prefix.kind(), Prefix::DeviceNS(_)) {
-            key.push(b'V');
-            path_field(&mut key, path.as_os_str());
-            return key;
-        }
+    if let Some(Component::Prefix(prefix)) = path.components().next()
+        && (prefix.kind().is_verbatim() || matches!(prefix.kind(), Prefix::DeviceNS(_)))
+    {
+        key.push(b'V');
+        path_field(&mut key, path.as_os_str());
+        return key;
     }
     for component in path.components() {
         match component {

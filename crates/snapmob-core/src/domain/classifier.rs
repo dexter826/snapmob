@@ -20,15 +20,15 @@ pub fn classify_snapshot(snapshot: ClipboardSnapshot) -> Option<ClassifiedClip> 
     if snapshot.has_unicode_text && snapshot.has_office_or_rich_text_formats {
         return text.and_then(classify_text);
     }
-    if snapshot.has_png {
-        if let Some(image) = snapshot.png {
-            return Some(ClassifiedClip::Image(image));
-        }
+    if snapshot.has_png
+        && let Some(image) = snapshot.png
+    {
+        return Some(ClassifiedClip::Image(image));
     }
-    if snapshot.has_dib {
-        if let Some(image) = snapshot.dib {
-            return Some(ClassifiedClip::Image(image));
-        }
+    if snapshot.has_dib
+        && let Some(image) = snapshot.dib
+    {
+        return Some(ClassifiedClip::Image(image));
     }
     text.and_then(classify_text)
 }

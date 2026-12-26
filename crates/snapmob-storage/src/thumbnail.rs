@@ -234,8 +234,10 @@ mod tests {
         assert!(
             thumb
                 .rgba()
-                .chunks_exact(4)
-                .all(|px| px == [0, 200, 0, 255])
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| *px == [0, 200, 0, 255])
         );
     }
 
@@ -256,19 +258,19 @@ mod tests {
 
         // Downscale 4x4 -> 2x2 (area filter): zero-alpha red must NOT bleed into RGB!
         let down = build_cover_thumbnail(&img, 2).expect("downscale");
-        for px in down.rgba().chunks_exact(4) {
-            assert_eq!(px, [0, 200, 100, 64]);
+        for px in down.rgba().as_chunks::<4>().0 {
+            assert_eq!(*px, [0, 200, 100, 64]);
         }
 
         // Upscale 4x4 -> 16x16 (bilinear filter): zero-alpha red must NOT bleed into RGB!
         let up = build_cover_thumbnail(&img, 16).expect("upscale");
-        for px in up.rgba().chunks_exact(4) {
+        for px in up.rgba().as_chunks::<4>().0 {
             assert_eq!(px[0], 0, "zero-alpha red must not bleed into upscaled RGB");
             if px[3] > 0 {
                 assert_eq!(px[1], 200);
                 assert_eq!(px[2], 100);
             } else {
-                assert_eq!(px, [0, 0, 0, 0]);
+                assert_eq!(*px, [0, 0, 0, 0]);
             }
         }
 

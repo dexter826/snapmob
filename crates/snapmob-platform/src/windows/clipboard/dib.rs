@@ -200,7 +200,12 @@ fn parse_dib_header(bytes: &[u8]) -> Result<ParsedDibHeader, PlatformError> {
 }
 
 fn decode_dib_row_bgr24(src_row: &[u8], dst_row: &mut [u8]) -> bool {
-    for (src, dst) in src_row.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
+    for (src, dst) in src_row
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(dst_row.as_chunks_mut::<4>().0)
+    {
         dst[0] = src[2];
         dst[1] = src[1];
         dst[2] = src[0];
@@ -215,8 +220,13 @@ fn decode_dib_row_bitfields32(
     (r_mask, g_mask, b_mask, a_mask): (u32, u32, u32, u32),
 ) -> bool {
     let mut nonzero_alpha = false;
-    for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-        let pixel = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
+    for (src, dst) in src_row
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst_row.as_chunks_mut::<4>().0)
+    {
+        let pixel = u32::from_le_bytes(*src);
         let a = if a_mask == 0 {
             255
         } else {
@@ -235,7 +245,12 @@ fn decode_dib_row_bitfields32(
 
 fn decode_dib_row_bgra32(src_row: &[u8], dst_row: &mut [u8]) -> bool {
     let mut nonzero_alpha = false;
-    for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+    for (src, dst) in src_row
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst_row.as_chunks_mut::<4>().0)
+    {
         let a = src[3];
         if a != 0 {
             nonzero_alpha = true;
@@ -290,7 +305,7 @@ pub(crate) fn dib_to_rgba(bytes: &[u8]) -> Result<RgbaImage, PlatformError> {
 
     // Many Windows apps write 32bpp BGRX with zeroed alpha byte; promote fully zero alpha to opaque.
     if !any_nonzero_alpha {
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
     }
