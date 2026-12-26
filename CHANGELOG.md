@@ -4,6 +4,23 @@ All notable changes to SnapMOB are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+- **Encrypted local caches at rest:** Link preview caches (`link_previews/`) and app icon caches (`icons/`) now store ChaCha20-Poly1305 AEAD ciphertexts under keyed HMAC filenames with bounded disk eviction, automatically purging legacy plaintext cache files on startup.
+- **Safe DNS-pinned HTTPS transport:** Replaced the custom `unsafe` WinHTTP FFI stack for link previews with a unified safe DNS-pinned `reqwest` + `rustls` client (`RejectUnpinnedDns`) and tightened SSRF URL validation (rejecting multi-dot IP/domain tricks, exact `home.arpa`, numeric/hex TLDs, userinfo/port-0 redirects, and `;`/`+` sensitive query variants).
+- **Clipboard privacy & shell launch hardening:** Excluded apps (such as password managers) are now checked across both clipboard owner and foreground window before calling `OpenClipboard`, paired with post-open sequence TOCTOU rechecks; URL launches reject unencoded shell metacharacters and Explorer reveals require absolute paths via `%SystemRoot%\explorer.exe`.
+- **Windows manifest & release CI hardening:** Added `<trustInfo>` (`asInvoker`) and Windows 10/11 `<compatibility>` blocks to `snapmob.exe.manifest`, verified embedded manifests with `mt.exe` + `roxmltree`, eliminated PowerShell tag-name interpolation in `release.yml`, and enforced `SHA256SUMS.txt` verification.
+
+### Fixed
+- **Hotkey & theme stability:** Reconciled stuck `WH_KEYBOARD_LL` modifier/target state after `Win+L`, UAC, or missed keyups using live `GetAsyncKeyState`, and replaced the hidden `WM_SETTINGCHANGE` `WNDPROC` with `RegNotifyChangeKeyValue`.
+- **Link preview opt-out & Action Panel races:** Disabling Link Previews now immediately cancels in-flight fetches with zero stale disk writes and never retains sensitive URLs in memory; Action Panel binds the clicked/selected clip ID synchronously (preventing accidental `Delete All` fallback), preview copies respect `SelfWriteSuppressor`, and link domains sanitize credentials/ports/IDNs.
+- **Storage recovery, config safety & paste guards:** Missing/corrupt `history.db` recovery preserves `blobs/`, transient reopen errors self-heal without toast spam, `ConfigStore::save_atomic` refuses to overwrite missing/non-integer `schema_version` files, typed `ConfigPatch` eliminates settings lost-update races, and `Ctrl+V` paste verifies target focus and modifier release before sending input.
+- **App teardown & MSI upgrades:** Unified synchronous `cx.on_app_quit` shutdown, added per-user `snapmob.exe --quit` graceful stop for WiX upgrades (`Schedule="afterInstallInitialize"`), and cleaned up `Explorer\StartupApproved\Run\SnapMOB` on uninstall.
+
+### Changed
+- Raised workspace MSRV to Rust `1.88` (matching actual `let`-chain usage) with a dedicated MSRV check job in CI, switched runtime SQLite blob-reference checks on delete to `O(1)` indexed lookups, precomputed search timezone cutoffs, and replaced recursive Action Panel matching with linear-time DP.
+
 ## [0.2.1] - 2026-12-23
 
 ### Fixed
