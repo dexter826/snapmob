@@ -30,6 +30,22 @@ fn extracts_lowercase_host_stripping_userinfo_port_and_trailing_dot() {
         extract_host_lowercase(&url("https://127.1/a")),
         Some("127.0.0.1".to_owned())
     );
+    for malformed in [
+        "https://example.com../",
+        "https://127.1../",
+        "https://10.1../",
+        "https://169.254.43518../",
+        "https://0x7f.1../",
+        "https://8.8.2056../",
+        "https://example..com/",
+        "https://.example.com/",
+    ] {
+        assert_eq!(
+            extract_host_lowercase(&url(malformed)),
+            None,
+            "expected None for {malformed}"
+        );
+    }
 }
 
 #[test]
@@ -41,10 +57,22 @@ fn classifies_blocked_urls() {
         "https://printer.local/status",
         "https://portal.internal/login",
         "https://router.lan/admin",
+        "https://home.arpa/",
+        "https://home.arpa./",
         "https://nas.home.arpa/",
+        "https://1.0.0.127.in-addr.arpa/",
+        "https://app.localdomain/",
         "https://intranet/dashboard",
         "https://127.0.0.1/secret",
         "https://127.1/secret",
+        "https://127.1../",
+        "https://10.1../",
+        "https://169.254.43518../",
+        "https://0x7f.1/",
+        "https://0x7f.1../",
+        "https://8.8.2056../",
+        "https://example.com../",
+        "https://example.com:0/page",
         "https://10.0.0.1/admin",
         "https://192.168.1.1/",
         "https://8.8.8.8/",
@@ -56,6 +84,34 @@ fn classifies_blocked_urls() {
             classify_link_preview_scope(&url(raw)),
             LinkPreviewScope::Blocked,
             "expected Blocked for {raw}"
+        );
+        assert_eq!(
+            parse_https_url_parts(&url(raw)),
+            None,
+            "expected parse_https_url_parts None for {raw}"
+        );
+    }
+
+    // Numeric / hex-numeric final labels are rejected by `HttpUrl::parse` and defense-in-depth domain policy.
+    for raw in ["https://foo.123/", "https://foo.0x7f/"] {
+        assert!(
+            HttpUrl::parse(raw).is_err(),
+            "expected InvalidHttpUrl for {raw}"
+        );
+    }
+    for domain in [
+        "foo.123",
+        "foo.0x7f",
+        "foo.0X7F",
+        "foo.0x",
+        "home.arpa",
+        "a.home.arpa",
+        "a.arpa",
+        "a.localdomain",
+    ] {
+        assert!(
+            policy::is_blocked_domain(domain),
+            "expected blocked domain for {domain}"
         );
     }
 }
@@ -89,6 +145,14 @@ fn classifies_host_favicon_only_for_userinfo_and_sensitive_paths_or_queries() {
         "https://example.com/reset%2Dpassword",
         "https://example.com/%61uth/callback",
         "https://example.com/v1%2Freset%2F123",
+        "https://example.com/cb?a=1;code=secret",
+        "https://example.com/cb?%20code=secret",
+        "https://example.com/cb?sig+=abc",
+        "https://example.com/cb?+token+=abc",
+        "https://example.com/cb?api+key=123",
+        "https://example.com/%20reset/123",
+        "https://example.com/reset+/123",
+        "https://example.com/cb?a=1;%09secret=1",
     ];
     for raw in favicon_only {
         assert_eq!(
@@ -239,6 +303,17 @@ fn resolves_https_urls_and_rejects_blocked_or_insecure_targets() {
         "https://127.0.0.1/icon.png",
         "https://192.168.1.5/og.png",
         "//printer.local/favicon.ico",
+        "https://user:pass@cdn.example.com/a.png",
+        "//user:pass@cdn.example.com/a.png",
+        "https://@cdn.example.com/a.png",
+        "//@cdn.example.com/a.png",
+        "///@cdn.example.com/a.png",
+        r"\\/@cdn.example.com/a.png",
+        "https://cdn.example.com:0/a.png",
+        "https://127.1../icon.png",
+        "https://0x7f.1../icon.png",
+        "https://home.arpa/icon.png",
+        "https://example.com../icon.png",
     ] {
         assert_eq!(
             resolve_https_url(base, rejected),
@@ -246,6 +321,32 @@ fn resolves_https_urls_and_rejects_blocked_or_insecure_targets() {
             "expected None for {rejected:?}"
         );
     }
+
+    // Userinfo on base_url must be stripped so relative candidates never inherit credentials.
+    let auth_base = "https://user:pass@example.com/blog/post.html";
+    let resolved_abs_path = resolve_https_url(auth_base, "/assets/og.jpg").unwrap();
+    assert_eq!(
+        resolved_abs_path.as_str(),
+        "https://example.com/assets/og.jpg"
+    );
+    assert!(!resolved_abs_path.as_str().contains('@'));
+
+    let resolved_rel_path = resolve_https_url(auth_base, "images/thumb.webp").unwrap();
+    assert_eq!(
+        resolved_rel_path.as_str(),
+        "https://example.com/blog/images/thumb.webp"
+    );
+    assert!(!resolved_rel_path.as_str().contains('@'));
+    assert_eq!(
+        resolve_https_url(auth_base, "https://other:pw@cdn.example.com/a.png"),
+        None
+    );
+
+    // Port 0 inherited from base_url must also be rejected.
+    assert_eq!(
+        resolve_https_url("https://example.com:0/blog/post.html", "/assets/og.jpg"),
+        None
+    );
 }
 
 #[test]
@@ -384,4 +485,45 @@ fn parse_https_url_parts_rejects_http_userinfo_ipv6_and_port_zero() {
         None
     );
     assert_eq!(parse_https_url_parts(&url("https://[::1]/page")), None);
+}
+
+#[test]
+fn parses_head_past_unquoted_apostrophe_and_quoted_gt() {
+    let html = r#"
+        <html><head>
+            <meta name=description content=Bob's Blog>
+            <meta property="og:title" content="A > B's Guide">
+            <meta property="og:image" content="/hero.png">
+            <link rel="icon" href="/favicon.png">
+        </head><body></body></html>
+    "#;
+    let meta = parse_link_metadata(html, "https://example.com/posts/1");
+    assert_eq!(
+        meta,
+        ParsedLinkMeta {
+            title: Some("A > B's Guide".to_owned()),
+            description: Some("Bob's".to_owned()),
+            og_image_url: Some("https://example.com/hero.png".to_owned()),
+            icon_url: Some("https://example.com/favicon.png".to_owned()),
+        }
+    );
+}
+
+#[test]
+fn strips_control_and_bidi_format_characters_from_metadata_text() {
+    let html = concat!(
+        "<head>",
+        "<title>Safe\x00\x1b\x7f\u{0080}\u{009F}\n  \u{202E}Title\u{2066}\u{2069}&#x202E;</title>",
+        "<meta name=\"description\" content=\"\u{061C}\u{200E}Hello\u{200F}\t\u{202A}World\x1b[31m\u{2066}!\">",
+        "</head>"
+    );
+    let meta = parse_link_metadata(html, "https://example.com/");
+    assert_eq!(meta.title.as_deref(), Some("Safe Title"));
+    assert_eq!(meta.description.as_deref(), Some("Hello World[31m!"));
+
+    let only_controls = "<head><title>\x00\x1b\u{202E}\u{2066}</title></head>";
+    assert_eq!(
+        parse_link_metadata(only_controls, "https://example.com/").title,
+        None
+    );
 }

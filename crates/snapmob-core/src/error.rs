@@ -26,6 +26,8 @@ pub enum CoreError {
     UnsupportedConfigVersion(i64),
     #[error("invalid config: {0}")]
     InvalidConfig(String),
+    #[error("existing config file is malformed: {0}")]
+    ExistingConfigMalformed(String),
     #[error("config I/O at {path}: {source}")]
     ConfigIo {
         path: PathBuf,

@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use chrono::{DateTime, Datelike, FixedOffset, Local, NaiveDate, TimeZone};
+use chrono::{DateTime, Datelike, Days, FixedOffset, Local, NaiveDate, TimeZone};
 use nucleo_matcher::{Config, Matcher, Utf32Str, chars::to_lower_case};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
@@ -60,17 +60,34 @@ struct Field {
 
 impl Field {
     fn new(text: &str, limit: usize) -> Self {
-        let (mut canonical, _) = normalized_prefix(text.trim(), limit);
+        let (mut canonical, _) = normalized_prefix(text.trim_start(), limit);
         canonical.truncate(canonical.trim_end().len());
         let mut folded = None;
         if !canonical.is_ascii() {
-            let mut plain = fold_vietnamese(&canonical);
-            if plain != canonical && canonical.len() + plain.len() > limit {
-                // Reserve room for both spellings of the prefix.
-                canonical.truncate(utf8_prefix(&canonical, limit / 2).len());
-                canonical.truncate(canonical.trim_end().len());
-                plain = fold_vietnamese(&canonical);
+            let half_end = utf8_prefix(&canonical, limit / 2).trim_end().len();
+            let (head, tail) = canonical.split_at(half_end);
+            let mut plain = if head.is_ascii() {
+                head.to_owned()
+            } else {
+                fold_vietnamese(head)
+            };
+            let head_plain_len = plain.len();
+            let head_differs = plain != head;
+            if head_differs && canonical.len() + head_plain_len > limit {
+                // Reserve room for both spellings of the prefix without folding twice.
+                canonical.truncate(half_end);
                 plain.truncate(utf8_prefix(&plain, limit - canonical.len()).len());
+            } else if !tail.is_empty() {
+                if tail.is_ascii() {
+                    plain.push_str(tail);
+                } else {
+                    plain.push_str(&fold_vietnamese(tail));
+                }
+                if plain != canonical && canonical.len() + plain.len() > limit {
+                    canonical.truncate(half_end);
+                    plain.truncate(head_plain_len);
+                    plain.truncate(utf8_prefix(&plain, limit - canonical.len()).len());
+                }
             }
             if plain != canonical {
                 folded = Some(plain.into_boxed_str());
@@ -169,6 +186,16 @@ impl SearchIndex {
     }
 
     #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[must_use]
     pub fn row(&self, id: ClipId) -> Option<&SearchRow> {
         self.entries.get(&id).map(|entry| &entry.row)
     }
@@ -207,6 +234,10 @@ impl SearchIndex {
             use_folded,
             required_chars,
         };
+        let earlier_cutoff_ms = needle
+            .is_empty()
+            .then(|| earlier_cutoff_utc_ms(now_local_date))
+            .flatten();
         let mut field_chars = Vec::new();
         let mut hits = Vec::new();
         for (&id, entry) in &self.entries {
@@ -221,7 +252,13 @@ impl SearchIndex {
             ) else {
                 continue;
             };
-            let kind = section_for_entry(&entry.row, needle.is_empty(), now_local_date, zone);
+            let kind = section_for_entry(
+                &entry.row,
+                needle.is_empty(),
+                now_local_date,
+                earlier_cutoff_ms,
+                zone,
+            );
             hits.push((
                 kind,
                 Reverse((score, entry.row.last_copied_at, id.value())),
@@ -294,15 +331,34 @@ fn section_for_entry(
     row: &SearchRow,
     empty_query: bool,
     now_local_date: NaiveDate,
+    earlier_cutoff_ms: Option<i64>,
     zone: &impl TimeZone<Offset = FixedOffset>,
 ) -> SearchSectionKind {
     if row.is_pinned {
         SearchSectionKind::Pinned
     } else if empty_query {
-        section_for_date(local_date(row.last_copied_at, zone), now_local_date)
+        if earlier_cutoff_ms.is_some_and(|cutoff| row.last_copied_at < cutoff) {
+            SearchSectionKind::Earlier
+        } else {
+            section_for_date(local_date(row.last_copied_at, zone), now_local_date)
+        }
     } else {
         SearchSectionKind::Matches
     }
+}
+
+fn earlier_cutoff_utc_ms(now_local_date: NaiveDate) -> Option<i64> {
+    // Any UTC timestamp before `(earliest_recent_local_date - 1 day) 00:00:00 UTC` falls strictly
+    // before `earliest_recent_local_date` under every valid `FixedOffset` (within ±24h, covering
+    // all real UTC±14h offsets and DST shifts).
+    let lookback_days = u64::from(now_local_date.weekday().num_days_from_monday().max(1)) + 1;
+    let cutoff_date = now_local_date.checked_sub_days(Days::new(lookback_days))?;
+    Some(
+        cutoff_date
+            .and_hms_opt(0, 0, 0)?
+            .and_utc()
+            .timestamp_millis(),
+    )
 }
 
 type SearchHit = (SearchSectionKind, Reverse<((u8, u16), i64, i64)>, ClipId);
@@ -343,11 +399,11 @@ fn add_text(fields: &mut Vec<Field>, remaining: &mut usize, text: &str) -> Strin
 }
 
 fn snippet(text: &str) -> String {
-    utf8_prefix(text, 160)
-        .trim()
+    utf8_prefix(text.trim_start(), 160)
         .lines()
         .next()
         .unwrap_or_default()
+        .trim_end()
         .to_owned()
 }
 
@@ -603,5 +659,120 @@ mod tests {
         let end_of_calendar = NaiveDate::MAX.and_hms_opt(23, 59, 0).unwrap().and_utc();
         assert_eq!(local_date(end_of_calendar.timestamp_millis(), &zone), None);
         assert_eq!(local_date(i64::MAX, &zone), None);
+    }
+
+    #[derive(Clone)]
+    struct CountingZone<'a> {
+        offset: FixedOffset,
+        calls: &'a Cell<usize>,
+    }
+
+    impl TimeZone for CountingZone<'_> {
+        type Offset = FixedOffset;
+
+        fn from_offset(offset: &Self::Offset) -> Self {
+            unreachable!("unused in tests: {offset}")
+        }
+
+        fn offset_from_local_date(
+            &self,
+            local: &NaiveDate,
+        ) -> chrono::MappedLocalTime<Self::Offset> {
+            self.offset.offset_from_local_date(local)
+        }
+
+        fn offset_from_local_datetime(
+            &self,
+            local: &chrono::NaiveDateTime,
+        ) -> chrono::MappedLocalTime<Self::Offset> {
+            self.offset.offset_from_local_datetime(local)
+        }
+
+        fn offset_from_utc_date(&self, utc: &NaiveDate) -> Self::Offset {
+            self.calls.set(self.calls.get() + 1);
+            self.offset.offset_from_utc_date(utc)
+        }
+
+        fn offset_from_utc_datetime(&self, utc: &chrono::NaiveDateTime) -> Self::Offset {
+            self.calls.set(self.calls.get() + 1);
+            self.offset.offset_from_utc_datetime(utc)
+        }
+    }
+
+    #[test]
+    fn earlier_cutoff_skips_timezone_lookup_and_matches_exact_grouping() {
+        let mut index = SearchIndex::default();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let recent_ts = Utc
+            .with_ymd_and_hms(2026, 12, 16, 12, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        let old_ts = Utc
+            .with_ymd_and_hms(2026, 12, 5, 12, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        let mut recent = item(text("recent".into()), recent_ts);
+        recent.id = ClipId::new(1).unwrap();
+        let mut old = item(text("old".into()), old_ts);
+        old.id = ClipId::new(2).unwrap();
+        index.upsert(&recent);
+        index.upsert(&old);
+
+        let calls = Cell::new(0);
+        let zone = CountingZone {
+            offset: FixedOffset::east_opt(7 * 3_600).unwrap(),
+            calls: &calls,
+        };
+        let sections = index.query_with_date("", TypeFilter::All, today, &zone);
+        assert_eq!(calls.get(), 1, "only recent items should query timezone");
+        assert_eq!(
+            sections,
+            vec![
+                SearchSection {
+                    kind: SearchSectionKind::Today,
+                    ids: vec![ClipId::new(1).unwrap()],
+                },
+                SearchSection {
+                    kind: SearchSectionKind::Earlier,
+                    ids: vec![ClipId::new(2).unwrap()],
+                },
+            ]
+        );
+
+        // Exhaustively verify equivalence against exact `local_date` across all 7 weekdays
+        // and extreme UTC offsets (including ±14h and ±23:59:59).
+        for day_offset in 0..7 {
+            let now = NaiveDate::from_ymd_opt(2026, 12, 14 + day_offset).unwrap();
+            let cutoff = earlier_cutoff_utc_ms(now);
+            let base_utc = now
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp_millis();
+            for offset_secs in [
+                -86_399,
+                -12 * 3_600,
+                -5 * 3_600,
+                0,
+                7 * 3_600,
+                14 * 3_600,
+                86_399,
+            ] {
+                let tz = FixedOffset::east_opt(offset_secs).unwrap();
+                for hour in -240_i64..=48 {
+                    let ts = base_utc + hour * 3_600 * 1_000;
+                    let row = SearchRow {
+                        content_type: ContentType::Text,
+                        snippet: String::new(),
+                        is_pinned: false,
+                        last_copied_at: ts,
+                    };
+                    let fast = section_for_entry(&row, true, now, cutoff, &tz);
+                    let exact = section_for_date(local_date(ts, &tz), now);
+                    assert_eq!(fast, exact, "now={now} offset={offset_secs} hour={hour}");
+                }
+            }
+        }
+        assert_eq!(earlier_cutoff_utc_ms(NaiveDate::MIN), None);
     }
 }

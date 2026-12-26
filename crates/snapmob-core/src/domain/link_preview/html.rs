@@ -220,14 +220,67 @@ fn find_subslice(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> 
         .map(|offset| start + offset)
 }
 
+#[derive(Clone, Copy)]
+enum TagScanState {
+    TagName,
+    BeforeAttrName,
+    AttrName,
+    AfterAttrName,
+    BeforeAttrValue,
+    QuotedValue(u8),
+    UnquotedValue,
+}
+
 fn find_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut quote: Option<u8> = None;
+    let mut state = TagScanState::TagName;
     for (offset, &byte) in bytes[start..].iter().enumerate() {
-        match quote {
-            Some(q) if byte == q => quote = None,
-            None if byte == b'"' || byte == b'\'' => quote = Some(byte),
-            None if byte == b'>' => return Some(start + offset),
-            Some(_) | None => {}
+        match state {
+            TagScanState::QuotedValue(quote) => {
+                if byte == quote {
+                    state = TagScanState::BeforeAttrName;
+                }
+            }
+            _ if byte == b'>' => return Some(start + offset),
+            TagScanState::TagName => {
+                if byte.is_ascii_whitespace() || byte == b'/' {
+                    state = TagScanState::BeforeAttrName;
+                }
+            }
+            TagScanState::BeforeAttrName => {
+                if !byte.is_ascii_whitespace() && byte != b'/' {
+                    state = TagScanState::AttrName;
+                }
+            }
+            TagScanState::AttrName => {
+                if byte == b'=' {
+                    state = TagScanState::BeforeAttrValue;
+                } else if byte.is_ascii_whitespace() {
+                    state = TagScanState::AfterAttrName;
+                } else if byte == b'/' {
+                    state = TagScanState::BeforeAttrName;
+                }
+            }
+            TagScanState::AfterAttrName => {
+                if byte == b'=' {
+                    state = TagScanState::BeforeAttrValue;
+                } else if byte == b'/' {
+                    state = TagScanState::BeforeAttrName;
+                } else if !byte.is_ascii_whitespace() {
+                    state = TagScanState::AttrName;
+                }
+            }
+            TagScanState::BeforeAttrValue => {
+                if byte == b'"' || byte == b'\'' {
+                    state = TagScanState::QuotedValue(byte);
+                } else if !byte.is_ascii_whitespace() {
+                    state = TagScanState::UnquotedValue;
+                }
+            }
+            TagScanState::UnquotedValue => {
+                if byte.is_ascii_whitespace() {
+                    state = TagScanState::BeforeAttrName;
+                }
+            }
         }
     }
     None
@@ -380,6 +433,13 @@ fn decode_entity(entity: &str) -> Option<char> {
     }
 }
 
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 fn normalize_text(raw: &str, max_chars: usize) -> Option<String> {
     let decoded = decode_html_entities(raw);
     let mut out = String::new();
@@ -390,6 +450,9 @@ fn normalize_text(raw: &str, max_chars: usize) -> Option<String> {
             if count > 0 {
                 pending_space = true;
             }
+            continue;
+        }
+        if ch.is_control() || is_bidi_control(ch) {
             continue;
         }
         if pending_space {

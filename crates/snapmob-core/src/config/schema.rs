@@ -4,6 +4,8 @@ use crate::CoreError;
 use crate::domain::{ExeName, HotkeyChord, HotkeyKey, HotkeyModifier};
 
 pub(super) const SCHEMA_VERSION: i64 = 1;
+pub const MAX_ALLOWED_ITEMS: u32 = 100_000;
+pub const MAX_ALLOWED_IMAGE_MB: u32 = 500;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -21,11 +23,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
-            hotkey: HotkeyChord::new(
-                vec![HotkeyModifier::Win],
-                HotkeyKey::parse("V").expect("valid built-in hotkey key"),
-            )
-            .expect("valid built-in hotkey chord"),
+            hotkey: HotkeyChord::default_win_v(),
             history: HistoryConfig::default(),
             appearance: AppearanceConfig {
                 theme: ThemeMode::Dark,
@@ -54,21 +52,31 @@ impl Default for Config {
 }
 
 impl Config {
-    pub(super) fn validate(&self) -> Result<(), CoreError> {
+    /// Validates the schema version and numeric bounds of this configuration.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::UnsupportedConfigVersion`] if `schema_version` is unsupported, or
+    /// [`CoreError::InvalidConfig`] if history limits fall outside their allowed ranges.
+    pub fn validate(&self) -> Result<(), CoreError> {
         if self.schema_version != SCHEMA_VERSION {
             return Err(CoreError::UnsupportedConfigVersion(self.schema_version));
         }
-        if self.history.max_items == 0 {
-            return Err(CoreError::InvalidConfig(
-                "history.max_items must be positive".into(),
-            ));
+        if self.history.max_items == 0 || self.history.max_items > MAX_ALLOWED_ITEMS {
+            return Err(CoreError::InvalidConfig(format!(
+                "history.max_items must be between 1 and {MAX_ALLOWED_ITEMS}"
+            )));
         }
-        if self.history.max_image_mb == 0 {
-            return Err(CoreError::InvalidConfig(
-                "history.max_image_mb must be positive".into(),
-            ));
+        if self.history.max_image_mb == 0 || self.history.max_image_mb > MAX_ALLOWED_IMAGE_MB {
+            return Err(CoreError::InvalidConfig(format!(
+                "history.max_image_mb must be between 1 and {MAX_ALLOWED_IMAGE_MB}"
+            )));
         }
         Ok(())
+    }
+
+    pub(super) fn clamp_legacy_history_bounds(&mut self) {
+        self.history.max_items = self.history.max_items.min(MAX_ALLOWED_ITEMS);
+        self.history.max_image_mb = self.history.max_image_mb.min(MAX_ALLOWED_IMAGE_MB);
     }
 }
 
