@@ -5597,6 +5597,7 @@ dependencies = [
  "getrandom 0.3.4",
  "hex",
  "hkdf",
+ "hmac",
  "lru",
  "parking_lot",
  "png 0.18.1",
@@ -5607,6 +5608,7 @@ dependencies = [
  "snapmob-core",
  "tempfile",
  "thiserror 2.0.21",
+ "tracing",
  "zeroize",
 ]
 

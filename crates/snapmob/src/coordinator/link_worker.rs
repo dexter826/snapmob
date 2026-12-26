@@ -1,7 +1,7 @@
 use std::{
     collections::{HashSet, VecDeque},
     hash::Hash,
-    path::PathBuf,
+    marker::PhantomData,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
-use crossbeam_channel::{Receiver, Sender, bounded, select_biased, unbounded};
+use crossbeam_channel::{Receiver, Sender, bounded, select, select_biased, unbounded};
 use snapmob_core::{
     domain::{HttpUrl, LinkPreviewScope, RgbaImage, classify_link_preview_scope},
     ports::{CachedLinkPage, LinkPreviewCache, LinkPreviewFetchError, LinkPreviewFetcher},
@@ -23,10 +23,13 @@ use crate::ui::rgba_to_render_image;
 const MAX_ATTEMPTED_ENTRIES: usize = 512;
 const FAVICON_QUEUE_CAPACITY: usize = 64;
 
-#[derive(Clone, Copy)]
 enum ControlMsg {
     ResetAttempts,
     ClearCache,
+    PauseForReopen {
+        ack_tx: Sender<()>,
+        resume_rx: Receiver<Option<Arc<DiskLinkPreviewCache>>>,
+    },
     Shutdown,
 }
 
@@ -89,6 +92,30 @@ impl EpochCancel {
     }
 }
 
+/// RAII guard holding the link-preview worker paused with zero active cache I/O
+/// while storage is reopened or recovered. Dropping without calling
+/// [`Self::replace_and_resume`] resumes the worker with its previous cache handle.
+pub(super) struct ReopenGuard<'a> {
+    resume_tx: Option<Sender<Option<Arc<DiskLinkPreviewCache>>>>,
+    _worker: PhantomData<&'a LinkPreviewWorker>,
+}
+
+impl ReopenGuard<'_> {
+    pub(super) fn replace_and_resume(mut self, cache: Arc<DiskLinkPreviewCache>) {
+        if let Some(tx) = self.resume_tx.take() {
+            let _ = tx.send(Some(cache));
+        }
+    }
+}
+
+impl Drop for ReopenGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(tx) = self.resume_tx.take() {
+            let _ = tx.send(None);
+        }
+    }
+}
+
 /// Dedicated background worker (`"snapmob-link-preview"`) for bounded HTTPS favicon and
 /// Open Graph preview fetching so network I/O never blocks `"snapmob-worker"` or GPUI.
 pub(super) struct LinkPreviewWorker {
@@ -100,12 +127,13 @@ pub(super) struct LinkPreviewWorker {
     shutting_down: Arc<AtomicBool>,
     media_epoch: Arc<AtomicU64>,
     epoch_cancel: Arc<Mutex<EpochCancel>>,
+    shutdown_rx: Receiver<()>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl LinkPreviewWorker {
     pub(super) fn start(
-        cache_dir: PathBuf,
+        cache: Arc<DiskLinkPreviewCache>,
         fetcher: Arc<dyn LinkPreviewFetcher>,
         initial_enabled: bool,
         events_tx: Sender<UiEvent>,
@@ -126,12 +154,13 @@ impl LinkPreviewWorker {
         let worker_shutting_down = Arc::clone(&shutting_down);
         let worker_epoch = Arc::clone(&media_epoch);
         let worker_epoch_cancel = Arc::clone(&epoch_cancel);
+        let worker_shutdown_rx = shutdown_rx.clone();
 
         let thread = thread::Builder::new()
             .name("snapmob-link-preview".into())
             .spawn(move || {
                 let state = LinkWorkerState {
-                    cache: DiskLinkPreviewCache::new(cache_dir),
+                    cache,
                     fetcher: fetcher.as_ref(),
                     enabled: &worker_enabled,
                     shutting_down: &worker_shutting_down,
@@ -142,7 +171,7 @@ impl LinkPreviewWorker {
                     page_notify_rx: &page_notify_rx,
                     favicon_rx: &favicon_rx,
                     events_tx: &events_tx,
-                    shutdown_rx: &shutdown_rx,
+                    shutdown_rx: &worker_shutdown_rx,
                     shutdown_flag: &shutdown_flag,
                     attempted_hosts: BoundedSet::new(MAX_ATTEMPTED_ENTRIES),
                     attempted_urls: BoundedSet::new(MAX_ATTEMPTED_ENTRIES),
@@ -160,6 +189,7 @@ impl LinkPreviewWorker {
             shutting_down,
             media_epoch,
             epoch_cancel,
+            shutdown_rx,
             thread: Some(thread),
         })
     }
@@ -223,6 +253,39 @@ impl LinkPreviewWorker {
         let _ = self.control_tx.send(ControlMsg::ClearCache);
     }
 
+    /// Synchronously cancel in-flight fetches and pause the worker until the returned
+    /// [`ReopenGuard`] replaces the cache or is dropped.
+    pub(super) fn pause_for_reopen(&self) -> ReopenGuard<'_> {
+        self.advance_epoch_cancel();
+        self.set_page_slot(None);
+        if self.shutting_down.load(Ordering::Acquire) {
+            return ReopenGuard {
+                resume_tx: None,
+                _worker: PhantomData,
+            };
+        }
+        let (ack_tx, ack_rx) = bounded(1);
+        let (resume_tx, resume_rx) = bounded(1);
+        if self
+            .control_tx
+            .send(ControlMsg::PauseForReopen { ack_tx, resume_rx })
+            .is_err()
+        {
+            return ReopenGuard {
+                resume_tx: None,
+                _worker: PhantomData,
+            };
+        }
+        select! {
+            recv(ack_rx) -> _ => {}
+            recv(self.shutdown_rx) -> _ => {}
+        }
+        ReopenGuard {
+            resume_tx: Some(resume_tx),
+            _worker: PhantomData,
+        }
+    }
+
     pub(super) fn shutdown(&mut self) {
         self.shutting_down.store(true, Ordering::Release);
         self.enabled.store(false, Ordering::Release);
@@ -249,7 +312,7 @@ impl Drop for LinkPreviewWorker {
 }
 
 struct LinkWorkerState<'a> {
-    cache: DiskLinkPreviewCache,
+    cache: Arc<DiskLinkPreviewCache>,
     fetcher: &'a dyn LinkPreviewFetcher,
     enabled: &'a AtomicBool,
     shutting_down: &'a AtomicBool,
@@ -320,6 +383,20 @@ impl LinkWorkerState<'_> {
                 self.attempted_hosts.clear();
                 self.attempted_urls.clear();
                 true
+            }
+            ControlMsg::PauseForReopen { ack_tx, resume_rx } => {
+                let _ = ack_tx.send(());
+                select! {
+                    recv(resume_rx) -> msg => {
+                        if let Ok(Some(next_cache)) = msg {
+                            self.cache = next_cache;
+                            self.attempted_hosts.clear();
+                            self.attempted_urls.clear();
+                        }
+                        true
+                    }
+                    recv(self.shutdown_rx) -> _ => false,
+                }
             }
             ControlMsg::Shutdown => false,
         }
@@ -524,6 +601,7 @@ fn favicon_url_for_host(host: &str) -> Option<HttpUrl> {
 #[cfg(test)]
 mod tests {
     use std::{
+        path::Path,
         sync::{
             Arc, Condvar, Mutex,
             atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -534,12 +612,39 @@ mod tests {
     use crossbeam_channel::bounded;
     use snapmob_core::{
         domain::{HttpUrl, LinkPreviewData, LinkPreviewScope, RgbaImage},
-        ports::{LinkPreviewCache, LinkPreviewFetchError, LinkPreviewFetcher},
+        ports::{
+            LinkPreviewCache, LinkPreviewFetchError, LinkPreviewFetcher, SecretStore,
+            SecretStoreError, Zeroizing,
+        },
     };
-    use snapmob_storage::DiskLinkPreviewCache;
+    use snapmob_storage::{CryptoBox, DiskLinkPreviewCache};
 
     use super::{BoundedSet, LinkPreviewWorker};
     use crate::coordinator::{UiEvent, now_unix_ms};
+
+    struct TestSecretStore;
+
+    impl SecretStore for TestSecretStore {
+        fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, SecretStoreError> {
+            Ok(plaintext.iter().map(|b| b ^ 0x5a).collect())
+        }
+
+        fn unprotect(&self, protected: &[u8]) -> Result<Zeroizing<Vec<u8>>, SecretStoreError> {
+            Ok(Zeroizing::new(protected.iter().map(|b| b ^ 0x5a).collect()))
+        }
+    }
+
+    fn make_test_cache(root: &Path) -> (Arc<CryptoBox>, Arc<DiskLinkPreviewCache>) {
+        let crypto = Arc::new(
+            CryptoBox::open_or_init(&root.join("master.key"), &TestSecretStore)
+                .expect("init test crypto"),
+        );
+        let cache = Arc::new(DiskLinkPreviewCache::new(
+            root.join("link_previews"),
+            Arc::clone(&crypto),
+        ));
+        (crypto, cache)
+    }
 
     struct MockFetcher {
         calls: AtomicUsize,
@@ -695,6 +800,7 @@ mod tests {
     fn test_link_worker_disk_cache_first_dedup_toggle_and_clear() {
         let unique = format!("snapmob-lw-{}-{}", std::process::id(), now_unix_ms());
         let cache_dir = std::env::temp_dir().join(unique);
+        let (_crypto, cache) = make_test_cache(&cache_dir);
         let mut mock = MockFetcher::new();
         mock.fail_hosts.push("missing.example".to_owned());
         let fetcher = Arc::new(mock);
@@ -704,7 +810,7 @@ mod tests {
         let shutdown_flag = Arc::new(AtomicBool::new(false));
 
         let mut worker = LinkPreviewWorker::start(
-            cache_dir.clone(),
+            cache,
             fetcher_dyn,
             false,
             events_tx,
@@ -775,6 +881,7 @@ mod tests {
     fn test_link_worker_prioritizes_latest_page_over_queued_favicons() {
         let unique = format!("snapmob-lw-prio-{}-{}", std::process::id(), now_unix_ms());
         let cache_dir = std::env::temp_dir().join(unique);
+        let (_crypto, cache) = make_test_cache(&cache_dir);
         let fetcher = Arc::new(BlockingFetcher::new());
         let fetcher_dyn: Arc<dyn LinkPreviewFetcher> = fetcher.clone();
         let (events_tx, events_rx) = bounded(32);
@@ -782,7 +889,7 @@ mod tests {
         let shutdown_flag = Arc::new(AtomicBool::new(false));
 
         let mut worker = LinkPreviewWorker::start(
-            cache_dir.clone(),
+            cache,
             fetcher_dyn,
             true,
             events_tx,
@@ -831,6 +938,7 @@ mod tests {
     fn test_link_worker_epoch_prevents_stale_disk_write_and_instant_shutdown() {
         let unique = format!("snapmob-lw-cancel-{}-{}", std::process::id(), now_unix_ms());
         let cache_dir = std::env::temp_dir().join(unique);
+        let (crypto, cache) = make_test_cache(&cache_dir);
         let fetcher = Arc::new(BlockingFetcher::new());
         let fetcher_dyn: Arc<dyn LinkPreviewFetcher> = fetcher.clone();
         let (events_tx, events_rx) = bounded(16);
@@ -838,7 +946,7 @@ mod tests {
         let shutdown_flag = Arc::new(AtomicBool::new(false));
 
         let mut worker = LinkPreviewWorker::start(
-            cache_dir.clone(),
+            cache,
             fetcher_dyn,
             true,
             events_tx,
@@ -861,7 +969,7 @@ mod tests {
         }
         assert!(fetcher.cancelled_calls.load(Ordering::Acquire) >= 1);
         assert!(events_rx.recv_timeout(Duration::from_millis(100)).is_err());
-        let disk = DiskLinkPreviewCache::new(cache_dir.clone());
+        let disk = DiskLinkPreviewCache::new(cache_dir.join("link_previews"), crypto);
         assert!(
             disk.read_favicon("inflight.example")
                 .expect("read cache")
@@ -877,5 +985,89 @@ mod tests {
             "shutdown must complete immediately"
         );
         let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_link_worker_pause_for_reopen_quiesces_resumes_and_swaps_cache() {
+        let unique = format!("snapmob-lw-reopen-{}-{}", std::process::id(), now_unix_ms());
+        let root = std::env::temp_dir().join(unique);
+        let (_crypto1, cache1) = make_test_cache(&root.join("store1"));
+        let (_crypto2, cache2) = make_test_cache(&root.join("store2"));
+
+        // Part A: Synchronously quiesce an in-flight blocking fetch, then drop guard without replacing.
+        let blocking = Arc::new(BlockingFetcher::new());
+        let blocking_dyn: Arc<dyn LinkPreviewFetcher> = blocking.clone();
+        let (events_tx, events_rx) = bounded(16);
+        let (_shutdown_tx, shutdown_rx) = bounded(1);
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let mut blocking_worker = LinkPreviewWorker::start(
+            Arc::clone(&cache1),
+            blocking_dyn,
+            true,
+            events_tx,
+            shutdown_rx,
+            shutdown_flag,
+        )
+        .expect("start blocking worker");
+
+        blocking_worker.request_favicon("inflight-reopen.example".to_owned());
+        blocking.wait_until_started();
+        let guard = blocking_worker.pause_for_reopen();
+        // Returning from pause_for_reopen guarantees the in-flight fetch was already cancelled and exited.
+        assert!(blocking.cancelled_calls.load(Ordering::Acquire) >= 1);
+        assert_eq!(blocking_worker.media_epoch(), 1);
+        // Dropping guard without replace_and_resume resumes cleanly without hanging.
+        drop(guard);
+        blocking_worker.request_favicon("after-drop.example".to_owned());
+        let resumed_event = events_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker must resume after ReopenGuard drop");
+        assert!(
+            matches!(resumed_event, UiEvent::FaviconLoaded { ref host, epoch: 1, .. } if host == "after-drop.example")
+        );
+        blocking_worker.shutdown();
+
+        // Part B: pause_for_reopen + replace_and_resume swaps to new encrypted cache & clears attempts.
+        let fetcher = Arc::new(MockFetcher::new());
+        let fetcher_dyn: Arc<dyn LinkPreviewFetcher> = fetcher.clone();
+        let (events_tx, events_rx) = bounded(16);
+        let (_shutdown_tx, shutdown_rx) = bounded(1);
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let mut worker = LinkPreviewWorker::start(
+            cache1,
+            fetcher_dyn,
+            true,
+            events_tx,
+            shutdown_rx,
+            shutdown_flag,
+        )
+        .expect("start mock worker");
+
+        worker.request_favicon("example.com".to_owned());
+        let first = events_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first favicon");
+        assert!(matches!(first, UiEvent::FaviconLoaded { epoch: 0, .. }));
+        assert_eq!(fetcher.calls.load(Ordering::Acquire), 1);
+
+        let guard = worker.pause_for_reopen();
+        assert_eq!(worker.media_epoch(), 1);
+        guard.replace_and_resume(Arc::clone(&cache2));
+
+        worker.request_favicon("example.com".to_owned());
+        let second = events_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second favicon");
+        assert!(matches!(second, UiEvent::FaviconLoaded { epoch: 1, .. }));
+        assert_eq!(fetcher.calls.load(Ordering::Acquire), 2);
+        assert!(
+            cache2
+                .read_favicon("example.com")
+                .expect("read new cache")
+                .is_some()
+        );
+
+        worker.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

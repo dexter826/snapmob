@@ -6,8 +6,8 @@ use snapmob_core::{
         extract_host_lowercase,
     },
     ports::{
-        AppInfoProvider, BlobStore, ClipboardEvent, DeleteAllScope, HistoryRepository, InsertError,
-        PasteContent, PasteEngine, PasteOutcome, ShellLauncher,
+        AppInfoProvider, BlobStore, ClipboardEvent, DeleteAllScope, HistoryRepository, IconCache,
+        InsertError, PasteContent, PasteEngine, PasteOutcome, ShellLauncher,
     },
     services::{IngestError, IngestOutcome},
 };
@@ -260,6 +260,9 @@ impl WorkerState<'_> {
                 }
                 for deleted_id in outcome.deleted {
                     self.catalog.remove(deleted_id);
+                }
+                if let Err(err) = self.icons.clear() {
+                    tracing::warn!("failed to clear icon cache during delete_all: {err}");
                 }
                 if let Some(link_worker) = self.link_worker.as_ref() {
                     link_worker.clear_cache();

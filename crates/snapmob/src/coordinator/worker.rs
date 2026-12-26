@@ -128,9 +128,23 @@ impl WorkerState<'_> {
 
     fn reopen_storage_and_rebuild(&mut self) {
         tracing::warn!("reopening storage cleanly after unresolved transaction");
-        // Drop the old SQLite connection before reopening so locks and transactions are released.
-        drop(self.service.take());
-        match open_or_recover_storage(&self.data_dir, &WinDpapiSecretStore::new()) {
+        let reopened = {
+            // Quiesce link preview disk I/O synchronously before reopening or recovering data_dir.
+            let reopen_guard = self
+                .link_worker
+                .as_ref()
+                .map(LinkPreviewWorker::pause_for_reopen);
+            // Drop the old SQLite connection before reopening so locks and transactions are released.
+            drop(self.service.take());
+            let result = open_or_recover_storage(&self.data_dir, &WinDpapiSecretStore::new());
+            if let Ok(ref opened) = result
+                && let Some(guard) = reopen_guard
+            {
+                guard.replace_and_resume(Arc::clone(&opened.link_previews));
+            }
+            result
+        };
+        match reopened {
             Ok(opened) => {
                 if let Some(StorageRecovery::ResetFromBackup { backup_dir }) = opened.recovery {
                     self.emit(UiEvent::Notification(UiNotification::warning(format!(
@@ -222,7 +236,7 @@ pub(super) fn run_worker_thread(
     }
 
     let link_worker = match LinkPreviewWorker::start(
-        init.data_dir.join("link_previews"),
+        init.storage.link_previews,
         Arc::new(WinLinkPreviewFetcher::new()),
         initial_config.privacy.fetch_link_previews,
         events_tx.clone(),

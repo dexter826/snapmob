@@ -11,6 +11,7 @@ chacha20poly1305 = { version = "0.10", default-features = false, features = ["al
 getrandom = { version = "0.3", features = ["std"] }
 hex = "0.4"
 hkdf = "0.12"
+hmac = "0.12"
 lru = "0.16"
 parking_lot.workspace = true
 png = "0.18"
@@ -21,6 +22,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
 tempfile = "3"
 thiserror.workspace = true
+tracing.workspace = true
 zeroize.workspace = true
 
 [lints]

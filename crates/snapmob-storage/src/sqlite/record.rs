@@ -1,6 +1,5 @@
 use std::{
     borrow::Cow,
-    io::{self, Write},
     path::{Path, PathBuf},
 };
 
@@ -12,11 +11,17 @@ use snapmob_core::domain::{
 };
 use zeroize::Zeroizing;
 
-use crate::{CryptoBox, StorageError, crypto::ENCRYPTION_OVERHEAD};
+use crate::{
+    CryptoBox, StorageError,
+    crypto::{ENCRYPTION_OVERHEAD, RECORD_PAYLOAD_FIELD, RECORD_SOURCE_APP_FIELD, record_aad},
+    fs_util::BoundedZeroizingWriter,
+};
 
 // The search index is rebuilt in memory from the original payload and encrypted source fields.
-const PAYLOAD: u8 = 0;
-const SEARCH: u8 = 1;
+// `SOURCE_APP_FIELD` (byte `1`) authenticates the legacy `search_text_ciphertext` SQLite column,
+// which stores encrypted `SourceAppInfo` metadata.
+const PAYLOAD: u8 = RECORD_PAYLOAD_FIELD;
+const SOURCE_APP_FIELD: u8 = RECORD_SOURCE_APP_FIELD;
 const MAX_PAYLOAD_JSON: usize = 16 * 1024 * 1024;
 const MAX_SOURCE_JSON: usize = 256 * 1024;
 const MAX_NATIVE_PATH_UNITS: usize = 32_767;
@@ -35,13 +40,6 @@ pub(super) fn check_ciphertext_sizes(payload: &[u8], source: &[u8]) -> Result<()
     } else {
         Ok(())
     }
-}
-
-fn aad(field: u8, id: ClipId, hash: &ContentHash) -> [u8; 41] {
-    let mut aad = [field; 41];
-    aad[1..9].copy_from_slice(&id.value().to_le_bytes());
-    aad[9..].copy_from_slice(hash.as_bytes());
-    aad
 }
 
 #[derive(Serialize, Deserialize)]
@@ -121,7 +119,7 @@ pub(super) fn encrypt_payload(
         },
     };
     let plain = encode_json(&payload, MAX_PAYLOAD_JSON)?;
-    crypto.encrypt(&aad(PAYLOAD, id, hash), &plain)
+    crypto.encrypt(&record_aad(PAYLOAD, id, hash), &plain)
 }
 
 pub(super) fn decrypt_payload(
@@ -130,7 +128,7 @@ pub(super) fn decrypt_payload(
     hash: &ContentHash,
     ciphertext: &[u8],
 ) -> Result<ClipPayload, StorageError> {
-    let plain = Zeroizing::new(crypto.decrypt(&aad(PAYLOAD, id, hash), ciphertext)?);
+    let plain = crypto.decrypt(&record_aad(PAYLOAD, id, hash), ciphertext)?;
     let payload: StoredPayload<'_, &RawValue> = serde_json::from_slice(&plain)?;
     Ok(match payload {
         StoredPayload::Text {
@@ -191,7 +189,7 @@ pub(super) fn encrypt_source(
         icon_key: source.icon_key.as_deref().map(Cow::Borrowed),
     };
     let plain = encode_json(&source, MAX_SOURCE_JSON)?;
-    crypto.encrypt(&aad(SEARCH, id, hash), &plain)
+    crypto.encrypt(&record_aad(SOURCE_APP_FIELD, id, hash), &plain)
 }
 
 pub(super) fn decrypt_source(
@@ -200,7 +198,7 @@ pub(super) fn decrypt_source(
     hash: &ContentHash,
     ciphertext: &[u8],
 ) -> Result<SourceAppInfo, StorageError> {
-    let plain = Zeroizing::new(crypto.decrypt(&aad(SEARCH, id, hash), ciphertext)?);
+    let plain = crypto.decrypt(&record_aad(SOURCE_APP_FIELD, id, hash), ciphertext)?;
     let source: StoredSource<'_> = serde_json::from_slice(&plain)?;
     let mut path_budget = MAX_NATIVE_PATH_UNITS;
     Ok(SourceAppInfo {
@@ -215,46 +213,16 @@ pub(super) fn decrypt_source(
 }
 
 fn encode_json(value: &impl Serialize, limit: usize) -> Result<Zeroizing<Vec<u8>>, StorageError> {
-    struct BoundedJson {
-        bytes: Zeroizing<Vec<u8>>,
-        limit: usize,
-        exceeded: bool,
-    }
-
-    impl Write for BoundedJson {
-        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-            let len = self.bytes.len();
-            if buffer.len() > self.limit - len {
-                self.exceeded = true;
-                return Err(io::Error::other("history record exceeds size limit"));
-            }
-            let needed = len + buffer.len();
-            if needed > self.bytes.capacity() {
-                let target = (self.bytes.capacity() * 2).max(needed).min(self.limit);
-                self.bytes
-                    .try_reserve_exact(target - len)
-                    .map_err(io::Error::other)?;
-            }
-            self.bytes.extend_from_slice(buffer);
-            Ok(buffer.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let mut output = BoundedJson {
-        bytes: Zeroizing::new(Vec::new()),
-        limit,
-        exceeded: false,
-    };
+    let mut output = BoundedZeroizingWriter::with_capacity_hint(limit, 512.min(limit))?;
     let result = serde_json::to_writer(&mut output, value);
-    if output.exceeded {
+    if output.exceeded() {
         return Err(StorageError::RecordTooLarge);
     }
+    if let Some(err) = output.take_allocation_error() {
+        return Err(StorageError::Allocation(err));
+    }
     result?;
-    Ok(output.bytes)
+    Ok(output.into_inner())
 }
 
 pub(super) fn content_type_code(kind: ContentType) -> i64 {
@@ -393,7 +361,7 @@ mod tests {
             rgba: [0, 255, 0, 255],
         };
         let mismatched_plain = encode_json(&mismatched, MAX_PAYLOAD_JSON)?;
-        let mismatched_ct = crypto.encrypt(&aad(PAYLOAD, id, &hash), &mismatched_plain)?;
+        let mismatched_ct = crypto.encrypt(&record_aad(PAYLOAD, id, &hash), &mismatched_plain)?;
         assert!(matches!(
             decrypt_payload(&crypto, id, &hash, &mismatched_ct),
             Err(StorageError::InvalidRow)
@@ -404,7 +372,7 @@ mod tests {
             rgba: [255, 0, 0, 255],
         };
         let invalid_raw_plain = encode_json(&invalid_raw, MAX_PAYLOAD_JSON)?;
-        let invalid_raw_ct = crypto.encrypt(&aad(PAYLOAD, id, &hash), &invalid_raw_plain)?;
+        let invalid_raw_ct = crypto.encrypt(&record_aad(PAYLOAD, id, &hash), &invalid_raw_plain)?;
         assert!(matches!(
             decrypt_payload(&crypto, id, &hash, &invalid_raw_ct),
             Err(StorageError::InvalidData(CoreError::InvalidColor))

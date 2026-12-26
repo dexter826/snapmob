@@ -11,6 +11,8 @@ pub enum StorageError {
     CiphertextTampered,
     #[error("the image exceeds the storage limit")]
     ImageExceedsLimit,
+    #[error("the stored file exceeds the size limit")]
+    FileTooLarge,
     #[error("the image is not in the expected RGBA format")]
     InvalidImage,
     #[error("could not protect or unprotect the master key")]
@@ -31,12 +33,14 @@ pub enum StorageError {
     RecordTooLarge,
     #[error("the history connection has an unresolved transaction; reopen storage")]
     UncommittedTransaction,
-    #[error("invalid history recovery marker at {0:?}")]
+    #[error("invalid history recovery marker at {}", .0.display())]
     InvalidRecoveryMarker(PathBuf),
     #[error("invalid history recovery layout: {0}")]
     InvalidRecoveryLayout(&'static str),
     #[error(
-        "history recovery could not finish: {source} (backup: {backup_dir:?}, staging: {staged_dir:?})"
+        "history recovery could not finish: {source} (backup: {}, staging: {})",
+        backup_dir.display(),
+        staged_dir.display()
     )]
     RecoveryPending {
         backup_dir: PathBuf,
@@ -45,7 +49,8 @@ pub enum StorageError {
         source: Box<StorageError>,
     },
     #[error(
-        "the recovered history cannot be opened: {source} (original backup location: {backup_dir:?})"
+        "the recovered history cannot be opened: {source} (original backup location: {})",
+        backup_dir.display()
     )]
     RecoveredStoreUnavailable {
         backup_dir: PathBuf,

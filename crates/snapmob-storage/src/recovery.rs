@@ -1,17 +1,19 @@
 use std::{
-    fs::{self, File, Metadata},
+    fs::{self, File},
     io::{self, Read},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-use atomicwrites::{AllowOverwrite, DisallowOverwrite, move_atomic};
+use atomicwrites::{AllowOverwrite, DisallowOverwrite, OverwriteBehavior, move_atomic};
+use rusqlite::ErrorCode;
 use snapmob_core::ports::SecretStore;
 use tempfile::Builder;
 
 use crate::{
-    CryptoBox, DiskIconCache, EncryptedBlobStore, OpenedStorage, SqliteHistoryRepository,
-    StorageError, StorageRecovery, parent_dir, write_atomic,
+    CryptoBox, DiskIconCache, DiskLinkPreviewCache, EncryptedBlobStore, OpenedStorage,
+    SqliteHistoryRepository, StorageError, StorageRecovery,
+    fs_util::{local_metadata, parent_dir, write_atomic},
 };
 
 const BACKUP_PREFIX: &str = "snapmob-";
@@ -42,34 +44,70 @@ pub fn open_or_recover_storage(
                 .state(data_dir)
                 .map_err(|error| record.error(error))?
             {
-                RecoveryState::NotMoved => record.install(data_dir, &marker, secret_store, true),
-                RecoveryState::Archived => record.install(data_dir, &marker, secret_store, false),
+                RecoveryState::NotMoved => {
+                    record.archive_and_install(data_dir, &marker, secret_store)
+                }
+                RecoveryState::Archived => record.install_staged(data_dir, &marker, secret_store),
                 RecoveryState::Installed => {
                     record.complete_install(data_dir, &marker, secret_store)
                 }
             };
         }
-        if !has_directory(data_dir).map_err(|error| record.error(error))? {
-            return Err(record.error(invalid_layout("the recovered active directory is missing")));
+        match has_directory(data_dir) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(
+                    record.error(invalid_layout("the recovered active directory is missing"))
+                );
+            }
+            Err(error) => return Err(wrap_if_structural(record, error)),
         }
-        require_database(data_dir).map_err(|error| record.error(error))?;
+        if let Err(error) = require_database(data_dir) {
+            return Err(wrap_if_structural(record, error));
+        }
+    }
+
+    if let Err(error) = validate_store_paths(data_dir) {
+        if let Some(record) = &previous {
+            return Err(wrap_if_structural(record, error));
+        }
+        return Err(error);
     }
 
     let key_path = data_dir.join("master.key");
+    let marker_overwrite = if previous.is_some() {
+        AllowOverwrite
+    } else {
+        DisallowOverwrite
+    };
     match CryptoBox::load(&key_path, secret_store) {
         Ok(Some(crypto)) => {
-            let opened = open_with_key(data_dir, Arc::new(crypto));
-            if let Some(record) = previous {
-                return opened.map_err(|error| record.error(error));
+            let db_path = data_dir.join("history.db");
+            if previous.is_none()
+                && local_metadata(&db_path)?.is_none_or(|meta| meta.len() == 0)
+                && has_non_db_history(data_dir)?
+            {
+                return start_recovery(data_dir, &marker, secret_store, DisallowOverwrite);
             }
-            opened
+            match open_with_key(data_dir, Arc::new(crypto)) {
+                Ok(opened) => Ok(opened),
+                Err(error) if is_sqlite_corruption(&error) => {
+                    start_recovery(data_dir, &marker, secret_store, marker_overwrite)
+                }
+                Err(error) => {
+                    if let Some(record) = previous {
+                        return Err(wrap_if_structural(&record, error));
+                    }
+                    Err(error)
+                }
+            }
         }
         Ok(None) if previous.is_none() && !has_history(data_dir)? => open_with_key(
             data_dir,
             Arc::new(CryptoBox::init(&key_path, secret_store)?),
         ),
         Ok(None) | Err(StorageError::MasterKeyUnreadable) => {
-            start_recovery(data_dir, &marker, secret_store, previous.is_some())
+            start_recovery(data_dir, &marker, secret_store, marker_overwrite)
         }
         Err(error) => Err(error),
     }
@@ -146,33 +184,46 @@ impl RecoveryRecord {
         }
     }
 
-    fn install(
+    fn verify_staged(&self, secret_store: &dyn SecretStore) -> Result<(), StorageError> {
+        validate_store_paths(&self.staged_dir)?;
+        let crypto = CryptoBox::load(&self.staged_dir.join("master.key"), secret_store)?
+            .ok_or(StorageError::MasterKeyUnreadable)?;
+        require_database(&self.staged_dir)?;
+        open_with_key(&self.staged_dir, Arc::new(crypto))?
+            .repo
+            .close()?;
+        Ok(())
+    }
+
+    fn archive_and_install(
         &self,
         data_dir: &Path,
         marker: &Path,
         secret_store: &dyn SecretStore,
-        archive_active: bool,
     ) -> Result<OpenedStorage, StorageError> {
         let move_stores = || -> Result<(), StorageError> {
-            let crypto = CryptoBox::load(&self.staged_dir.join("master.key"), secret_store)?
-                .ok_or(StorageError::MasterKeyUnreadable)?;
-            require_database(&self.staged_dir)?;
-            open_with_key(&self.staged_dir, Arc::new(crypto))?
-                .repo
-                .close()?;
-
-            if archive_active {
-                match CryptoBox::load(&data_dir.join("master.key"), secret_store) {
-                    Err(StorageError::MasterKeyUnreadable) => {}
-                    Ok(None) if has_history(data_dir)? => {}
-                    Ok(_) => {
-                        return Err(invalid_layout("the active store no longer needs archival"));
-                    }
-                    Err(error) => return Err(error),
-                }
-                move_atomic(data_dir, &self.backup_dir)?;
+            self.verify_staged(secret_store)?;
+            validate_store_paths(data_dir)?;
+            if !active_store_needs_recovery(data_dir, secret_store)? {
+                return Err(invalid_layout("the active store no longer needs archival"));
             }
             // If either move fails, retain the marker and both paths for the next open.
+            move_atomic(data_dir, &self.backup_dir)?;
+            move_atomic(&self.staged_dir, data_dir)?;
+            Ok(())
+        };
+        move_stores().map_err(|error| self.error(error))?;
+        self.complete_install(data_dir, marker, secret_store)
+    }
+
+    fn install_staged(
+        &self,
+        data_dir: &Path,
+        marker: &Path,
+        secret_store: &dyn SecretStore,
+    ) -> Result<OpenedStorage, StorageError> {
+        let move_stores = || -> Result<(), StorageError> {
+            self.verify_staged(secret_store)?;
             move_atomic(&self.staged_dir, data_dir)?;
             Ok(())
         };
@@ -187,6 +238,7 @@ impl RecoveryRecord {
         secret_store: &dyn SecretStore,
     ) -> Result<OpenedStorage, StorageError> {
         let complete = || -> Result<OpenedStorage, StorageError> {
+            validate_store_paths(data_dir)?;
             require_database(data_dir)?;
             let crypto = CryptoBox::load(&data_dir.join("master.key"), secret_store)?
                 .ok_or(StorageError::MasterKeyUnreadable)?;
@@ -220,8 +272,9 @@ fn start_recovery(
     data_dir: &Path,
     marker: &Path,
     secret_store: &dyn SecretStore,
-    had_previous_recovery: bool,
+    marker_overwrite: OverwriteBehavior,
 ) -> Result<OpenedStorage, StorageError> {
+    validate_store_paths(data_dir)?;
     let root = Builder::new()
         .prefix(BACKUP_PREFIX)
         .suffix(BACKUP_SUFFIX)
@@ -238,14 +291,110 @@ fn start_recovery(
         secret_store,
     )?);
     open_with_key(&pending.staged_dir, crypto)?.repo.close()?;
-    let behavior = if had_previous_recovery {
-        AllowOverwrite
-    } else {
-        DisallowOverwrite
-    };
-    write_atomic(marker, pending.name.as_bytes(), behavior)?;
+    write_atomic(marker, pending.name.as_bytes(), marker_overwrite)?;
     let _root = root.keep();
-    pending.install(data_dir, marker, secret_store, true)
+    pending.archive_and_install(data_dir, marker, secret_store)
+}
+
+fn active_store_needs_recovery(
+    data_dir: &Path,
+    secret_store: &dyn SecretStore,
+) -> Result<bool, StorageError> {
+    match CryptoBox::load(&data_dir.join("master.key"), secret_store) {
+        Err(StorageError::MasterKeyUnreadable) => Ok(true),
+        Ok(None) => Ok(has_history(data_dir)?),
+        Ok(Some(crypto)) => {
+            let db_path = data_dir.join("history.db");
+            if local_metadata(&db_path)?.is_none_or(|meta| meta.len() == 0) {
+                return Ok(has_non_db_history(data_dir)?);
+            }
+            match SqliteHistoryRepository::open(&db_path, Arc::new(crypto)) {
+                Ok(repo) => {
+                    repo.close()?;
+                    Ok(false)
+                }
+                Err(error) if is_sqlite_corruption(&error) => Ok(true),
+                Err(error) => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn is_sqlite_corruption(error: &StorageError) -> bool {
+    matches!(
+        error,
+        StorageError::Sqlite(sqlite_err)
+            if matches!(
+                sqlite_err.sqlite_error_code(),
+                Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+            )
+    )
+}
+
+fn wrap_if_structural(record: &RecoveryRecord, error: StorageError) -> StorageError {
+    if matches!(
+        error,
+        StorageError::InvalidRecoveryLayout(_)
+            | StorageError::CiphertextTampered
+            | StorageError::InvalidRow
+    ) || is_sqlite_corruption(&error)
+    {
+        record.error(error)
+    } else {
+        error
+    }
+}
+
+const STORE_FILES: &[&str] = &[
+    "master.key",
+    "history.db",
+    "history.db-wal",
+    "history.db-shm",
+    "history.db-journal",
+];
+
+const STORE_SUBDIRS: &[&[&str]] = &[
+    &["blobs"],
+    &["icons"],
+    &["icons", "v2"],
+    &["link_previews"],
+    &["link_previews", "v2"],
+    &["link_previews", "v2", "favicons"],
+    &["link_previews", "v2", "pages"],
+];
+
+fn validate_store_paths(data_dir: &Path) -> Result<(), StorageError> {
+    match local_metadata(data_dir)? {
+        None => return Ok(()),
+        Some(meta) if meta.is_dir() => {}
+        Some(_) => {
+            return Err(invalid_layout(
+                "the active history directory path is occupied",
+            ));
+        }
+    }
+    for file_name in STORE_FILES {
+        if let Some(meta) = local_metadata(&data_dir.join(file_name))?
+            && !meta.is_file()
+        {
+            return Err(invalid_layout("a history file path is not a regular file"));
+        }
+    }
+    for segments in STORE_SUBDIRS {
+        let mut path = data_dir.to_path_buf();
+        for segment in *segments {
+            path.push(segment);
+        }
+        if let Some(meta) = local_metadata(&path)?
+            && !meta.is_dir()
+        {
+            return Err(invalid_layout(
+                "a history subdirectory path is not a directory",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn marker_path(data_dir: &Path) -> Result<PathBuf, StorageError> {
@@ -260,27 +409,6 @@ fn marker_path(data_dir: &Path) -> Result<PathBuf, StorageError> {
         .to_os_string();
     name.push(".recovery");
     Ok(parent_dir(data_dir).join(name))
-}
-
-fn local_metadata(path: &Path) -> Result<Option<Metadata>, StorageError> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    #[cfg(windows)]
-    let redirected = {
-        use std::os::windows::fs::MetadataExt;
-        metadata.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
-    };
-    #[cfg(not(windows))]
-    let redirected = metadata.file_type().is_symlink();
-    if redirected {
-        return Err(invalid_layout(
-            "a recovery path redirects to another location",
-        ));
-    }
-    Ok(Some(metadata))
 }
 
 fn has_directory(path: &Path) -> Result<bool, StorageError> {
@@ -308,27 +436,29 @@ fn require_database(data_dir: &Path) -> Result<(), StorageError> {
 }
 
 fn open_with_key(data_dir: &Path, crypto: Arc<CryptoBox>) -> Result<OpenedStorage, StorageError> {
+    validate_store_paths(data_dir)?;
     let blobs_dir = data_dir.join("blobs");
     let icons_dir = data_dir.join("icons");
+    let link_previews_dir = data_dir.join("link_previews");
     let repo = SqliteHistoryRepository::open(&data_dir.join("history.db"), Arc::clone(&crypto))?;
     fs::create_dir_all(&blobs_dir)?;
     fs::create_dir_all(&icons_dir)?;
+    fs::create_dir_all(&link_previews_dir)?;
     Ok(OpenedStorage {
         repo,
         blobs: EncryptedBlobStore::new(blobs_dir, Arc::clone(&crypto)),
-        icons: DiskIconCache::new(icons_dir),
+        icons: DiskIconCache::new(icons_dir, Arc::clone(&crypto)),
+        link_previews: Arc::new(DiskLinkPreviewCache::new(
+            link_previews_dir,
+            Arc::clone(&crypto),
+        )),
         crypto,
         recovery: None,
     })
 }
 
-fn has_history(data_dir: &Path) -> io::Result<bool> {
-    for name in [
-        "history.db",
-        "history.db-wal",
-        "history.db-shm",
-        "history.db-journal",
-    ] {
+fn has_non_db_history(data_dir: &Path) -> io::Result<bool> {
+    for name in ["history.db-wal", "history.db-shm", "history.db-journal"] {
         if data_dir.join(name).try_exists()? {
             return Ok(true);
         }
@@ -338,4 +468,11 @@ fn has_history(data_dir: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+fn has_history(data_dir: &Path) -> io::Result<bool> {
+    if data_dir.join("history.db").try_exists()? {
+        return Ok(true);
+    }
+    has_non_db_history(data_dir)
 }

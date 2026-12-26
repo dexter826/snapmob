@@ -1399,3 +1399,51 @@ fn opting_out_cancels_an_automatic_check_without_publishing_its_release() {
     drop(worker);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn delete_all_clears_encrypted_icon_cache() {
+    use snapmob_core::{
+        config::Config,
+        domain::RgbaImage,
+        ports::{DeleteAllScope, IconCache},
+    };
+
+    let unique = format!(
+        "snapmob-delete-all-icons-{}-{}",
+        std::process::id(),
+        now_unix_ms()
+    );
+    let root = std::env::temp_dir().join(unique);
+    let data_dir = root.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let (events_tx, _events_rx) = bounded(64);
+    let (_shutdown_tx, shutdown_rx) = bounded(1);
+    let shutdown_flag = AtomicBool::new(false);
+    let mut worker = build_temp_worker_state(
+        data_dir.clone(),
+        root.join("config.toml"),
+        Config::default(),
+        &events_tx,
+        &shutdown_rx,
+        &shutdown_flag,
+    );
+
+    let icon = RgbaImage::new(32, 32, vec![180; 32 * 32 * 4]).expect("32x32");
+    worker.icons.write("app.exe", &icon).expect("write icon");
+    assert!(worker.icons.read("app.exe").expect("read icon").is_some());
+
+    worker.on_command(UiCommand::DeleteAll {
+        scope: DeleteAllScope::All,
+    });
+    assert!(
+        worker
+            .icons
+            .read("app.exe")
+            .expect("read after clear")
+            .is_none()
+    );
+    assert!(!data_dir.join("icons").exists());
+
+    drop(worker);
+    let _ = std::fs::remove_dir_all(&root);
+}
