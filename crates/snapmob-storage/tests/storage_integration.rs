@@ -1787,6 +1787,9 @@ fn encrypted_blob_store_concurrent_access_and_tmp_cleanup_stress() -> TestResult
     let img_b = RgbaImage::new(32, 32, [99, 88, 77, 255].repeat(1024))?;
     let id_keep = write_blob(&mut store, &img_a, 1)?.id;
     let id_sweep = write_blob(&mut store, &img_b, 1)?.id;
+    // Remove id_keep's pre-generated thumbnail so concurrent readers also exercise lazy
+    // thumbnail regeneration alongside orphan/temp sweeping.
+    fs::remove_file(blobs_dir.join(format!("{}.thumb.enc", id_keep.as_str())))?;
     let stale_tmp = blobs_dir.join(".snapmob-tmp-crashed");
     fs::write(&stale_tmp, b"partial-write")?;
 
@@ -1832,6 +1835,12 @@ fn encrypted_blob_store_concurrent_access_and_tmp_cleanup_stress() -> TestResult
         blobs_dir
             .join(format!("{}.enc", id_keep.as_str()))
             .is_file()
+    );
+    assert!(
+        blobs_dir
+            .join(format!("{}.thumb.enc", id_keep.as_str()))
+            .is_file(),
+        "lazy thumbnail regeneration must persist cleanly under concurrent readers and sweeps"
     );
     assert!(
         !blobs_dir
